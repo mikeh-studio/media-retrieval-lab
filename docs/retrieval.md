@@ -101,6 +101,15 @@ margin, or to `0` to route exactly `video_top_k` sources.
 When the routed videos span several languages, chunks from each language search
 are merged by rank, alternating between languages. Set
 `YT_RAG_MULTILINGUAL_CHUNK_MERGE=dense` to merge by dense similarity instead.
+Alternating gives a language an equal share of the `k` chunks even when its
+sources only reached the shortlist as near ties. So under rank merge, a language
+whose best routed source scores more than 0.02 below the best language's (on
+the routing's pool-relative score) is ranked after the other languages and only
+fills the slots they leave. The exception is a trailing language whose evidence
+passed when no leading language's did. Set `YT_RAG_MULTILINGUAL_POOL_GAP` to
+change the gap, or to `off` to keep equal shares.
+`multilingual_retrieval.pool_strengths` and `trailing_languages` record the
+scores and which languages were ranked last.
 At the `k` cut, a tie goes to the chunk from a language whose evidence passed
 the sufficiency check. Routing stops at a scope only if that evidence survives
 the merge; otherwise it widens as for insufficient evidence.
