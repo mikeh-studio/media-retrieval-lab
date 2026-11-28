@@ -183,6 +183,12 @@ MULTILINGUAL_CHUNK_MERGES = ("rrf", "dense")
 # Dense scores from different language searches are not on one scale, so chunks
 # from several language searches are merged by rank unless set to "dense".
 DEFAULT_MULTILINGUAL_CHUNK_MERGE = "rrf"
+# Rank merge gives every language search an equal share of the k chunks, even one
+# whose sources only reached the shortlist as near ties. A language whose best
+# routed source scores more than this below the best language's (on the routing's
+# pool-relative score) is ranked after the others. "off" keeps equal shares.
+MULTILINGUAL_POOL_GAP_ENV = "YT_RAG_MULTILINGUAL_POOL_GAP"
+DEFAULT_MULTILINGUAL_POOL_GAP = 0.02
 HYBRID_OPTIMIZED_WEIGHTS = {
     "dense": 0.475,
     "lexical": 0.475,
@@ -3455,18 +3461,56 @@ class LocalRAGService:
         )
         if chunk_merge not in MULTILINGUAL_CHUNK_MERGES:
             raise ValueError(f"Unknown multilingual chunk merge: {chunk_merge!r}")
+        pool_gap_setting = (
+            os.environ.get(MULTILINGUAL_POOL_GAP_ENV, "").strip().lower()
+        )
+        if pool_gap_setting in ("off", "none"):
+            pool_gap = None
+        elif pool_gap_setting:
+            pool_gap = float(pool_gap_setting)
+            if pool_gap < 0:
+                raise ValueError(
+                    f"Multilingual pool gap must not be negative: {pool_gap!r}"
+                )
+        else:
+            pool_gap = DEFAULT_MULTILINGUAL_POOL_GAP
 
-        def merge_retrievals(retrievals, preferred=None):
+        def weak_scopes(strengths, preferred):
+            """Flag language scopes whose routed sources trail the best scope's.
+
+            Needs a comparable routing score for every scope. A trailing scope is
+            kept level when its evidence passed and no leading scope's did.
+            """
+            if (
+                pool_gap is None
+                or len(strengths) < 2
+                or any(strength is None for strength in strengths)
+            ):
+                return [False] * len(strengths)
+            best = max(strengths)
+            weak = [best - strength > pool_gap for strength in strengths]
+            if any(w and p for w, p in zip(weak, preferred)) and not any(
+                p and not w for w, p in zip(weak, preferred)
+            ):
+                return [False] * len(strengths)
+            return weak
+
+        def merge_retrievals(retrievals, preferred=None, strengths=None):
             """Merge language searches; ``preferred`` flags scopes whose evidence passed.
 
             At the k cut, ties go to chunks from a preferred scope, so rank fusion
             cannot keep an unrelated chunk over the one that passed the check.
+            ``strengths`` holds each scope's best routing pool score; under rank
+            merge, a scope trailing the best by more than the pool gap only fills
+            slots the other scopes leave empty.
             """
             if len(retrievals) == 1:
                 return retrievals[0]
             preferred = list(preferred or [False] * len(retrievals))
+            strengths = list(strengths or [None] * len(retrievals))
             merged: Dict[str, dict] = {}
             from_preferred = set()
+            from_weak = set()
             # Dense scores only compare languages when every search produced them;
             # lexical mode, or a hybrid search that fell back to lexical, ranks by rank.
             # A cross-encoder order is not reflected in dense scores, so a reranked
@@ -3489,7 +3533,15 @@ class LocalRAGService:
                 )
             ):
                 effective_merge = "rrf"
-            for scoped_retrieval, scope_preferred in zip(retrievals, preferred):
+            # Dense scores already weigh each language's own evidence.
+            weak = (
+                weak_scopes(strengths, preferred)
+                if effective_merge == "rrf"
+                else [False] * len(retrievals)
+            )
+            for scoped_retrieval, scope_preferred, scope_weak in zip(
+                retrievals, preferred, weak
+            ):
                 for rank, row in enumerate(
                     scoped_retrieval.get("results") or [],
                     start=1,
@@ -3497,6 +3549,8 @@ class LocalRAGService:
                     key = self._chunk_identity(row)
                     if scope_preferred:
                         from_preferred.add(key)
+                    if scope_weak:
+                        from_weak.add(key)
                     entry = merged.setdefault(key, dict(row))
                     if effective_merge == "dense":
                         # Cosine similarity is comparable across language searches;
@@ -3515,6 +3569,7 @@ class LocalRAGService:
             rows = sorted(
                 merged.values(),
                 key=lambda row: (
+                    self._chunk_identity(row) in from_weak,
                     -float(row.get("multilingual_score", 0.0)),
                     self._chunk_identity(row) not in from_preferred,
                     self._chunk_identity(row),
@@ -3577,13 +3632,32 @@ class LocalRAGService:
                         "result_sets": len(retrievals),
                         "fusion": effective_merge,
                         "requested_fusion": chunk_merge,
+                        "pool_strengths": strengths,
+                        "pool_gap": pool_gap,
+                        "trailing_languages": [
+                            retrieval.get("_query_language")
+                            for retrieval, scope_weak in zip(retrievals, weak)
+                            if scope_weak
+                        ],
                     },
                 },
                 "results": rows,
             }
 
-        def run_scope(scope_ids, scope_label):
+        def run_scope(scope_ids, scope_label, route=None):
+            """Retrieve inside one scope; ``route`` is the routing that chose it."""
             nonlocal final_outcome
+            # Only pool-relative routing scores compare across languages.
+            route_scores = (
+                {
+                    row["video_id"]: float(row["score"])
+                    for row in route.get("results") or []
+                    if row.get("score") is not None
+                }
+                if route
+                and str(route.get("fusion") or "").startswith("language_pool_")
+                else {}
+            )
             if scope_ids is None and len(expansion["variants"]) == 1:
                 grouped_scopes = [
                     (
@@ -3623,6 +3697,7 @@ class LocalRAGService:
             deterministic_assessments = []
             language_stages = []
             scope_checks = []
+            scope_strengths = []
             for (
                 retrieval_language,
                 scoped_query,
@@ -3692,6 +3767,12 @@ class LocalRAGService:
                         )
 
                 scope_checks.append((scoped_sufficient, reassess))
+                scope_scores = [
+                    route_scores[video_id]
+                    for video_id in grouped_ids or []
+                    if video_id in route_scores
+                ]
+                scope_strengths.append(max(scope_scores) if scope_scores else None)
                 scoped_retrieval["_query_language"] = retrieval_language
                 retrievals.append(scoped_retrieval)
                 language_stages.append(
@@ -3701,6 +3782,7 @@ class LocalRAGService:
                         "video_ids": grouped_ids,
                         "result_count": len(scoped_retrieval.get("results") or []),
                         "sufficient": scoped_sufficient,
+                        "pool_strength": scope_strengths[-1],
                         "reason_code": (
                             None
                             if agentic
@@ -3710,7 +3792,9 @@ class LocalRAGService:
                 )
 
             retrieval = merge_retrievals(
-                retrievals, preferred=[passed for passed, _ in scope_checks]
+                retrievals,
+                preferred=[passed for passed, _ in scope_checks],
+                strengths=scope_strengths,
             )
             retrieval.pop("_query_language", None)
             sufficient_before_merge = any(passed for passed, _ in scope_checks)
@@ -3823,7 +3907,9 @@ class LocalRAGService:
             initial_route.get("used_fallback")
         )
         if route_is_usable:
-            retrieval, sufficient = run_scope(selected_ids, "routed_top_k")
+            retrieval, sufficient = run_scope(
+                selected_ids, "routed_top_k", route=initial_route
+            )
         else:
             retrieval, sufficient = run_scope(None, "global_fallback")
 
@@ -3848,6 +3934,7 @@ class LocalRAGService:
                     retrieval, sufficient = run_scope(
                         expanded_ids,
                         "routed_expanded",
+                        route=expanded_route,
                     )
 
         final_scope = routing_stages[-1].get("video_ids")
