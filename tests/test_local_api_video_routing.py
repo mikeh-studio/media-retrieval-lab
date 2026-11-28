@@ -968,6 +968,118 @@ def test_multilingual_chunk_merge_modes(monkeypatch, merge, expected):
     assert result["retrieval"]["details"]["multilingual_retrieval"]["fusion"] == (merge or "rrf")
 
 
+def _pool_route(en_score, ja_score, fusion="language_pool_percentile"):
+    return lambda *args, **kwargs: {
+        "video_ids": ["en_video", "ja_video"],
+        "results": [
+            {"video_id": "en_video", "language": "en", "score": en_score},
+            {"video_id": "ja_video", "language": "ja", "score": ja_score},
+        ],
+        "used_fallback": False,
+        "fallback_reason": None,
+        "dense_available": True,
+        "lexical_available": True,
+        "fusion": fusion,
+    }
+
+
+def _pool_gap_service(monkeypatch, passed=("en", "ja")):
+    service = _multilingual_service()
+    monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
+    monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+    monkeypatch.setattr(
+        local_api, "assess_grounded_answer_evidence",
+        lambda **kwargs: {
+            "sufficient": bool(kwargs["rows"])
+            and kwargs["rows"][0]["language"] in passed,
+            "reason_code": "fixture",
+        },
+    )
+
+    def retrieve(query, **kwargs):
+        language = kwargs["language"]
+        rows = [
+            {"video_id": kwargs["video_ids"][0], "chunk_index": index, "text": query,
+             "language": language, "dense_score": 0.8}
+            for index in range(3)
+        ]
+        return {"results": rows, "details": {"status": "ok", "duration_ms": 1.0, "stages": {}},
+                "retrieval_mode": "hybrid"}
+
+    service.retrieve = retrieve
+    return service
+
+
+def _languages(result):
+    return [row["language"] for row in result["retrieval"]["results"]]
+
+
+def test_rank_merge_ranks_a_trailing_language_pool_last(monkeypatch):
+    """A language whose best routed source trails by more than the gap fills leftover slots."""
+    service = _pool_gap_service(monkeypatch)
+    service._route_query_variants = _pool_route(0.045, 0.013)
+    result = service.retrieve_video_first("starter timing", k=4, video_top_k=2, agentic=False)
+    assert _languages(result) == ["en", "en", "en", "ja"]
+    fusion = result["retrieval"]["details"]["multilingual_retrieval"]
+    assert fusion["trailing_languages"] == ["ja"]
+    assert fusion["pool_strengths"] == [pytest.approx(0.045), pytest.approx(0.013)]
+    stage = result["retrieval"]["details"]["video_routing"]["stages"][0]
+    assert stage["sufficient"] is True
+    assert [part["pool_strength"] for part in stage["language_stages"]] == [
+        pytest.approx(0.045), pytest.approx(0.013)]
+
+
+def test_rank_merge_keeps_close_language_pools_level(monkeypatch):
+    service = _pool_gap_service(monkeypatch)
+    service._route_query_variants = _pool_route(0.045, 0.035)
+    result = service.retrieve_video_first("starter timing", k=4, video_top_k=2, agentic=False)
+    assert sorted(_languages(result)) == ["en", "en", "ja", "ja"]
+    assert result["retrieval"]["details"]["multilingual_retrieval"]["trailing_languages"] == []
+
+
+@pytest.mark.parametrize(
+    "setting, fusion, expected",
+    [
+        ("off", "language_pool_percentile", ["en", "en", "ja", "ja"]),
+        ("0.05", "language_pool_percentile", ["en", "en", "ja", "ja"]),
+        ("", "language_scoped_relevance", ["en", "en", "ja", "ja"]),
+        ("0.01", "language_pool_percentile", ["en", "en", "en", "ja"]),
+    ],
+)
+def test_pool_gap_setting_and_score_source(monkeypatch, setting, fusion, expected):
+    """The gap can be turned off or widened, and needs pool-relative routing scores."""
+    service = _pool_gap_service(monkeypatch)
+    monkeypatch.setenv(local_api.MULTILINGUAL_POOL_GAP_ENV, setting)
+    service._route_query_variants = _pool_route(0.045, 0.025, fusion=fusion)
+    result = service.retrieve_video_first("starter timing", k=4, video_top_k=2, agentic=False)
+    assert sorted(_languages(result)) == expected
+
+
+def test_negative_pool_gap_is_rejected(monkeypatch):
+    service = _pool_gap_service(monkeypatch)
+    monkeypatch.setenv(local_api.MULTILINGUAL_POOL_GAP_ENV, "-0.1")
+    with pytest.raises(ValueError, match="pool gap"):
+        service.retrieve_video_first("starter timing", k=4, video_top_k=2, agentic=False)
+
+
+def test_trailing_pool_stays_level_when_only_its_evidence_passed(monkeypatch):
+    service = _pool_gap_service(monkeypatch, passed=("ja",))
+    service._route_query_variants = _pool_route(0.045, 0.013)
+    result = service.retrieve_video_first("starter timing", k=4, video_top_k=2, agentic=False)
+    assert sorted(_languages(result)) == ["en", "en", "ja", "ja"]
+    details = result["retrieval"]["details"]
+    assert details["multilingual_retrieval"]["trailing_languages"] == []
+    assert details["video_routing"]["stages"][0]["sufficient"] is True
+
+
+def test_dense_merge_ignores_the_pool_gap(monkeypatch):
+    service = _pool_gap_service(monkeypatch)
+    monkeypatch.setenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, "dense")
+    service._route_query_variants = _pool_route(0.045, 0.013)
+    result = service.retrieve_video_first("starter timing", k=4, video_top_k=2, agentic=False)
+    assert result["retrieval"]["details"]["multilingual_retrieval"]["trailing_languages"] == []
+
+
 def test_unknown_multilingual_chunk_merge_is_rejected(monkeypatch):
     service = _multilingual_service()
     monkeypatch.setenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, "weighted")
