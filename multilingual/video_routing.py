@@ -40,6 +40,74 @@ def video_relevance(dense_score: Optional[float], lexical_score: Optional[float]
     return (dense_score or 0.0) + 0.25 * (lexical_score or 0.0)
 
 
+# Unrelated everyday questions, one list per transcript language. A source's mean
+# relevance on them is its background: how high the embedding model scores it
+# when nothing in it matches. The lists must stay translations of each other so
+# backgrounds compare across languages; add one when adding a language.
+BACKGROUND_QUERIES = {
+    "en": (
+        "How do I bake sourdough bread at home?",
+        "What is the best way to train a puppy?",
+        "Which hiking trails are good in autumn?",
+        "How do I fix a leaking kitchen faucet?",
+        "What are the rules of cricket?",
+        "How should I care for houseplants in winter?",
+        "What is a good recipe for chicken curry?",
+        "How do I change a flat bicycle tire?",
+    ),
+    "ja": (
+        "自宅でサワードウパンを焼くにはどうすればいいですか？",
+        "子犬をしつける一番良い方法は何ですか？",
+        "秋におすすめのハイキングコースはどこですか？",
+        "台所の水漏れする蛇口を直すにはどうすればいいですか？",
+        "クリケットのルールは何ですか？",
+        "冬に観葉植物をどう世話すればいいですか？",
+        "チキンカレーのおいしいレシピは何ですか？",
+        "自転車のパンクしたタイヤを交換するにはどうすればいいですか？",
+    ),
+}
+
+
+def source_backgrounds(route_videos, language: str, video_ids, query_language=None) -> dict:
+    """Return each source's mean relevance on unrelated background queries.
+
+    The sources are searched as ``language``, as Ask searches that pool, with
+    background queries written in ``query_language`` (default ``language``): a
+    pool searched with an untranslated query is calibrated with queries in that
+    query's language. ``route_videos`` is called like
+    ``LocalRAGService.route_videos``. Sources missing from any routed result, and
+    query languages with no list, get no background. A probe that fell back, or
+    lost its chunk scores, makes the whole lookup fail, so it can be retried.
+    """
+    query_language = str(query_language or language or "").strip().lower()
+    queries = BACKGROUND_QUERIES.get(query_language)
+    video_ids = list(video_ids)
+    if not queries or not video_ids:
+        return {}
+    totals = {}
+    for query in queries:
+        routed = route_videos(
+            query,
+            top_k=len(video_ids),
+            language=language,
+            video_ids=video_ids,
+            rank_by_relevance=True,
+        )
+        # Profile-only scores sit on another scale than the hybrid ones the
+        # query is routed with, so they must not become a cached background.
+        if routed.get("used_fallback") or "chunk_score_error" in routed:
+            return {}
+        for row in routed.get("results") or []:
+            totals.setdefault(row["video_id"], []).append(
+                video_relevance(row.get("dense_score"), row.get("lexical_score"))
+            )
+    return {
+        video_id: sum(values) / len(values)
+        for video_id, values in totals.items()
+        if len(values) == len(queries)
+    }
+
+
 def chunk_route_scores(best_by_video) -> dict:
     """Score each video by its best transcript chunks: 0.7 x best + 0.3 x second.
 
@@ -124,7 +192,9 @@ def route_with_chunk_scores(router, library, query, *, top_k, language=None, vid
         )
     except Exception as exc:
         # Profile scores alone still give a usable shortlist.
-        return {**shortlist, "chunk_scores_available": False, "chunk_score_error": str(exc)}
+        # Some exceptions have no message (``TimeoutError()``); keep the error readable.
+        error = str(exc) or type(exc).__name__
+        return {**shortlist, "chunk_scores_available": False, "chunk_score_error": error}
     return blend_chunk_scores(profiled, chunk_route_scores(best), top_k=top_k)
 
 
