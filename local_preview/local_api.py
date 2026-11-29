@@ -138,6 +138,7 @@ from local_preview.grounded_answer import (  # noqa: E402
     ANSWER_STATUSES,
     assess_grounded_answer_evidence,
     assess_scoped_evidence,
+    localize_evidence_warnings,
     build_citation_catalog,
     build_grounded_answer_messages,
     build_retrieved_chunks_payload,
@@ -3913,26 +3914,16 @@ class LocalRAGService:
                     }
                 )
 
-            retrieval = merge_retrievals(
-                retrievals,
-                preferred=[passed for passed, _ in scope_checks],
-                strengths=scope_strengths,
-            )
-            retrieval.pop("_query_language", None)
-            sufficient_before_merge = any(passed for passed, _ in scope_checks)
-            sufficient = sufficient_before_merge
-            sufficient_by_pooling = False
-            retained_evidence = None
-            if len(retrievals) > 1:
-                # Decide once on the chunks the merge kept. Each scope's kept
-                # chunks are rechecked on its own terms, at their own ranks and
-                # scores, even if the scope failed before the cut; the kept
-                # chunks of all scopes are also judged together, so excerpts
-                # that corroborate each other across languages count. Ask reuses
-                # this decision for the same chunks instead of reassessing.
-                kept = {
-                    self._chunk_identity(row) for row in retrieval.get("results") or []
-                }
+            def decide(merged):
+                """Decide once on the chunks a merge kept.
+
+                Each scope's kept chunks are rechecked on its own terms, at their
+                own ranks and scores, even if the scope failed before the cut;
+                the kept chunks of all scopes are also judged together, so
+                excerpts that corroborate each other across languages count.
+                Ask reuses this decision for the same chunks.
+                """
+                kept = {self._chunk_identity(row) for row in merged.get("results") or []}
                 kept_by_scope = [
                     [
                         row
@@ -3959,10 +3950,10 @@ class LocalRAGService:
                         answer_language=expansion["query_language"],
                     )
                     candidates.append(("", pooled))
-                retained_evidence = strongest_evidence(candidates)
-                sufficient = bool(retained_evidence and retained_evidence.get("sufficient"))
-                sufficient_by_pooling = bool(
-                    sufficient
+                evidence = strongest_evidence(candidates)
+                passed = bool(evidence and evidence.get("sufficient"))
+                by_pooling = bool(
+                    passed
                     and pooled is not None
                     and pooled.get("sufficient")
                     and not any(
@@ -3971,6 +3962,39 @@ class LocalRAGService:
                         if language
                     )
                 )
+                return passed, by_pooling, evidence
+
+            preferred_scopes = [passed for passed, _ in scope_checks]
+            retrieval = merge_retrievals(
+                retrievals,
+                preferred=preferred_scopes,
+                strengths=scope_strengths,
+            )
+            retrieval.pop("_query_language", None)
+            sufficient_before_merge = any(passed for passed, _ in scope_checks)
+            sufficient = sufficient_before_merge
+            sufficient_by_pooling = False
+            retained_evidence = None
+            gate_lifted = False
+            if len(retrievals) > 1:
+                sufficient, sufficient_by_pooling, retained_evidence = decide(retrieval)
+                gated = (
+                    (retrieval.get("details") or {}).get("multilingual_retrieval") or {}
+                ).get("trailing_languages")
+                scope_covers_library = set(
+                    all_video_ids if scope_ids is None else scope_ids
+                ) >= set(all_video_ids)
+                if not sufficient and gated and scope_covers_library:
+                    # No wider scope is left to fall back to, so a pool gap that
+                    # cost the evidence would end in an abstention. Merge the same
+                    # rows again with every language level.
+                    ungated = merge_retrievals(retrievals, preferred=preferred_scopes)
+                    ungated.pop("_query_language", None)
+                    retry = decide(ungated)
+                    if retry[0]:
+                        retrieval = ungated
+                        sufficient, sufficient_by_pooling, retained_evidence = retry
+                        gate_lifted = True
             if agentic:
                 if len(agentic_outcomes) == 1:
                     final_outcome = agentic_outcomes[0]
@@ -4052,6 +4076,7 @@ class LocalRAGService:
                     "sufficient": sufficient,
                     "sufficient_before_merge": sufficient_before_merge,
                     "sufficient_by_pooling": sufficient_by_pooling,
+                    "pool_gap_lifted": gate_lifted,
                     "language_stages": language_stages,
                     **(
                         {
@@ -8242,8 +8267,12 @@ class LocalRAGService:
             and evidence_assessment.get("fingerprint")
             == self._evidence_fingerprint(sources)
         ):
-            # Same chunks with the same text and times: routing's decision holds.
+            # Same chunks with the same text and times: routing's decision holds,
+            # with its warnings shown in this answer's language.
             evidence = dict(evidence_assessment["assessment"])
+            evidence["warnings"] = localize_evidence_warnings(
+                list(evidence.get("warnings") or []), answer_language
+            )
         candidates = []
         scoped_evidence = []
         covered = set()

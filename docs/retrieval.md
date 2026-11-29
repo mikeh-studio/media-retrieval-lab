@@ -109,7 +109,10 @@ ranked after the other languages and only fills the slots they leave. The gap is
 in relevance units, so it applies to the `percentile` and `median` baselines
 only; under `zscore` the languages stay level. The exception is a trailing language whose evidence
 passed when no leading language's did. Set `YT_RAG_MULTILINGUAL_POOL_GAP` to
-change the gap, or to `off` to keep equal shares.
+change the gap, or to `off` to keep equal shares. When the shortlist already
+covers the whole library, so no wider scope is left, and the gap cost the
+evidence, the same chunks are merged again with every language level
+(`pool_gap_lifted` on the routing stage).
 `multilingual_retrieval.pool_strengths` and `trailing_languages` record the
 scores and which languages were ranked last.
 At the `k` cut, a tie goes to the chunk from a language whose evidence passed

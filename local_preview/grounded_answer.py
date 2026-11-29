@@ -62,8 +62,23 @@ def default_error_answer(language: str) -> str:
     return "Answer generation is currently unavailable. You can still inspect the retrieved evidence."
 
 
+# Every evidence warning in both languages, so a decision made for one answer
+# language can be shown in another. Filled as warnings are produced.
+_WARNING_TRANSLATIONS: Dict[str, Dict[str, str]] = {}
+
+
 def _warning_text(language: str, english: str, japanese: str) -> str:
+    pair = {"en": english, "ja": japanese}
+    _WARNING_TRANSLATIONS[english] = _WARNING_TRANSLATIONS[japanese] = pair
     return japanese if language == "ja" else english
+
+
+def localize_evidence_warnings(warnings: List[str], language: str) -> List[str]:
+    """Render evidence-check warnings in ``language``; unknown text is kept."""
+    target = "ja" if language == "ja" else "en"
+    return [
+        _WARNING_TRANSLATIONS.get(warning, {}).get(target, warning) for warning in warnings
+    ]
 
 
 def _clamp(value: float, lower: float = 0.0, upper: float = 1.0) -> float:
