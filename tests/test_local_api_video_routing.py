@@ -1422,3 +1422,60 @@ def test_one_language_merge_grounds_the_final_check_in_that_language(monkeypatch
 
 def test_answer_grounding_kwargs_are_empty_without_grounding():
     assert local_api.answer_grounding_kwargs({"details": {}}) == {}
+
+
+def test_mixed_merge_checks_each_language_against_its_own_question(monkeypatch):
+    """Three Japanese chunks and one trailing English chunk survive; Ask's final
+    check passes on the Japanese chunks with the Japanese question, as routing did."""
+    service = _multilingual_service()
+    monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
+    monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+    checks = []
+
+    def assess(**kwargs):
+        rows = kwargs["rows"]
+        checks.append((kwargs["question"], sorted({row["language"] for row in rows})))
+        passed = (bool(rows) and kwargs["question"] == "発酵のタイミング"
+                  and all(row["language"] == "ja" for row in rows))
+        return {"sufficient": passed, "reason_code": "fixture", "warnings": [],
+                "confidence_cap": "medium"}
+
+    monkeypatch.setattr(local_api, "assess_grounded_answer_evidence", assess)
+
+    def retrieve(query, **kwargs):
+        language = kwargs["language"]
+        rows = [
+            {"video_id": kwargs["video_ids"][0], "chunk_index": index, "text": query,
+             "language": language, "lexical_score": 5.0 - index, "start": 0.0, "end": 1.0}
+            for index in range(3)
+        ]
+        return {"results": rows, "details": {"status": "ok", "duration_ms": 1.0, "stages": {}},
+                "retrieval_mode": "lexical"}
+
+    service.retrieve = retrieve
+    service._route_query_variants = _pool_route(0.013, 0.045)
+    outcome = service.retrieve_video_first("starter timing", k=4, video_top_k=2, agentic=False)
+    retrieval = outcome["retrieval"]
+    assert _languages(outcome) == ["ja", "ja", "ja", "en"]
+    assert retrieval["details"]["video_routing"]["stages"][0]["sufficient"] is True
+    scopes = retrieval["details"]["answer_grounding"]["scopes"]
+    assert [scope["language"] for scope in scopes] == ["en", "ja"]
+
+    service._resolve_llm_model = lambda provider, model: "test-model"
+    service._llm_text_response = lambda **kwargs: {
+        "provider": "chatgpt", "model": "test-model",
+        "text": json.dumps({
+            "status": "answered", "confidence": "medium", "answer": "Timing [1].",
+            "citations": [{"citation_id": 1, "reason": "Covers timing."}],
+            "warnings": [], "has_conflict": False,
+        }),
+    }
+    checks.clear()
+    result = service.ask_with_sources(
+        "starter timing", retrieval["results"], provider="chatgpt",
+        retrieval_mode=retrieval["retrieval_mode"],
+        **local_api.answer_grounding_kwargs(retrieval),
+    )
+    # The original language is checked first; the Japanese scope then passes.
+    assert checks == [("starter timing", ["en"]), ("発酵のタイミング", ["ja"])]
+    assert result["status"] == "answered"
