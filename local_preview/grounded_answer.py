@@ -63,13 +63,30 @@ def default_error_answer(language: str) -> str:
 
 
 # Every evidence warning in both languages, so a decision made for one answer
-# language can be shown in another. Filled as warnings are produced.
-_WARNING_TRANSLATIONS: Dict[str, Dict[str, str]] = {}
+# language can be shown in another. Each ``_warning_text`` call must use a pair
+# listed here (a test checks it).
+EVIDENCE_WARNING_PAIRS = (
+    ("No transcript chunks matched the question.",
+     "質問に合う書き起こしチャンクが見つかりませんでした。"),
+    ("The excerpts match only part of the question.",
+     "抜粋は質問の一部にしか一致しません。"),
+    ("The answer relies mainly on a single excerpt.",
+     "根拠は主に1つの抜粋に依存しています。"),
+    ("The best retrieved chunk is too weak to support a grounded answer.",
+     "最上位の取得チャンクだけでは、根拠として弱すぎます。"),
+    ("Retrieved evidence is too thin or weakly matched to answer confidently.",
+     "取得された根拠は薄く、質問との一致も弱いため、確信を持って回答できません。"),
+    ("Retrieved evidence is split across weakly supported chunks.",
+     "取得された根拠が複数の弱いチャンクに分散しています。"),
+)
+_WARNING_TRANSLATIONS: Dict[str, Dict[str, str]] = {
+    text: {"en": english, "ja": japanese}
+    for english, japanese in EVIDENCE_WARNING_PAIRS
+    for text in (english, japanese)
+}
 
 
 def _warning_text(language: str, english: str, japanese: str) -> str:
-    pair = {"en": english, "ja": japanese}
-    _WARNING_TRANSLATIONS[english] = _WARNING_TRANSLATIONS[japanese] = pair
     return japanese if language == "ja" else english
 
 

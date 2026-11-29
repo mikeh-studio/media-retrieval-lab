@@ -428,6 +428,11 @@ if openai is not None:  # pragma: no branch
 
 
 EVIDENCE_CAP_ORDER = {"high": 0, "medium": 1, "low": 2}
+# Row fields measured against a particular question.
+QUERY_SCORE_KEYS = frozenset({
+    "rank", "score", "scope_rank", "scope_score", "dense_score", "lexical_score",
+    "multilingual_score", "feedback_adjustment",
+})
 
 
 def strongest_evidence(candidates) -> Optional[dict]:
@@ -2700,11 +2705,28 @@ class LocalRAGService:
         return results
 
     @staticmethod
+    def _effective_retrieval_mode(retrieval: dict, default: str) -> str:
+        """Return the mode a retrieval's rows were actually scored in.
+
+        A hybrid search that found matches in only one index reports
+        ``hybrid`` with a ``fallback``; judging its BM25 scores as dense
+        similarity would inflate the evidence.
+        """
+        mode = retrieval.get("retrieval_mode", default)
+        fallback = (retrieval.get("details") or {}).get("fallback")
+        if mode == "hybrid" and fallback == "lexical_only":
+            return "lexical"
+        if mode == "hybrid" and fallback == "dense_only":
+            return "dense"
+        return mode
+
+    @staticmethod
     def _evidence_fingerprint(rows: List[dict]) -> str:
         """Hash the chunks an evidence decision was made on: identity, text, times.
 
-        A chunk can keep its identity while its text changes (an agentic context
-        read widens it), so a decision is only reused for identical content.
+        A chunk can keep its identity while its text or scores change (an
+        agentic context read widens it, a new search rescored it), so a decision
+        is only reused for identical content and assessment inputs.
         """
         parts = sorted(
             json.dumps(
@@ -2713,6 +2735,13 @@ class LocalRAGService:
                     str(row.get("text") or ""),
                     row.get("start"),
                     row.get("end"),
+                    row.get("language"),
+                    row.get("dense_score"),
+                    row.get("lexical_score"),
+                    # The scope's own rank and score, which the decision used,
+                    # not the merge's rewritten display values.
+                    row.get("scope_rank") or row.get("rank"),
+                    row.get("scope_score", row.get("score")),
                 ],
                 ensure_ascii=False,
                 default=str,
@@ -3826,7 +3855,9 @@ class LocalRAGService:
                         return assess_grounded_answer_evidence(
                             question=scoped_query,
                             rows=rows,
-                            retrieval_mode=retrieval.get("retrieval_mode", retrieval_mode),
+                            retrieval_mode=self._effective_retrieval_mode(
+                                retrieval, retrieval_mode
+                            ),
                             tokenize_fn=self._tokenize_for_lexical,
                             answer_language=expansion["query_language"],
                             query_language=self._infer_query_language(scoped_query),
@@ -3844,9 +3875,8 @@ class LocalRAGService:
                     assessment = assess_grounded_answer_evidence(
                         question=scoped_query,
                         rows=scoped_retrieval.get("results") or [],
-                        retrieval_mode=scoped_retrieval.get(
-                            "retrieval_mode",
-                            retrieval_mode,
+                        retrieval_mode=self._effective_retrieval_mode(
+                            scoped_retrieval, retrieval_mode
                         ),
                         tokenize_fn=self._tokenize_for_lexical,
                         answer_language=expansion["query_language"],
@@ -3864,7 +3894,9 @@ class LocalRAGService:
                         return assess_grounded_answer_evidence(
                             question=scoped_query,
                             rows=rows,
-                            retrieval_mode=retrieval.get("retrieval_mode", retrieval_mode),
+                            retrieval_mode=self._effective_retrieval_mode(
+                                retrieval, retrieval_mode
+                            ),
                             tokenize_fn=self._tokenize_for_lexical,
                             answer_language=expansion["query_language"],
                             query_language=query_language,
@@ -3880,8 +3912,8 @@ class LocalRAGService:
                             if agentic
                             else query_language
                         ),
-                        "retrieval_mode": scoped_retrieval.get(
-                            "retrieval_mode", retrieval_mode
+                        "retrieval_mode": self._effective_retrieval_mode(
+                            scoped_retrieval, retrieval_mode
                         ),
                     }
                 )
@@ -3901,7 +3933,9 @@ class LocalRAGService:
                         "result_count": len(scoped_retrieval.get("results") or []),
                         # The mode this scope's rows were scored in; an agentic
                         # keyword search is lexical even under a hybrid request.
-                        "retrieval_mode": scoped_retrieval.get("retrieval_mode", retrieval_mode),
+                        "retrieval_mode": self._effective_retrieval_mode(
+                            scoped_retrieval, retrieval_mode
+                        ),
                         # The query language this scope's evidence was judged in.
                         "assessment_language": scope_terms[-1]["query_language"],
                         "sufficient": scoped_sufficient,
@@ -8230,13 +8264,19 @@ class LocalRAGService:
         scoped_provider = str(provider or DEFAULT_ASK_PROVIDER).strip().lower()
         if scoped_provider not in ASK_PROVIDERS:
             raise ValueError(_provider_error_message())
+        evidence_sources = sources
         if evidence_assessment and evidence_assessment.get("question") != question:
-            # Grounding made for another question says nothing about this one:
-            # drop it and assess the sources against this question.
+            # Grounding made for another question says nothing about this one.
+            # Drop it, and judge the sources on their text alone: their ranks
+            # and scores were measured against the other question.
             evidence_assessment = None
             evidence_scopes = None
             evidence_question = None
             evidence_language = None
+            evidence_sources = [
+                {key: value for key, value in row.items() if key not in QUERY_SCORE_KEYS}
+                for row in sources
+            ]
 
         answer_language = output_language or self._infer_query_language(question)
         selected_model = self._resolve_llm_model(scoped_provider, model)
@@ -8336,7 +8376,7 @@ class LocalRAGService:
             # that did not produce them.
             evidence = scoped_decision
         if evidence is None:
-            evidence = assess(sources, evidence_question or question, evidence_language)
+            evidence = assess(evidence_sources, evidence_question or question, evidence_language)
         if not evidence["sufficient"]:
             return {
                 "status": "insufficient_evidence",
