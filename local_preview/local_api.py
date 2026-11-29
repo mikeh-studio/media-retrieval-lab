@@ -426,6 +426,30 @@ if openai is not None:  # pragma: no branch
     )
 
 
+EVIDENCE_CAP_ORDER = {"high": 0, "medium": 1, "low": 2}
+
+
+def strongest_evidence(candidates) -> Optional[dict]:
+    """Return the strongest of ``(label, assessment)`` pairs, or ``None``.
+
+    A passing assessment beats a failing one; then the higher confidence cap,
+    then fewer warnings. The label only breaks exact ties, so the order the
+    candidates come in never decides.
+    """
+    candidates = [(label or "", assessment) for label, assessment in candidates if assessment]
+    if not candidates:
+        return None
+    return min(
+        candidates,
+        key=lambda item: (
+            not item[1].get("sufficient"),
+            EVIDENCE_CAP_ORDER.get(item[1].get("confidence_cap"), 3),
+            len(item[1].get("warnings") or []),
+            item[0],
+        ),
+    )[1]
+
+
 def answer_grounding_kwargs(retrieval: dict) -> dict:
     """Return the ``ask_with_sources`` evidence arguments a retrieval asks for.
 
@@ -433,7 +457,9 @@ def answer_grounding_kwargs(retrieval: dict) -> dict:
     language scopes. With one scope, the final evidence check uses that scope's
     question and query language instead of the original question. When several
     scopes were searched, ``scopes`` also lets the check judge each surviving
-    scope's chunks on its own question, retrieval mode and ranks.
+    scope's chunks on its own question, retrieval mode and ranks, and
+    ``evidence`` carries routing's own decision on the kept chunks, which Ask
+    reuses when it answers from exactly those chunks.
     """
     grounding = (retrieval.get("details") or {}).get("answer_grounding") or {}
     kwargs = {}
@@ -442,6 +468,8 @@ def answer_grounding_kwargs(retrieval: dict) -> dict:
     if grounding.get("question"):
         kwargs["evidence_question"] = grounding["question"]
         kwargs["evidence_language"] = grounding.get("query_language")
+    if grounding.get("evidence"):
+        kwargs["evidence_assessment"] = grounding["evidence"]
     return kwargs
 
 
@@ -3742,6 +3770,7 @@ class LocalRAGService:
             deterministic_assessments = []
             language_stages = []
             scope_checks = []
+            scope_terms = []
             scope_strengths = []
             for (
                 retrieval_language,
@@ -3812,6 +3841,20 @@ class LocalRAGService:
                         )
 
                 scope_checks.append((scoped_sufficient, reassess))
+                # The terms ``reassess`` judges this scope on, for the pooled check.
+                scope_terms.append(
+                    {
+                        "question": scoped_query,
+                        "query_language": (
+                            self._infer_query_language(scoped_query)
+                            if agentic
+                            else query_language
+                        ),
+                        "retrieval_mode": scoped_retrieval.get(
+                            "retrieval_mode", retrieval_mode
+                        ),
+                    }
+                )
                 scope_scores = [
                     route_scores[video_id]
                     for video_id in grouped_ids or []
@@ -3847,53 +3890,56 @@ class LocalRAGService:
             retrieval.pop("_query_language", None)
             sufficient_before_merge = any(passed for passed, _ in scope_checks)
             sufficient = sufficient_before_merge
-            if len(retrievals) > 1 and sufficient:
-                # The merge keeps only k chunks; stop only if the evidence that
-                # passed survived it.
-                kept = {
-                    self._chunk_identity(row) for row in retrieval.get("results") or []
-                }
-                sufficient = any(
-                    passed
-                    and bool(
-                        check(
-                            [
-                                row
-                                for row in scoped.get("results") or []
-                                if self._chunk_identity(row) in kept
-                            ]
-                        ).get("sufficient")
-                    )
-                    for (passed, check), scoped in zip(scope_checks, retrievals)
-                )
             sufficient_by_pooling = False
-            if len(retrievals) > 1 and not sufficient:
-                # Excerpts from different languages can corroborate each other.
-                # Judge the kept chunks together, each on its own scope's terms,
-                # the same way Ask's final check does, before widening.
+            retained_evidence = None
+            if len(retrievals) > 1:
+                # Decide once on the chunks the merge kept. Each scope's kept
+                # chunks are rechecked on its own terms, at their own ranks and
+                # scores, even if the scope failed before the cut; the kept
+                # chunks of all scopes are also judged together, so excerpts
+                # that corroborate each other across languages count. Ask reuses
+                # this decision for the same chunks instead of reassessing.
                 kept = {
                     self._chunk_identity(row) for row in retrieval.get("results") or []
                 }
-                pooled = assess_scoped_evidence(
+                kept_by_scope = [
                     [
-                        {
-                            "question": scoped_query,
-                            "query_language": query_language,
-                            "retrieval_mode": scoped.get("retrieval_mode", retrieval_mode),
-                            "rows": [
-                                row
-                                for row in scoped.get("results") or []
-                                if self._chunk_identity(row) in kept
-                            ],
-                        }
-                        for (_, scoped_query, query_language, _), scoped in zip(
-                            grouped_scopes, retrievals
-                        )
-                    ],
-                    tokenize_fn=self._tokenize_for_lexical,
-                    answer_language=expansion["query_language"],
+                        row
+                        for row in scoped.get("results") or []
+                        if self._chunk_identity(row) in kept
+                    ]
+                    for scoped in retrievals
+                ]
+                candidates = [
+                    (stage["language"], check(rows))
+                    for (_, check), rows, stage in zip(
+                        scope_checks, kept_by_scope, language_stages
+                    )
+                    if rows
+                ]
+                pooled = None
+                if sum(1 for rows in kept_by_scope if rows) > 1:
+                    pooled = assess_scoped_evidence(
+                        [
+                            {**terms, "rows": rows}
+                            for terms, rows in zip(scope_terms, kept_by_scope)
+                        ],
+                        tokenize_fn=self._tokenize_for_lexical,
+                        answer_language=expansion["query_language"],
+                    )
+                    candidates.append(("", pooled))
+                retained_evidence = strongest_evidence(candidates)
+                sufficient = bool(retained_evidence and retained_evidence.get("sufficient"))
+                sufficient_by_pooling = bool(
+                    sufficient
+                    and pooled is not None
+                    and pooled.get("sufficient")
+                    and not any(
+                        assessment.get("sufficient")
+                        for language, assessment in candidates
+                        if language
+                    )
                 )
-                sufficient = sufficient_by_pooling = bool(pooled.get("sufficient"))
             if agentic:
                 if len(agentic_outcomes) == 1:
                     final_outcome = agentic_outcomes[0]
@@ -3976,6 +4022,17 @@ class LocalRAGService:
                     "sufficient_before_merge": sufficient_before_merge,
                     "sufficient_by_pooling": sufficient_by_pooling,
                     "language_stages": language_stages,
+                    **(
+                        {
+                            "evidence": retained_evidence,
+                            "evidence_chunk_ids": sorted(
+                                self._chunk_identity(row)
+                                for row in retrieval.get("results") or []
+                            ),
+                        }
+                        if retained_evidence is not None
+                        else {}
+                    ),
                 }
             )
             return retrieval, sufficient
@@ -4133,6 +4190,12 @@ class LocalRAGService:
             }
         elif grounding_scopes:
             retrieval_details["answer_grounding"] = grounding_scopes
+        final_stage = routing_stages[-1] if routing_stages else {}
+        if final_stage.get("evidence") is not None and "answer_grounding" in retrieval_details:
+            retrieval_details["answer_grounding"]["evidence"] = {
+                "assessment": final_stage["evidence"],
+                "chunk_ids": final_stage["evidence_chunk_ids"],
+            }
         return {
             "retrieval": retrieval,
             "agentic_outcome": final_outcome,
@@ -8072,6 +8135,7 @@ class LocalRAGService:
         strict_evidence: bool = False,
         output_language: Optional[str] = None,
         evidence_scopes: Optional[List[dict]] = None,
+        evidence_assessment: Optional[dict] = None,
     ) -> dict:
         """Answer from ``sources`` after the grounded-evidence check.
 
@@ -8081,8 +8145,12 @@ class LocalRAGService:
         routing assessed them, in each scope's own retrieval mode. The scopes'
         rows are also judged together, so excerpts from different languages
         corroborate each other. The strongest passing assessment is the
-        evidence, whatever order the scopes come in. If none passes, the check falls back
-        to every source against ``evidence_question`` or ``question``.
+        evidence, whatever order the scopes come in. If none passes and the
+        scopes cover every source, that failed decision stands; otherwise the
+        check falls back to every source against ``evidence_question`` or
+        ``question``. ``evidence_assessment`` (``assessment`` and ``chunk_ids``)
+        is routing's decision on the chunks it kept; it is reused as is when
+        ``sources`` are exactly those chunks, so both checks always agree.
         """
         scoped_provider = str(provider or DEFAULT_ASK_PROVIDER).strip().lower()
         if scoped_provider not in ASK_PROVIDERS:
@@ -8126,9 +8194,14 @@ class LocalRAGService:
         evidence = None
         if strict_evidence:
             evidence = {"sufficient": True, "warnings": [], "confidence_cap": "medium"}
-        passing = []
+        elif evidence_assessment and evidence_assessment.get("assessment"):
+            source_ids = sorted(self._chunk_identity(row) for row in sources)
+            if source_ids == sorted(evidence_assessment.get("chunk_ids") or []):
+                evidence = dict(evidence_assessment["assessment"])
+        candidates = []
         scoped_evidence = []
-        for scope in [] if strict_evidence else evidence_scopes or []:
+        covered = set()
+        for scope in [] if evidence is not None else evidence_scopes or []:
             scope_ids = set(scope.get("video_ids") or [])
             scope_rows = [
                 {**row, "rank": row.get("scope_rank") or row.get("rank")}
@@ -8137,40 +8210,37 @@ class LocalRAGService:
             ]
             if not scope_rows or not scope.get("question"):
                 continue
+            covered.update(self._chunk_identity(row) for row in scope_rows)
             scoped_evidence.append({
                 "question": scope["question"],
                 "rows": scope_rows,
                 "retrieval_mode": scope.get("retrieval_mode") or retrieval_mode,
                 "query_language": scope.get("query_language"),
             })
-            scoped = assess(
-                scope_rows, scope["question"], scope.get("query_language"),
-                scope.get("retrieval_mode"),
-            )
-            if scoped.get("sufficient"):
-                passing.append((scope.get("language") or "", scoped))
+            candidates.append((
+                scope.get("language") or "",
+                assess(
+                    scope_rows, scope["question"], scope.get("query_language"),
+                    scope.get("retrieval_mode"),
+                ),
+            ))
         if len(scoped_evidence) > 1:
             # Excerpts from different languages can corroborate each other:
             # pool every scope's rows, each scored on its own scope's terms.
-            pooled = assess_scoped_evidence(
+            candidates.append(("", assess_scoped_evidence(
                 scoped_evidence,
                 tokenize_fn=self._tokenize_for_lexical,
                 answer_language=answer_language,
-            )
-            if pooled.get("sufficient"):
-                passing.append(("", pooled))
-        if passing:
-            # Highest confidence cap, then fewest warnings; the language name
-            # only breaks exact ties, so scope order never decides.
-            cap_order = {"high": 0, "medium": 1, "low": 2}
-            evidence = min(
-                passing,
-                key=lambda item: (
-                    cap_order.get(item[1].get("confidence_cap"), 3),
-                    len(item[1].get("warnings") or []),
-                    item[0],
-                ),
-            )[1]
+            )))
+        scoped_decision = strongest_evidence(candidates)
+        if scoped_decision is not None and (
+            scoped_decision.get("sufficient")
+            or covered >= {self._chunk_identity(row) for row in sources}
+        ):
+            # A failed scoped decision stands when the scopes cover every
+            # source: retrying unscoped would judge rows in a mode or language
+            # that did not produce them.
+            evidence = scoped_decision
         if evidence is None:
             evidence = assess(sources, evidence_question or question, evidence_language)
         if not evidence["sufficient"]:
