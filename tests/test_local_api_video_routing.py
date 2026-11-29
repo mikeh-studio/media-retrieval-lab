@@ -1043,6 +1043,8 @@ def test_rank_merge_keeps_close_language_pools_level(monkeypatch):
         ("off", "language_pool_percentile", ["en", "en", "ja", "ja"]),
         ("0.05", "language_pool_percentile", ["en", "en", "ja", "ja"]),
         ("", "language_scoped_relevance", ["en", "en", "ja", "ja"]),
+        ("", "language_pool_zscore", ["en", "en", "ja", "ja"]),
+        ("0.01", "language_pool_median", ["en", "en", "en", "ja"]),
         ("0.01", "language_pool_percentile", ["en", "en", "en", "ja"]),
     ],
 )
@@ -1053,6 +1055,21 @@ def test_pool_gap_setting_and_score_source(monkeypatch, setting, fusion, expecte
     service._route_query_variants = _pool_route(0.045, 0.025, fusion=fusion)
     result = service.retrieve_video_first("starter timing", k=4, video_top_k=2, agentic=False)
     assert sorted(_languages(result)) == expected
+
+
+def test_pool_gap_uses_the_pool_score_before_the_translated_penalty(monkeypatch):
+    """A translated-query penalty shapes the shortlist, not the chunk merge."""
+    service = _pool_gap_service(monkeypatch)
+    route = _pool_route(0.0, -0.03)
+    routed = route()
+    routed["results"][0]["variant_hits"] = [{"language": "en", "pool_score": 0.0}]
+    routed["results"][1]["variant_hits"] = [{"language": "ja", "pool_score": 0.0}]
+    service._route_query_variants = lambda *args, **kwargs: routed
+    result = service.retrieve_video_first("starter timing", k=4, video_top_k=2, agentic=False)
+    assert sorted(_languages(result)) == ["en", "en", "ja", "ja"]
+    fusion = result["retrieval"]["details"]["multilingual_retrieval"]
+    assert fusion["trailing_languages"] == []
+    assert fusion["pool_strengths"] == [pytest.approx(0.0), pytest.approx(0.0)]
 
 
 def test_negative_pool_gap_is_rejected(monkeypatch):
