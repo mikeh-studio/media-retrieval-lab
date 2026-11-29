@@ -428,11 +428,14 @@ if openai is not None:  # pragma: no branch
 def answer_grounding_kwargs(retrieval: dict) -> dict:
     """Return the ``ask_with_sources`` evidence arguments a retrieval asks for.
 
-    Video-first retrieval records ``answer_grounding`` when every kept chunk
-    comes from one language scope; the final evidence check then uses that
-    scope's question and query language instead of the original question.
+    Video-first retrieval records ``answer_grounding`` when its chunks come from
+    language scopes. With one scope, the final evidence check uses that scope's
+    question and query language instead of the original question. With several,
+    each scope's chunks are checked against its own question.
     """
     grounding = (retrieval.get("details") or {}).get("answer_grounding") or {}
+    if grounding.get("scopes"):
+        return {"evidence_scopes": list(grounding["scopes"])}
     if not grounding.get("question"):
         return {}
     return {
@@ -4048,6 +4051,32 @@ class LocalRAGService:
             }
             if len(retained) == 1 and None not in retained:
                 grounding_language = retained.pop()
+            elif None not in retained:
+                # Chunks from several languages survived. Each scope's chunks
+                # are checked against that scope's question, as routing did, so
+                # a merge that kept a minority of one scope's chunks cannot
+                # fail the check its evidence passed. The original language
+                # goes first.
+                scopes = sorted(
+                    (stage for stage in final_language_stages if stage["language"] in retained),
+                    key=lambda stage: stage["language"] != original_variant["language"],
+                )
+                retrieval_details["answer_grounding"] = {
+                    "answer_language": expansion["query_language"],
+                    "scopes": [
+                        {
+                            "language": stage["language"],
+                            "question": variants_by_language.get(
+                                stage["language"], original_variant
+                            )["query"],
+                            "query_language": variants_by_language.get(
+                                stage["language"], original_variant
+                            )["query_language"],
+                            "video_ids": list(stage.get("video_ids") or []),
+                        }
+                        for stage in scopes
+                    ],
+                }
         if grounding_language is not None:
             grounding_variant = variants_by_language.get(
                 grounding_language,
@@ -7996,7 +8025,15 @@ class LocalRAGService:
         max_output_tokens: int = ASK_MAX_TOKENS,
         strict_evidence: bool = False,
         output_language: Optional[str] = None,
+        evidence_scopes: Optional[List[dict]] = None,
     ) -> dict:
+        """Answer from ``sources`` after the grounded-evidence check.
+
+        ``evidence_scopes`` (each a ``question``, ``query_language`` and
+        ``video_ids``) checks each scope's sources against its own question; the
+        first scope that passes is the evidence. If none does, the check falls
+        back to every source against ``evidence_question`` or ``question``.
+        """
         scoped_provider = str(provider or DEFAULT_ASK_PROVIDER).strip().lower()
         if scoped_provider not in ASK_PROVIDERS:
             raise ValueError(_provider_error_message())
@@ -8026,14 +8063,30 @@ class LocalRAGService:
         # Explicitly selected canonical passages do not carry trusted retrieval
         # scores. Do not apply the retrieval-score gate to this separate flow;
         # ask the model to abstain when the selected evidence is insufficient.
-        evidence = {"sufficient": True, "warnings": [], "confidence_cap": "medium"} if strict_evidence else assess_grounded_answer_evidence(
-            question=evidence_question or question,
-            rows=sources,
-            retrieval_mode=retrieval_mode,
-            tokenize_fn=self._tokenize_for_lexical,
-            answer_language=answer_language,
-            query_language=evidence_language,
-        )
+        def assess(rows, scope_question, scope_language):
+            return assess_grounded_answer_evidence(
+                question=scope_question,
+                rows=rows,
+                retrieval_mode=retrieval_mode,
+                tokenize_fn=self._tokenize_for_lexical,
+                answer_language=answer_language,
+                query_language=scope_language,
+            )
+
+        evidence = None
+        if strict_evidence:
+            evidence = {"sufficient": True, "warnings": [], "confidence_cap": "medium"}
+        for scope in [] if strict_evidence else evidence_scopes or []:
+            scope_ids = set(scope.get("video_ids") or [])
+            scope_rows = [row for row in sources if row.get("video_id") in scope_ids]
+            if not scope_rows or not scope.get("question"):
+                continue
+            scoped = assess(scope_rows, scope["question"], scope.get("query_language"))
+            if scoped.get("sufficient"):
+                evidence = scoped
+                break
+        if evidence is None:
+            evidence = assess(sources, evidence_question or question, evidence_language)
         if not evidence["sufficient"]:
             return {
                 "status": "insufficient_evidence",
