@@ -93,8 +93,10 @@ match, while a low percentile follows the pool's unrelated sources.
 A pool of fewer than three videos has no percentile of its own, which happens
 when a language has only one or two sources in the library. Such a pool is
 scored against its sources' backgrounds instead: each source's mean relevance on
-a fixed list of unrelated everyday questions in its language
-(`BACKGROUND_QUERIES` in `multilingual/video_routing.py`). The background holds
+a fixed list of unrelated everyday questions
+(`BACKGROUND_QUERIES` in `multilingual/video_routing.py`), written in the
+language of the query that searches the pool: the pool's own language, or the
+original language when translation failed. The background holds
 the embedding model's bias for that language and source. The larger pools supply
 the query's offset, how far their 25th percentile sits above their own sources'
 backgrounds, which is added to the small pool's background so both land on the
@@ -102,7 +104,8 @@ same scale. When every pool is small, each is scored against its backgrounds
 alone. Backgrounds are computed on first use, only when a small pool is routed,
 and cached per source until the library changes; `background_languages` in the
 routing details lists the pools scored this way. A language with no background
-list, or a failed background lookup, falls back to scoring the small pool
+list, or a failed background lookup (including one whose chunk scores were
+unavailable, which is retried on the next query), falls back to scoring the small pool
 against every candidate, as does `zscore`. Add a translation of the list when
 adding a language.
 

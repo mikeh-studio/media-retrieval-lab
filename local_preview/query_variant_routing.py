@@ -131,8 +131,9 @@ def route_query_variants(
     keeps its unpenalized score, so a clear cross-language match is never dropped.
     ``score_margin`` also routes up to three more candidates scoring within that
     margin of the last one (0.005 by default; 0 turns it off). ``max_results``
-    caps the shortlist. ``source_backgrounds(language, video_ids)`` returns each
-    source's mean relevance on unrelated queries; it is only called when a
+    caps the shortlist. ``source_backgrounds(language, video_ids, query_language=...)``
+    returns each source's mean relevance on unrelated queries written in the
+    language of the query that searches that pool; it is only called when a
     language pool has fewer than ``MIN_POOL_SIZE`` sources.
     """
     started_at = clock()
@@ -205,7 +206,11 @@ def route_query_variants(
         backgrounds = []
         for (variant, _), raw_pool in zip(routed_variants, raw_pools):
             try:
-                backgrounds.append(source_backgrounds(variant["language"], list(raw_pool)))
+                backgrounds.append(source_backgrounds(
+                    variant["language"],
+                    list(raw_pool),
+                    query_language=variant.get("query_language") or variant["language"],
+                ))
             except Exception:
                 # Backgrounds only refine small pools; the fallback still ranks them.
                 backgrounds.append(None)

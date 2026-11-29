@@ -2299,3 +2299,24 @@ def test_source_backgrounds_are_cached_per_source_until_the_router_goes_stale():
     service._mark_video_router_stale()
     service._source_backgrounds("en", ["a", "b"])
     assert set(routed_scopes[count:]) == {("a", "b")}
+    # Backgrounds for an untranslated query in another language are kept apart.
+    count = len(routed_scopes)
+    service._source_backgrounds("en", ["a", "b"], query_language="ja")
+    assert set(routed_scopes[count:]) == {("a", "b")}
+
+
+def test_source_backgrounds_retry_after_chunk_scoring_fails():
+    service = local_api.LocalRAGService.__new__(local_api.LocalRAGService)
+    service.engine = SimpleNamespace(library=SimpleNamespace(videos={"a": {"chunks": [1]}}))
+    state = {"broken": True}
+
+    def route_videos(query, *, top_k, language, video_ids, rank_by_relevance):
+        if state["broken"]:
+            return {"chunk_score_error": "index missing",
+                    "results": [{"video_id": "a", "dense_score": 0.8, "lexical_score": 0.0}]}
+        return {"results": [{"video_id": "a", "dense_score": 0.5, "lexical_score": 0.0}]}
+
+    service.route_videos = route_videos
+    assert service._source_backgrounds("en", ["a"]) == {}
+    state["broken"] = False
+    assert service._source_backgrounds("en", ["a"]) == {"a": 0.5}
