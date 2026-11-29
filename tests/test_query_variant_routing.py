@@ -1,5 +1,7 @@
 """Check the language-variant routing merge and its optional gates."""
 
+import pytest
+
 from local_preview import query_variant_routing
 from local_preview.query_variant_routing import route_query_variants
 
@@ -343,15 +345,17 @@ def test_untranslated_pool_is_calibrated_in_the_query_language(monkeypatch):
     assert calls == [("en", ["a", "b", "c", "d"], "en"), ("ja", ["j"], "en")]
 
 
-def test_profile_only_live_scores_skip_background_calibration(monkeypatch):
-    """Hybrid backgrounds must not be compared with a profile-only live score."""
+@pytest.mark.parametrize("error", ["index missing", ""])
+def test_profile_only_live_scores_skip_background_calibration(monkeypatch, error):
+    """Hybrid backgrounds must not be compared with a profile-only live score,
+    even when the error has no message."""
     monkeypatch.delenv(query_variant_routing.POOL_NORMALIZATION_ENV, raising=False)
 
     def route(query, *, top_k, language, video_ids, rank_by_relevance):
         routed = _small_pool_route(query, top_k=top_k, language=language,
                                    video_ids=video_ids, rank_by_relevance=rank_by_relevance)
         if language == "ja":
-            routed["chunk_score_error"] = "index missing"
+            routed["chunk_score_error"] = error
         return routed
 
     calls = []

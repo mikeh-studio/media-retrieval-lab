@@ -190,7 +190,8 @@ def route_query_variants(
         )
         if not routed.get("used_fallback"):
             routed_variants.append((variant, routed.get("results") or []))
-            if routed.get("chunk_score_error"):
+            # The key marks the failure; its message can be empty (``TimeoutError()``).
+            if "chunk_score_error" in routed:
                 profile_only_languages.append(variant["language"])
 
     raw_pools = [
