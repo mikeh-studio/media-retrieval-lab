@@ -341,3 +341,24 @@ def test_untranslated_pool_is_calibrated_in_the_query_language(monkeypatch):
     route_query_variants(expansion, top_k=3, route_videos=_small_pool_route,
                          source_backgrounds=_backgrounds(levels, calls))
     assert calls == [("en", ["a", "b", "c", "d"], "en"), ("ja", ["j"], "en")]
+
+
+def test_profile_only_live_scores_skip_background_calibration(monkeypatch):
+    """Hybrid backgrounds must not be compared with a profile-only live score."""
+    monkeypatch.delenv(query_variant_routing.POOL_NORMALIZATION_ENV, raising=False)
+
+    def route(query, *, top_k, language, video_ids, rank_by_relevance):
+        routed = _small_pool_route(query, top_k=top_k, language=language,
+                                   video_ids=video_ids, rank_by_relevance=rank_by_relevance)
+        if language == "ja":
+            routed["chunk_score_error"] = "index missing"
+        return routed
+
+    calls = []
+    levels = {"a": 0.40, "b": 0.40, "c": 0.40, "d": 0.40, "j": 0.93}
+    routed = route_query_variants(SMALL_POOL_EXPANSION, top_k=3, route_videos=route,
+                                  source_backgrounds=_backgrounds(levels, calls))
+    assert calls == []
+    assert routed["background_languages"] == []
+    # The all-candidate fallback still ranks the lone source.
+    assert routed["video_ids"][0] == "j"

@@ -105,7 +105,8 @@ alone. Backgrounds are computed on first use, only when a small pool is routed,
 and cached per source until the library changes; `background_languages` in the
 routing details lists the pools scored this way. A language with no background
 list, or a failed background lookup (including one whose chunk scores were
-unavailable, which is retried on the next query), falls back to scoring the small pool
+unavailable, which is retried on the next query), or a query whose own routing
+lost its chunk scores, falls back to scoring the small pool
 against every candidate, as does `zscore`. Add a translation of the list when
 adding a language.
 
