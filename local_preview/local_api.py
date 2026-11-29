@@ -1241,25 +1241,34 @@ class LocalRAGService:
             "translation_error": translation_error,
         }
 
-    def _source_backgrounds(self, language: str, video_ids: List[str]) -> dict:
+    def _source_backgrounds(
+        self, language: str, video_ids: List[str], query_language: Optional[str] = None
+    ) -> dict:
         """Return cached background relevance for sources in one language.
 
         Computed on first use from the background queries, so only libraries
         with a small language pool pay for it. The cache is cleared whenever the
         router is marked stale, and a source's entry also lapses when its chunk
-        count changes.
+        count changes. ``query_language`` is the language of the query that
+        searches this pool; it differs from ``language`` when translation failed.
         """
         cache = getattr(self, "source_background_cache", None)
         if cache is None:
             cache = self.source_background_cache = {}
         videos = self.engine.library.videos
 
+        query_language = query_language or language
+
         def key(video_id):
-            return (video_id, language, len((videos.get(video_id) or {}).get("chunks") or []))
+            chunks = len((videos.get(video_id) or {}).get("chunks") or [])
+            return (video_id, language, query_language, chunks)
 
         missing = [video_id for video_id in video_ids if key(video_id) not in cache]
         if missing:
-            for video_id, value in source_backgrounds(self.route_videos, language, missing).items():
+            found = source_backgrounds(
+                self.route_videos, language, missing, query_language=query_language
+            )
+            for video_id, value in found.items():
                 cache[key(video_id)] = value
         return {video_id: cache[key(video_id)] for video_id in video_ids if key(video_id) in cache}
 

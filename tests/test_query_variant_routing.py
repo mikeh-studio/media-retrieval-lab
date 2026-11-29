@@ -250,9 +250,9 @@ def _small_pool_route(query, *, top_k, language, video_ids, rank_by_relevance):
 
 
 def _backgrounds(levels, calls=None):
-    def lookup(language, video_ids):
+    def lookup(language, video_ids, query_language=None):
         if calls is not None:
-            calls.append((language, sorted(video_ids)))
+            calls.append((language, sorted(video_ids), query_language))
         return {video_id: levels[video_id] for video_id in video_ids if video_id in levels}
     return lookup
 
@@ -318,7 +318,7 @@ def _pool_route_for_tests():
 def test_missing_or_failing_backgrounds_keep_the_all_candidate_fallback(monkeypatch):
     monkeypatch.delenv(query_variant_routing.POOL_NORMALIZATION_ENV, raising=False)
 
-    def broken(language, video_ids):
+    def broken(language, video_ids, query_language=None):
         raise RuntimeError("router down")
 
     for lookup in (broken, _backgrounds({"a": 0.4, "b": 0.4, "c": 0.4, "d": 0.4})):
@@ -326,3 +326,18 @@ def test_missing_or_failing_backgrounds_keep_the_all_candidate_fallback(monkeypa
                                       route_videos=_small_pool_route, source_backgrounds=lookup)
         assert routed["video_ids"][0] == "j"
         assert routed["background_languages"] == []
+
+
+def test_untranslated_pool_is_calibrated_in_the_query_language(monkeypatch):
+    """A pool searched with the untranslated English query gets English backgrounds."""
+    monkeypatch.delenv(query_variant_routing.POOL_NORMALIZATION_ENV, raising=False)
+    expansion = {"variants": [
+        dict(SMALL_POOL_EXPANSION["variants"][0], query_language="en"),
+        dict(SMALL_POOL_EXPANSION["variants"][1], kind="untranslated_fallback",
+             query_language="en"),
+    ]}
+    calls = []
+    levels = {"a": 0.40, "b": 0.40, "c": 0.40, "d": 0.40, "j": 0.80}
+    route_query_variants(expansion, top_k=3, route_videos=_small_pool_route,
+                         source_backgrounds=_backgrounds(levels, calls))
+    assert calls == [("en", ["a", "b", "c", "d"], "en"), ("ja", ["j"], "en")]

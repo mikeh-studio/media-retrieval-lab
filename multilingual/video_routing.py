@@ -68,14 +68,19 @@ BACKGROUND_QUERIES = {
 }
 
 
-def source_backgrounds(route_videos, language: str, video_ids) -> dict:
-    """Return each source's mean relevance on the language's background queries.
+def source_backgrounds(route_videos, language: str, video_ids, query_language=None) -> dict:
+    """Return each source's mean relevance on unrelated background queries.
 
-    ``route_videos`` is called like ``LocalRAGService.route_videos``. Sources
-    absent from every routed result, and languages with no query list, get no
-    background.
+    The sources are searched as ``language``, as Ask searches that pool, with
+    background queries written in ``query_language`` (default ``language``): a
+    pool searched with an untranslated query is calibrated with queries in that
+    query's language. ``route_videos`` is called like
+    ``LocalRAGService.route_videos``. Sources missing from any routed result, and
+    query languages with no list, get no background. A probe that fell back, or
+    lost its chunk scores, makes the whole lookup fail, so it can be retried.
     """
-    queries = BACKGROUND_QUERIES.get(str(language or "").strip().lower())
+    query_language = str(query_language or language or "").strip().lower()
+    queries = BACKGROUND_QUERIES.get(query_language)
     video_ids = list(video_ids)
     if not queries or not video_ids:
         return {}
@@ -88,7 +93,9 @@ def source_backgrounds(route_videos, language: str, video_ids) -> dict:
             video_ids=video_ids,
             rank_by_relevance=True,
         )
-        if routed.get("used_fallback"):
+        # Profile-only scores sit on another scale than the hybrid ones the
+        # query is routed with, so they must not become a cached background.
+        if routed.get("used_fallback") or routed.get("chunk_score_error"):
             return {}
         for row in routed.get("results") or []:
             totals.setdefault(row["video_id"], []).append(
