@@ -439,7 +439,8 @@ def strongest_evidence(candidates) -> Optional[dict]:
     """Return the strongest of ``(label, assessment)`` pairs, or ``None``.
 
     A passing assessment beats a failing one; then the higher confidence cap,
-    then fewer warnings. The label only breaks exact ties, so the order the
+    then fewer warnings, then support for the whole question over support for
+    only part of it. The label only breaks exact ties, so the order the
     candidates come in never decides.
     """
     candidates = [(label or "", assessment) for label, assessment in candidates if assessment]
@@ -451,6 +452,7 @@ def strongest_evidence(candidates) -> Optional[dict]:
             not item[1].get("sufficient"),
             EVIDENCE_CAP_ORDER.get(item[1].get("confidence_cap"), 3),
             len(item[1].get("warnings") or []),
+            item[1].get("reason_code") == "partial_question_support",
             item[0],
         ),
     )[1]
