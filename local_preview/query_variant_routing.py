@@ -134,7 +134,8 @@ def route_query_variants(
     caps the shortlist. ``source_backgrounds(language, video_ids, query_language=...)``
     returns each source's mean relevance on unrelated queries written in the
     language of the query that searches that pool; it is only called when a
-    language pool has fewer than ``MIN_POOL_SIZE`` sources.
+    language pool has fewer than ``MIN_POOL_SIZE`` sources, and not when any
+    language's live routing lost its chunk scores (``chunk_score_error``).
     """
     started_at = clock()
     if translated_penalty is None:
@@ -166,6 +167,8 @@ def route_query_variants(
     fused = {}
     route_attempts = []
     routed_variants = []
+    # Languages whose live scores lost their chunk evidence and are profile-only.
+    profile_only_languages = []
     for variant in expansion["variants"]:
         routed = route_videos(
             variant["query"],
@@ -187,6 +190,8 @@ def route_query_variants(
         )
         if not routed.get("used_fallback"):
             routed_variants.append((variant, routed.get("results") or []))
+            if routed.get("chunk_score_error"):
+                profile_only_languages.append(variant["language"])
 
     raw_pools = [
         {
@@ -202,6 +207,9 @@ def route_query_variants(
         and source_backgrounds is not None
         and pool_normalization in SHIFT_NORMALIZATIONS
         and any(len(pool) < MIN_POOL_SIZE for pool in raw_pools)
+        # Backgrounds are hybrid scores; a profile-only live score is on another
+        # scale, so this query keeps the all-candidate fallback.
+        and not profile_only_languages
     ):
         backgrounds = []
         for (variant, _), raw_pool in zip(routed_variants, raw_pools):
