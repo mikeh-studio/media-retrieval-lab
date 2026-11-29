@@ -1994,3 +1994,84 @@ def test_pool_exactly_at_the_gap_stays_level(monkeypatch, strengths, expected):
     service._route_query_variants = _pool_route(*strengths)
     result = service.retrieve_video_first("starter timing", k=4, video_top_k=2, agentic=False)
     assert result["retrieval"]["details"]["multilingual_retrieval"]["trailing_languages"] == expected
+
+
+def _gate_lift_setup(monkeypatch, service):
+    monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
+    monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+    monkeypatch.setattr(
+        local_api, "assess_grounded_answer_evidence",
+        lambda **kwargs: {"sufficient": False, "reason_code": "fixture", "warnings": [],
+                          "confidence_cap": "low"})
+    # Only an English and a Japanese chunk together pass.
+    monkeypatch.setattr(
+        local_api, "assess_scoped_evidence",
+        lambda scopes, **kwargs: {
+            "sufficient": sum(1 for scope in scopes if scope["rows"]) > 1,
+            "reason_code": "fixture", "warnings": [], "confidence_cap": "medium"})
+
+    def retrieve(query, **kwargs):
+        language = kwargs["language"]
+        rows = [{"video_id": kwargs["video_ids"][0], "chunk_index": index, "text": query,
+                 "language": language, "rank": index + 1, "dense_score": 0.8,
+                 "start": 0.0, "end": 1.0}
+                for index in range(2)]
+        return {"results": rows, "details": {"status": "ok", "duration_ms": 1.0, "stages": {}},
+                "retrieval_mode": "hybrid"}
+
+    service.retrieve = retrieve
+    service._route_query_variants = _pool_route(0.045, 0.013)
+
+
+def test_pool_gap_is_lifted_when_the_shortlist_covers_the_library(monkeypatch):
+    """With no wider scope left, a gated merge that loses the evidence is redone
+    with every language level instead of ending in an abstention."""
+    service = _multilingual_service()
+    _gate_lift_setup(monkeypatch, service)
+    result = service.retrieve_video_first("starter timing", k=2, video_top_k=2, agentic=False)
+    stages = result["retrieval"]["details"]["video_routing"]["stages"]
+    assert [stage["scope"] for stage in stages] == ["routed_top_k"]
+    assert stages[0]["pool_gap_lifted"] is True
+    assert stages[0]["sufficient"] is True
+    assert sorted(_languages(result)) == ["en", "ja"]
+
+
+def test_pool_gap_stays_when_a_wider_scope_exists(monkeypatch):
+    service = _multilingual_service()
+    service.engine.library.videos["other_video"] = {"language": "en"}
+    _gate_lift_setup(monkeypatch, service)
+    result = service.retrieve_video_first("starter timing", k=2, video_top_k=2, agentic=False)
+    stages = result["retrieval"]["details"]["video_routing"]["stages"]
+    assert stages[0]["scope"] == "routed_top_k"
+    assert stages[0]["pool_gap_lifted"] is False
+    assert stages[0]["sufficient"] is False
+
+
+def test_reused_warnings_follow_asks_answer_language(monkeypatch):
+    """A request's language override makes routing word its warnings in Japanese;
+    Ask answers the English question with English warnings (real assessment)."""
+    service = _english_question_service()
+    expansion = service._expand_query_for_video_languages()
+    service._expand_query_for_video_languages = lambda *args, **kwargs: {
+        **expansion, "query_language": "ja"}
+    monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
+    monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+
+    def retrieve(query, **kwargs):
+        language = kwargs["language"]
+        rows = [] if language == "en" else [
+            {"video_id": "ja_video", "chunk_index": 0, "language": "ja", "rank": 1,
+             "text": "サワードウのスターターは焼く4時間前に餌をあげるべきです。",
+             "dense_score": 0.9, "lexical_score": 9.0, "start": 0.0, "end": 1.0}]
+        return {"results": rows, "details": {"status": "ok", "duration_ms": 1.0, "stages": {}},
+                "retrieval_mode": "hybrid"}
+
+    service.retrieve = retrieve
+    service._route_query_variants = _pool_route(0.030, 0.030)
+    retrieval, result = _routing_and_ask(
+        service, "When should the sourdough starter be fed before baking?", 2, agentic=False)
+    evidence = retrieval["details"]["answer_grounding"]["evidence"]["assessment"]
+    assert any("抜粋" in warning for warning in evidence["warnings"])
+    assert result["status"] == "answered"
+    assert "The answer relies mainly on a single excerpt." in result["warnings"]
+    assert not any("抜粋" in warning for warning in result["warnings"])
