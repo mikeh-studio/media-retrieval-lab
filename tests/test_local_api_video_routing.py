@@ -2257,3 +2257,13 @@ def test_fingerprint_tells_a_missing_score_from_a_null_one():
     row = {"video_id": "v", "chunk_index": 0, "text": "x", "score": 0.95}
     fingerprint = local_api.LocalRAGService._evidence_fingerprint
     assert fingerprint([row]) != fingerprint([{**row, "dense_score": None}])
+
+
+def test_whole_question_support_beats_partial_support_on_a_tie():
+    single = {"sufficient": True, "confidence_cap": "medium", "reason_code": "strong_single_chunk",
+              "warnings": ["The answer relies mainly on a single excerpt."]}
+    partial = {"sufficient": True, "confidence_cap": "medium",
+               "reason_code": "partial_question_support",
+               "warnings": ["The excerpts match only part of the question."]}
+    for candidates in ([("en", single), ("", partial)], [("", partial), ("en", single)]):
+        assert local_api.strongest_evidence(candidates) is single
