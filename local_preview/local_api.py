@@ -2699,6 +2699,28 @@ class LocalRAGService:
         return results
 
     @staticmethod
+    def _evidence_fingerprint(rows: List[dict]) -> str:
+        """Hash the chunks an evidence decision was made on: identity, text, times.
+
+        A chunk can keep its identity while its text changes (an agentic context
+        read widens it), so a decision is only reused for identical content.
+        """
+        parts = sorted(
+            json.dumps(
+                [
+                    LocalRAGService._chunk_identity(row),
+                    str(row.get("text") or ""),
+                    row.get("start"),
+                    row.get("end"),
+                ],
+                ensure_ascii=False,
+                default=str,
+            )
+            for row in rows
+        )
+        return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+    @staticmethod
     def _chunk_identity(row: dict) -> str:
         video_id = row.get("video_id", "")
         chunk_index = row.get("chunk_index")
@@ -3540,7 +3562,8 @@ class LocalRAGService:
             ):
                 return [False] * len(strengths)
             best = max(strengths)
-            weak = [best - strength > pool_gap for strength in strengths]
+            # A pool exactly at the gap stays level despite float rounding.
+            weak = [best - strength > pool_gap + 1e-9 for strength in strengths]
             if any(w and p for w, p in zip(weak, preferred)) and not any(
                 p and not w for w, p in zip(weak, preferred)
             ):
@@ -3608,6 +3631,9 @@ class LocalRAGService:
                         # The merge renumbers ranks; Ask's per-scope evidence
                         # check needs the rank routing assessed this chunk at.
                         merged[key]["scope_rank"] = int(row.get("rank") or rank)
+                        # The merge also rewrites ``score``; rows without a dense
+                        # score are judged on it, so keep the scope's own value.
+                        merged[key]["scope_score"] = row.get("score")
                     entry = merged[key]
                     if effective_merge == "dense":
                         # Cosine similarity is comparable across language searches;
@@ -3794,12 +3820,15 @@ class LocalRAGService:
 
                     def reassess(rows, scoped_query=scoped_query, retrieval=scoped_retrieval):
                         # Same check retrieve_agentic applies to its own rows.
+                        # Scored in the language inferred from the query, as
+                        # retrieve_agentic scores it; warnings in Ask's language.
                         return assess_grounded_answer_evidence(
                             question=scoped_query,
                             rows=rows,
                             retrieval_mode=retrieval.get("retrieval_mode", retrieval_mode),
                             tokenize_fn=self._tokenize_for_lexical,
-                            answer_language=self._infer_query_language(scoped_query),
+                            answer_language=expansion["query_language"],
+                            query_language=self._infer_query_language(scoped_query),
                         )
                 else:
                     scoped_retrieval = self.retrieve(
@@ -3872,6 +3901,8 @@ class LocalRAGService:
                         # The mode this scope's rows were scored in; an agentic
                         # keyword search is lexical even under a hybrid request.
                         "retrieval_mode": scoped_retrieval.get("retrieval_mode", retrieval_mode),
+                        # The query language this scope's evidence was judged in.
+                        "assessment_language": scope_terms[-1]["query_language"],
                         "sufficient": scoped_sufficient,
                         "pool_strength": scope_strengths[-1],
                         "reason_code": (
@@ -4029,6 +4060,9 @@ class LocalRAGService:
                                 self._chunk_identity(row)
                                 for row in retrieval.get("results") or []
                             ),
+                            "evidence_fingerprint": self._evidence_fingerprint(
+                                retrieval.get("results") or []
+                            ),
                         }
                         if retained_evidence is not None
                         else {}
@@ -4168,7 +4202,8 @@ class LocalRAGService:
                             "question": variants_by_language.get(
                                 stage["language"], original_variant
                             )["query"],
-                            "query_language": variants_by_language.get(
+                            "query_language": stage.get("assessment_language")
+                            or variants_by_language.get(
                                 stage["language"], original_variant
                             )["query_language"],
                             "video_ids": list(stage.get("video_ids") or []),
@@ -4182,9 +4217,14 @@ class LocalRAGService:
                 grounding_language,
                 original_variant,
             )
+            grounding_stage = next(
+                (stage for stage in final_language_stages if stage["language"] == grounding_language),
+                {},
+            )
             retrieval_details["answer_grounding"] = {
                 "question": grounding_variant["query"],
-                "query_language": grounding_variant["query_language"],
+                "query_language": grounding_stage.get("assessment_language")
+                or grounding_variant["query_language"],
                 "answer_language": expansion["query_language"],
                 **({"scopes": grounding_scopes["scopes"]} if grounding_scopes else {}),
             }
@@ -4195,6 +4235,7 @@ class LocalRAGService:
             retrieval_details["answer_grounding"]["evidence"] = {
                 "assessment": final_stage["evidence"],
                 "chunk_ids": final_stage["evidence_chunk_ids"],
+                "fingerprint": final_stage["evidence_fingerprint"],
             }
         return {
             "retrieval": retrieval,
@@ -8150,7 +8191,8 @@ class LocalRAGService:
         check falls back to every source against ``evidence_question`` or
         ``question``. ``evidence_assessment`` (``assessment`` and ``chunk_ids``)
         is routing's decision on the chunks it kept; it is reused as is when
-        ``sources`` are exactly those chunks, so both checks always agree.
+        ``sources`` are exactly those chunks with the same text and times
+        (``fingerprint``), so both checks always agree.
         """
         scoped_provider = str(provider or DEFAULT_ASK_PROVIDER).strip().lower()
         if scoped_provider not in ASK_PROVIDERS:
@@ -8194,17 +8236,25 @@ class LocalRAGService:
         evidence = None
         if strict_evidence:
             evidence = {"sufficient": True, "warnings": [], "confidence_cap": "medium"}
-        elif evidence_assessment and evidence_assessment.get("assessment"):
-            source_ids = sorted(self._chunk_identity(row) for row in sources)
-            if source_ids == sorted(evidence_assessment.get("chunk_ids") or []):
-                evidence = dict(evidence_assessment["assessment"])
+        elif (
+            evidence_assessment
+            and evidence_assessment.get("assessment")
+            and evidence_assessment.get("fingerprint")
+            == self._evidence_fingerprint(sources)
+        ):
+            # Same chunks with the same text and times: routing's decision holds.
+            evidence = dict(evidence_assessment["assessment"])
         candidates = []
         scoped_evidence = []
         covered = set()
         for scope in [] if evidence is not None else evidence_scopes or []:
             scope_ids = set(scope.get("video_ids") or [])
             scope_rows = [
-                {**row, "rank": row.get("scope_rank") or row.get("rank")}
+                {
+                    **row,
+                    "rank": row.get("scope_rank") or row.get("rank"),
+                    **({"score": row["scope_score"]} if "scope_score" in row else {}),
+                }
                 for row in sources
                 if row.get("video_id") in scope_ids
             ]
