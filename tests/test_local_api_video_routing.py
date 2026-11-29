@@ -1586,3 +1586,80 @@ def test_final_check_keeps_the_strongest_passing_scope(monkeypatch, order):
     assert result["status"] == "answered"
     assert result["confidence"] == "high"
     assert single not in result["warnings"]
+
+
+def _english_question_service():
+    service = _multilingual_service()
+    service._expand_query_for_video_languages = lambda *args, **kwargs: {
+        "query_language": "en", "translation_applied": True, "translation_error": None,
+        "variants": [
+            {"language": "en", "query": "When should the sourdough starter be fed before baking?",
+             "query_language": "en", "kind": "original", "video_ids": ["en_video"]},
+            {"language": "ja", "query": "サワードウのスターターは焼く前にいつ餌をあげるべきですか？",
+             "query_language": "ja", "kind": "translated", "video_ids": ["ja_video"]},
+        ],
+    }
+    return service
+
+
+def test_final_check_uses_each_scopes_effective_retrieval_mode(monkeypatch):
+    """An agentic keyword search scores its rows as lexical under a hybrid request;
+    Ask's final check must score them the same way (real evidence assessment)."""
+    service = _english_question_service()
+    monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
+    monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+    texts = {"en": ["Sourdough starter timing before baking matters.", "We fed it before baking."],
+             "ja": ["今日は天気が良いです。"]}
+
+    def retrieve_agentic(query, **kwargs):
+        language = kwargs["language"]
+        rows = [{"video_id": kwargs["video_ids"][0], "chunk_index": index, "language": language,
+                 "rank": index + 1, "text": text, "lexical_score": 9.0 - index,
+                 "start": 0.0, "end": 1.0}
+                for index, text in enumerate(texts[language])]
+        return {"retrieval": {"retrieval_mode": "lexical", "details": {}, "results": rows},
+                "sufficient": language == "en"}
+
+    service.retrieve_agentic = retrieve_agentic
+    service._route_query_variants = _pool_route(0.030, 0.030)
+    question = "When should the sourdough starter be fed before baking?"
+    outcome = service.retrieve_video_first(question, k=3, video_top_k=2, agentic=True,
+                                           retrieval_mode="hybrid")
+    retrieval = outcome["retrieval"]
+    scopes = retrieval["details"]["answer_grounding"]["scopes"]
+    assert {scope["language"]: scope["retrieval_mode"] for scope in scopes} == {
+        "en": "lexical", "ja": "lexical"}
+
+    _answer_stub(service)
+    result = service.ask_with_sources(question, retrieval["results"], provider="chatgpt",
+                                      retrieval_mode="hybrid",
+                                      **local_api.answer_grounding_kwargs(retrieval))
+    assert result["status"] == "answered"
+
+
+def test_final_check_counts_corroborating_excerpts_across_languages(monkeypatch):
+    """One English and one Japanese excerpt confirm the same fact. Each alone is a
+    single excerpt; together they are multi-chunk support (real evidence assessment)."""
+    service = _english_question_service()
+    sources = [
+        {"video_id": "en_video", "chunk_index": 0, "language": "en", "rank": 1, "scope_rank": 1,
+         "text": "Feed the sourdough starter four hours before baking.",
+         "dense_score": 0.90, "lexical_score": 9.0, "start": 0.0, "end": 1.0},
+        {"video_id": "ja_video", "chunk_index": 0, "language": "ja", "rank": 2, "scope_rank": 1,
+         "text": "サワードウのスターターは焼く4時間前に餌をあげるべきです。",
+         "dense_score": 0.90, "lexical_score": 9.0, "start": 0.0, "end": 1.0},
+    ]
+    scopes = [
+        {"language": "en", "question": "When should the sourdough starter be fed before baking?",
+         "query_language": "en", "video_ids": ["en_video"], "retrieval_mode": "hybrid"},
+        {"language": "ja", "question": "サワードウのスターターは焼く前にいつ餌をあげるべきですか？",
+         "query_language": "ja", "video_ids": ["ja_video"], "retrieval_mode": "hybrid"},
+    ]
+    _answer_stub(service)
+    for order in (scopes, scopes[::-1]):
+        result = service.ask_with_sources(
+            "When should the sourdough starter be fed before baking?", sources,
+            provider="chatgpt", retrieval_mode="hybrid", evidence_scopes=order)
+        assert result["status"] == "answered"
+        assert result["confidence"] == "high"
+        assert "The answer relies mainly on a single excerpt." not in result["warnings"]
