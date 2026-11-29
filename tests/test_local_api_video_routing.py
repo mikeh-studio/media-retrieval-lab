@@ -1366,3 +1366,59 @@ def test_merge_that_drops_the_passing_chunk_is_not_sufficient(monkeypatch):
     assert stages[0]["sufficient"] is False
     # Insufficient routed evidence moves on to the whole library instead of stopping.
     assert stages[-1]["scope"] == "global_fallback"
+
+
+def test_one_language_merge_grounds_the_final_check_in_that_language(monkeypatch):
+    """Both scopes are searched but only Japanese chunks are kept, so Ask's final
+    evidence check uses the Japanese question it was routed with."""
+    service = _multilingual_service()
+    monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
+    checks = []
+
+    def assess(**kwargs):
+        checks.append((kwargs["question"], kwargs.get("query_language")))
+        return {"sufficient": bool(kwargs["rows"]) and kwargs["question"] == "発酵のタイミング",
+                "reason_code": "fixture", "warnings": [], "confidence_cap": "medium"}
+
+    monkeypatch.setattr(local_api, "assess_grounded_answer_evidence", assess)
+
+    def retrieve(query, **kwargs):
+        language = kwargs["language"]
+        rows = [] if language == "en" else [
+            {"video_id": "ja_video", "chunk_index": index, "text": query, "language": "ja",
+             "lexical_score": 5.0 - index, "start": 0.0, "end": 1.0}
+            for index in range(4)
+        ]
+        return {"results": rows, "details": {"status": "ok", "duration_ms": 1.0, "stages": {}},
+                "retrieval_mode": "lexical"}
+
+    service.retrieve = retrieve
+    outcome = service.retrieve_video_first("starter timing", k=4, video_top_k=2, agentic=False)
+    retrieval = outcome["retrieval"]
+    stage = retrieval["details"]["video_routing"]["stages"][0]
+    assert [part["language"] for part in stage["language_stages"]] == ["en", "ja"]
+    assert {row["language"] for row in retrieval["results"]} == {"ja"}
+    assert retrieval["details"]["answer_grounding"] == {
+        "question": "発酵のタイミング", "query_language": "ja", "answer_language": "en"}
+
+    service._resolve_llm_model = lambda provider, model: "test-model"
+    service._llm_text_response = lambda **kwargs: {
+        "provider": "chatgpt", "model": "test-model",
+        "text": json.dumps({
+            "status": "answered", "confidence": "medium", "answer": "Timing [1].",
+            "citations": [{"citation_id": 1, "reason": "Covers timing."}],
+            "warnings": [], "has_conflict": False,
+        }),
+    }
+    checks.clear()
+    result = service.ask_with_sources(
+        "starter timing", retrieval["results"], provider="chatgpt",
+        retrieval_mode=retrieval["retrieval_mode"],
+        **local_api.answer_grounding_kwargs(retrieval),
+    )
+    assert checks == [("発酵のタイミング", "ja")]
+    assert result["status"] == "answered"
+
+
+def test_answer_grounding_kwargs_are_empty_without_grounding():
+    assert local_api.answer_grounding_kwargs({"details": {}}) == {}

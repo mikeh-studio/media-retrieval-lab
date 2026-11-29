@@ -425,6 +425,22 @@ if openai is not None:  # pragma: no branch
     )
 
 
+def answer_grounding_kwargs(retrieval: dict) -> dict:
+    """Return the ``ask_with_sources`` evidence arguments a retrieval asks for.
+
+    Video-first retrieval records ``answer_grounding`` when every kept chunk
+    comes from one language scope; the final evidence check then uses that
+    scope's question and query language instead of the original question.
+    """
+    grounding = (retrieval.get("details") or {}).get("answer_grounding") or {}
+    if not grounding.get("question"):
+        return {}
+    return {
+        "evidence_question": grounding["question"],
+        "evidence_language": grounding.get("query_language"),
+    }
+
+
 class SummaryGenerationError(RuntimeError):
     """Raised when transcript summarization repeatedly fails to produce valid output."""
 
@@ -4014,8 +4030,25 @@ class LocalRAGService:
         retrieval_details = retrieval.setdefault("details", {})
         retrieval_details["video_routing"] = routing_details
         final_language_stages = routing_stages[-1].get("language_stages") or []
+        grounding_language = None
         if len(final_language_stages) == 1:
             grounding_language = final_language_stages[0]["language"]
+        elif final_language_stages:
+            # The merge can keep chunks from one language only, for example when
+            # the other scope found nothing or trailed. Those chunks are checked
+            # against that language's question, as routing checked them.
+            stage_language = {
+                video_id: stage["language"]
+                for stage in final_language_stages
+                for video_id in stage.get("video_ids") or []
+            }
+            retained = {
+                stage_language.get(row.get("video_id"))
+                for row in retrieval.get("results") or []
+            }
+            if len(retained) == 1 and None not in retained:
+                grounding_language = retained.pop()
+        if grounding_language is not None:
             grounding_variant = variants_by_language.get(
                 grounding_language,
                 original_variant,
@@ -9679,14 +9712,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                     "retrieval_mode": retrieval["retrieval_mode"],
                     "model": model_override,
                 }
-                answer_grounding = (
-                    (retrieval.get("details") or {}).get("answer_grounding") or {}
-                )
-                if answer_grounding.get("question"):
-                    ask_kwargs["evidence_question"] = answer_grounding["question"]
-                    ask_kwargs["evidence_language"] = answer_grounding.get(
-                        "query_language"
-                    )
+                ask_kwargs.update(answer_grounding_kwargs(retrieval))
                 result = SERVICE.ask_with_sources(
                     question,
                     retrieval["results"],
