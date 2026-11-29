@@ -189,6 +189,9 @@ DEFAULT_MULTILINGUAL_CHUNK_MERGE = "rrf"
 # pool-relative score) is ranked after the others. "off" keeps equal shares.
 MULTILINGUAL_POOL_GAP_ENV = "YT_RAG_MULTILINGUAL_POOL_GAP"
 DEFAULT_MULTILINGUAL_POOL_GAP = 0.02
+# The gap is in relevance units, so it only applies to routing scores that shift
+# relevance by a baseline; z-scored pools are left level.
+POOL_GAP_FUSIONS = ("language_pool_percentile", "language_pool_median")
 HYBRID_OPTIMIZED_WEIGHTS = {
     "dense": 0.475,
     "lexical": 0.475,
@@ -3644,18 +3647,34 @@ class LocalRAGService:
                 "results": rows,
             }
 
+        def pool_strength(row):
+            """Return a routed source's pool score before any translated-query penalty.
+
+            The penalty only shapes the shortlist; a source that made it should
+            not have its language's chunks ranked last for it as well.
+            """
+            hits = [
+                float(hit["pool_score"])
+                for hit in row.get("variant_hits") or []
+                if hit.get("pool_score") is not None
+            ]
+            if hits:
+                return max(hits)
+            return float(row["score"]) if row.get("score") is not None else None
+
         def run_scope(scope_ids, scope_label, route=None):
             """Retrieve inside one scope; ``route`` is the routing that chose it."""
             nonlocal final_outcome
-            # Only pool-relative routing scores compare across languages.
+            # Only shift-based pool scores compare across languages on the gap's
+            # scale; z-scores are in standard deviations.
             route_scores = (
                 {
-                    row["video_id"]: float(row["score"])
+                    row["video_id"]: score
                     for row in route.get("results") or []
-                    if row.get("score") is not None
+                    for score in [pool_strength(row)]
+                    if score is not None
                 }
-                if route
-                and str(route.get("fusion") or "").startswith("language_pool_")
+                if route and route.get("fusion") in POOL_GAP_FUSIONS
                 else {}
             )
             if scope_ids is None and len(expansion["variants"]) == 1:

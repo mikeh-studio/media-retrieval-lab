@@ -104,8 +104,10 @@ are merged by rank, alternating between languages. Set
 Alternating gives a language an equal share of the `k` chunks even when its
 sources only reached the shortlist as near ties. So under rank merge, a language
 whose best routed source scores more than 0.02 below the best language's (on
-the routing's pool-relative score) is ranked after the other languages and only
-fills the slots they leave. The exception is a trailing language whose evidence
+the routing's pool-relative score, before any translated-query penalty) is
+ranked after the other languages and only fills the slots they leave. The gap is
+in relevance units, so it applies to the `percentile` and `median` baselines
+only; under `zscore` the languages stay level. The exception is a trailing language whose evidence
 passed when no leading language's did. Set `YT_RAG_MULTILINGUAL_POOL_GAP` to
 change the gap, or to `off` to keep equal shares.
 `multilingual_retrieval.pool_strengths` and `trailing_languages` record the
