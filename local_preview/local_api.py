@@ -431,18 +431,18 @@ def answer_grounding_kwargs(retrieval: dict) -> dict:
 
     Video-first retrieval records ``answer_grounding`` when its chunks come from
     language scopes. With one scope, the final evidence check uses that scope's
-    question and query language instead of the original question. With several,
-    each scope's chunks are checked against its own question.
+    question and query language instead of the original question. When several
+    scopes were searched, ``scopes`` also lets the check judge each surviving
+    scope's chunks on its own question, retrieval mode and ranks.
     """
     grounding = (retrieval.get("details") or {}).get("answer_grounding") or {}
+    kwargs = {}
     if grounding.get("scopes"):
-        return {"evidence_scopes": list(grounding["scopes"])}
-    if not grounding.get("question"):
-        return {}
-    return {
-        "evidence_question": grounding["question"],
-        "evidence_language": grounding.get("query_language"),
-    }
+        kwargs["evidence_scopes"] = list(grounding["scopes"])
+    if grounding.get("question"):
+        kwargs["evidence_question"] = grounding["question"]
+        kwargs["evidence_language"] = grounding.get("query_language")
+    return kwargs
 
 
 class SummaryGenerationError(RuntimeError):
@@ -3491,9 +3491,10 @@ class LocalRAGService:
             pool_gap = None
         elif pool_gap_setting:
             pool_gap = float(pool_gap_setting)
-            if pool_gap < 0:
+            if not math.isfinite(pool_gap) or pool_gap < 0:
                 raise ValueError(
-                    f"Multilingual pool gap must not be negative: {pool_gap!r}"
+                    "Multilingual pool gap must be a finite, non-negative number "
+                    f"(or off): {pool_gap_setting!r}"
                 )
         else:
             pool_gap = DEFAULT_MULTILINGUAL_POOL_GAP
@@ -3865,6 +3866,34 @@ class LocalRAGService:
                     )
                     for (passed, check), scoped in zip(scope_checks, retrievals)
                 )
+            sufficient_by_pooling = False
+            if len(retrievals) > 1 and not sufficient:
+                # Excerpts from different languages can corroborate each other.
+                # Judge the kept chunks together, each on its own scope's terms,
+                # the same way Ask's final check does, before widening.
+                kept = {
+                    self._chunk_identity(row) for row in retrieval.get("results") or []
+                }
+                pooled = assess_scoped_evidence(
+                    [
+                        {
+                            "question": scoped_query,
+                            "query_language": query_language,
+                            "retrieval_mode": scoped.get("retrieval_mode", retrieval_mode),
+                            "rows": [
+                                row
+                                for row in scoped.get("results") or []
+                                if self._chunk_identity(row) in kept
+                            ],
+                        }
+                        for (_, scoped_query, query_language, _), scoped in zip(
+                            grouped_scopes, retrievals
+                        )
+                    ],
+                    tokenize_fn=self._tokenize_for_lexical,
+                    answer_language=expansion["query_language"],
+                )
+                sufficient = sufficient_by_pooling = bool(pooled.get("sufficient"))
             if agentic:
                 if len(agentic_outcomes) == 1:
                     final_outcome = agentic_outcomes[0]
@@ -3945,6 +3974,7 @@ class LocalRAGService:
                     "result_count": len(retrieval.get("results") or []),
                     "sufficient": sufficient,
                     "sufficient_before_merge": sufficient_before_merge,
+                    "sufficient_by_pooling": sufficient_by_pooling,
                     "language_stages": language_stages,
                 }
             )
@@ -4043,6 +4073,7 @@ class LocalRAGService:
         retrieval_details["video_routing"] = routing_details
         final_language_stages = routing_stages[-1].get("language_stages") or []
         grounding_language = None
+        grounding_scopes = None
         if len(final_language_stages) == 1:
             grounding_language = final_language_stages[0]["language"]
         elif final_language_stages:
@@ -4059,8 +4090,8 @@ class LocalRAGService:
                 for row in retrieval.get("results") or []
             }
             if len(retained) == 1 and None not in retained:
-                grounding_language = retained.pop()
-            elif None not in retained:
+                grounding_language = next(iter(retained))
+            if None not in retained:
                 # Chunks from several languages survived. Each scope's chunks
                 # are checked against that scope's question, as routing did, so
                 # a merge that kept a minority of one scope's chunks cannot
@@ -4070,7 +4101,9 @@ class LocalRAGService:
                     (stage for stage in final_language_stages if stage["language"] in retained),
                     key=lambda stage: stage["language"] != original_variant["language"],
                 )
-                retrieval_details["answer_grounding"] = {
+                # Scopes carry each search's mode and ranks; with one survivor
+                # they also keep Ask's check on that search's own terms.
+                grounding_scopes = {
                     "answer_language": expansion["query_language"],
                     "scopes": [
                         {
@@ -4096,7 +4129,10 @@ class LocalRAGService:
                 "question": grounding_variant["query"],
                 "query_language": grounding_variant["query_language"],
                 "answer_language": expansion["query_language"],
+                **({"scopes": grounding_scopes["scopes"]} if grounding_scopes else {}),
             }
+        elif grounding_scopes:
+            retrieval_details["answer_grounding"] = grounding_scopes
         return {
             "retrieval": retrieval,
             "agentic_outcome": final_outcome,
