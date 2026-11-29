@@ -2320,3 +2320,23 @@ def test_source_backgrounds_retry_after_chunk_scoring_fails():
     assert service._source_backgrounds("en", ["a"]) == {}
     state["broken"] = False
     assert service._source_backgrounds("en", ["a"]) == {"a": 0.5}
+
+
+def test_source_backgrounds_retry_after_a_messageless_chunk_timeout(monkeypatch):
+    """``TimeoutError()`` has an empty message; the failed probe must still not be
+    cached, and the first lookup after recovery uses hybrid scores."""
+    monkeypatch.delenv(local_api.VIDEO_ROUTER_SCORE_ENV, raising=False)
+    state = {"broken": True}
+
+    def search(query, *, language, video_ids):
+        if state["broken"]:
+            raise TimeoutError()
+        return {"a": [0.36]}
+
+    service, _ = _hybrid_service(search)
+    routed = service.route_videos("q", top_k=1, language="en", video_ids=["a"])
+    assert routed["chunk_score_error"] == "TimeoutError"
+    assert service._source_backgrounds("en", ["a"]) == {}
+    state["broken"] = False
+    # Profile 0.84 and chunk 0.36 average to 0.60, without clearing the cache.
+    assert service._source_backgrounds("en", ["a"]) == {"a": pytest.approx(0.60)}

@@ -95,7 +95,7 @@ def source_backgrounds(route_videos, language: str, video_ids, query_language=No
         )
         # Profile-only scores sit on another scale than the hybrid ones the
         # query is routed with, so they must not become a cached background.
-        if routed.get("used_fallback") or routed.get("chunk_score_error"):
+        if routed.get("used_fallback") or "chunk_score_error" in routed:
             return {}
         for row in routed.get("results") or []:
             totals.setdefault(row["video_id"], []).append(
@@ -192,7 +192,9 @@ def route_with_chunk_scores(router, library, query, *, top_k, language=None, vid
         )
     except Exception as exc:
         # Profile scores alone still give a usable shortlist.
-        return {**shortlist, "chunk_scores_available": False, "chunk_score_error": str(exc)}
+        # Some exceptions have no message (``TimeoutError()``); keep the error readable.
+        error = str(exc) or type(exc).__name__
+        return {**shortlist, "chunk_scores_available": False, "chunk_score_error": error}
     return blend_chunk_scores(profiled, chunk_route_scores(best), top_k=top_k)
 
 
