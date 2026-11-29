@@ -1479,3 +1479,110 @@ def test_mixed_merge_checks_each_language_against_its_own_question(monkeypatch):
     # The original language is checked first; the Japanese scope then passes.
     assert checks == [("starter timing", ["en"]), ("発酵のタイミング", ["ja"])]
     assert result["status"] == "answered"
+
+
+def _answer_stub(service, confidence="high"):
+    service._resolve_llm_model = lambda provider, model: "test-model"
+    service._llm_text_response = lambda **kwargs: {
+        "provider": "chatgpt", "model": "test-model",
+        "text": json.dumps({
+            "status": "answered", "confidence": confidence, "answer": "Timing [1].",
+            "citations": [{"citation_id": 1, "reason": "Covers timing."}],
+            "warnings": [], "has_conflict": False,
+        }),
+    }
+
+
+def test_final_check_uses_each_chunks_rank_in_its_own_scope(monkeypatch):
+    """Routing accepted two English chunks at scoped ranks 1 and 2; an interleaved
+    Japanese chunk pushes the second to merged rank 3. Ask must judge them at the
+    ranks routing did, so the two checks agree."""
+    service = _multilingual_service()
+    service._expand_query_for_video_languages = lambda *args, **kwargs: {
+        "query_language": "ja", "translation_applied": True, "translation_error": None,
+        "variants": [
+            {"language": "ja", "query": "発酵のタイミング", "query_language": "ja",
+             "kind": "original", "video_ids": ["ja_video"]},
+            {"language": "en", "query": "starter timing", "query_language": "en",
+             "kind": "translated", "video_ids": ["en_video"]},
+        ],
+    }
+    monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
+    monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+
+    def assess(**kwargs):
+        # Needs two English chunks in the top two ranks.
+        top = [row for row in kwargs["rows"]
+               if row["language"] == "en" and int(row["rank"]) <= 2]
+        passed = kwargs["question"] == "starter timing" and len(top) >= 2
+        return {"sufficient": passed, "reason_code": "fixture", "warnings": [],
+                "confidence_cap": "high"}
+
+    monkeypatch.setattr(local_api, "assess_grounded_answer_evidence", assess)
+
+    def retrieve(query, **kwargs):
+        language = kwargs["language"]
+        count = 2 if language == "en" else 1
+        rows = [
+            {"video_id": kwargs["video_ids"][0], "chunk_index": index, "text": query,
+             "language": language, "rank": index + 1, "lexical_score": 5.0 - index,
+             "start": 0.0, "end": 1.0}
+            for index in range(count)
+        ]
+        return {"results": rows, "details": {"status": "ok", "duration_ms": 1.0, "stages": {}},
+                "retrieval_mode": "lexical"}
+
+    service.retrieve = retrieve
+    service._route_query_variants = _pool_route(0.030, 0.030)
+    outcome = service.retrieve_video_first("発酵のタイミング", k=3, video_top_k=2, agentic=False)
+    retrieval = outcome["retrieval"]
+    assert [(row["language"], row["rank"]) for row in retrieval["results"]] == [
+        ("en", 1), ("ja", 2), ("en", 3)]
+    assert retrieval["details"]["video_routing"]["stages"][0]["sufficient"] is True
+
+    _answer_stub(service)
+    result = service.ask_with_sources(
+        "発酵のタイミング", retrieval["results"], provider="chatgpt",
+        retrieval_mode=retrieval["retrieval_mode"],
+        **local_api.answer_grounding_kwargs(retrieval),
+    )
+    assert result["status"] == "answered"
+
+
+@pytest.mark.parametrize("order", [("en", "ja"), ("ja", "en")])
+def test_final_check_keeps_the_strongest_passing_scope(monkeypatch, order):
+    """One supporting English chunk and three supporting Japanese chunks both pass;
+    the Japanese assessment is stronger, whichever scope is checked first."""
+    service = _multilingual_service()
+    single = "The answer relies mainly on one excerpt."
+
+    def assess(**kwargs):
+        rows = kwargs["rows"]
+        if len(rows) >= 3:
+            return {"sufficient": True, "warnings": [], "confidence_cap": "high"}
+        return {"sufficient": True, "warnings": [single], "confidence_cap": "medium"}
+
+    monkeypatch.setattr(local_api, "assess_grounded_answer_evidence", assess)
+    sources = [
+        {"video_id": "en_video", "chunk_index": 0, "text": "starter timing", "language": "en",
+         "rank": 1, "scope_rank": 1, "start": 0.0, "end": 1.0},
+    ] + [
+        {"video_id": "ja_video", "chunk_index": index, "text": "発酵のタイミング",
+         "language": "ja", "rank": index + 2, "scope_rank": index + 1,
+         "start": 0.0, "end": 1.0}
+        for index in range(3)
+    ]
+    scopes = {
+        "en": {"language": "en", "question": "starter timing", "query_language": "en",
+               "video_ids": ["en_video"]},
+        "ja": {"language": "ja", "question": "発酵のタイミング", "query_language": "ja",
+               "video_ids": ["ja_video"]},
+    }
+    _answer_stub(service)
+    result = service.ask_with_sources(
+        "starter timing", sources, provider="chatgpt", retrieval_mode="lexical",
+        evidence_scopes=[scopes[language] for language in order],
+    )
+    assert result["status"] == "answered"
+    assert result["confidence"] == "high"
+    assert single not in result["warnings"]

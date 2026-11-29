@@ -3573,7 +3573,12 @@ class LocalRAGService:
                         from_preferred.add(key)
                     if scope_weak:
                         from_weak.add(key)
-                    entry = merged.setdefault(key, dict(row))
+                    if key not in merged:
+                        merged[key] = dict(row)
+                        # The merge renumbers ranks; Ask's per-scope evidence
+                        # check needs the rank routing assessed this chunk at.
+                        merged[key]["scope_rank"] = int(row.get("rank") or rank)
+                    entry = merged[key]
                     if effective_merge == "dense":
                         # Cosine similarity is comparable across language searches;
                         # rank is not. Lexical-only hits carry no dense score.
@@ -8030,9 +8035,11 @@ class LocalRAGService:
         """Answer from ``sources`` after the grounded-evidence check.
 
         ``evidence_scopes`` (each a ``question``, ``query_language`` and
-        ``video_ids``) checks each scope's sources against its own question; the
-        first scope that passes is the evidence. If none does, the check falls
-        back to every source against ``evidence_question`` or ``question``.
+        ``video_ids``) checks each scope's sources against its own question, at
+        the rank each source had in its own scope's search (``scope_rank``), as
+        routing assessed them. The strongest passing assessment is the evidence,
+        whatever order the scopes come in. If none passes, the check falls back
+        to every source against ``evidence_question`` or ``question``.
         """
         scoped_provider = str(provider or DEFAULT_ASK_PROVIDER).strip().lower()
         if scoped_provider not in ASK_PROVIDERS:
@@ -8076,15 +8083,31 @@ class LocalRAGService:
         evidence = None
         if strict_evidence:
             evidence = {"sufficient": True, "warnings": [], "confidence_cap": "medium"}
+        passing = []
         for scope in [] if strict_evidence else evidence_scopes or []:
             scope_ids = set(scope.get("video_ids") or [])
-            scope_rows = [row for row in sources if row.get("video_id") in scope_ids]
+            scope_rows = [
+                {**row, "rank": row.get("scope_rank") or row.get("rank")}
+                for row in sources
+                if row.get("video_id") in scope_ids
+            ]
             if not scope_rows or not scope.get("question"):
                 continue
             scoped = assess(scope_rows, scope["question"], scope.get("query_language"))
             if scoped.get("sufficient"):
-                evidence = scoped
-                break
+                passing.append((scope.get("language") or "", scoped))
+        if passing:
+            # Highest confidence cap, then fewest warnings; the language name
+            # only breaks exact ties, so scope order never decides.
+            cap_order = {"high": 0, "medium": 1, "low": 2}
+            evidence = min(
+                passing,
+                key=lambda item: (
+                    cap_order.get(item[1].get("confidence_cap"), 3),
+                    len(item[1].get("warnings") or []),
+                    item[0],
+                ),
+            )[1]
         if evidence is None:
             evidence = assess(sources, evidence_question or question, evidence_language)
         if not evidence["sufficient"]:
