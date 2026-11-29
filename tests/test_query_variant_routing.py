@@ -233,3 +233,96 @@ def test_negative_score_margin_is_rejected():
     expansion, route = _margin_route(MARGIN_SCORES)
     with pytest.raises(ValueError, match="score margin"):
         route_query_variants(expansion, top_k=2, route_videos=route, score_margin=-0.1)
+
+
+SMALL_POOL_EXPANSION = {"variants": [
+    {"query": "q", "language": "en", "kind": "original", "video_ids": ["a", "b", "c", "d"]},
+    {"query": "q", "language": "ja", "kind": "translated", "video_ids": ["j"]},
+]}
+SMALL_POOL_SCORES = {"en": [("a", 0.46), ("b", 0.45), ("c", 0.44), ("d", 0.30)],
+                     "ja": [("j", 0.95)]}
+
+
+def _small_pool_route(query, *, top_k, language, video_ids, rank_by_relevance):
+    rows = SMALL_POOL_SCORES[language][:top_k]
+    return {"video_ids": [v for v, _ in rows], "results": [
+        {"video_id": v, "dense_score": s, "lexical_score": 0.0} for v, s in rows]}
+
+
+def _backgrounds(levels, calls=None):
+    def lookup(language, video_ids):
+        if calls is not None:
+            calls.append((language, sorted(video_ids)))
+        return {video_id: levels[video_id] for video_id in video_ids if video_id in levels}
+    return lookup
+
+
+def test_small_pool_is_scored_against_its_source_backgrounds(monkeypatch):
+    monkeypatch.delenv(query_variant_routing.POOL_NORMALIZATION_ENV, raising=False)
+
+    def route(ja_background):
+        levels = {"a": 0.40, "b": 0.40, "c": 0.40, "d": 0.40, "j": ja_background}
+        return route_query_variants(SMALL_POOL_EXPANSION, top_k=3, route_videos=_small_pool_route,
+                                    source_backgrounds=_backgrounds(levels))
+
+    # The model scores the lone Japanese source high on everything, so its 0.95 is
+    # no stronger a match than the English ones and it drops below them.
+    biased = route(0.93)
+    assert biased["video_ids"] == ["a", "b", "c"]
+    # The English 25th percentile (0.335) sits 0.065 below the English backgrounds,
+    # so the Japanese baseline is 0.93 - 0.065 and the source scores 0.085, short of
+    # the near-tie margin below "c" (0.105).
+    assert biased["background_languages"] == ["ja"]
+    # Against a lower background the same score is a real match and leads.
+    assert route(0.80)["video_ids"][0] == "j"
+
+
+def test_background_baseline_carries_the_query_offset_from_the_large_pool():
+    pools = [{"a": 0.46, "b": 0.45, "c": 0.44, "d": 0.30}, {"j": 0.95}]
+    backgrounds = [{"a": 0.40, "b": 0.40, "c": 0.40, "d": 0.40}, {"j": 0.93}]
+    large, small = query_variant_routing.background_baselines(pools, backgrounds, "percentile")
+    assert large is None
+    assert abs(small - (0.93 + (0.335 - 0.40))) < 1e-9
+
+
+def test_without_a_large_pool_every_pool_uses_its_backgrounds():
+    pools = [{"a": 0.50, "b": 0.48}, {"j": 0.60}]
+    backgrounds = [{"a": 0.40, "b": 0.42}, {"j": 0.55}]
+    baselines = query_variant_routing.background_baselines(pools, backgrounds, "percentile")
+    assert [round(value, 9) for value in baselines] == [0.41, 0.55]
+    # An incomplete set is not comparable, so every pool keeps the fallback.
+    assert query_variant_routing.background_baselines(
+        pools, [{"a": 0.40}, {"j": 0.55}], "percentile") == [None, None]
+
+
+def test_backgrounds_are_skipped_for_large_pools_and_zscore(monkeypatch):
+    monkeypatch.delenv(query_variant_routing.POOL_NORMALIZATION_ENV, raising=False)
+    calls = []
+    routed = route_query_variants(POOL_EXPANSION, top_k=2, route_videos=_pool_route_for_tests(),
+                                  source_backgrounds=_backgrounds({}, calls))
+    assert calls == [] and routed["background_languages"] == []
+    routed = route_query_variants(SMALL_POOL_EXPANSION, top_k=3, route_videos=_small_pool_route,
+                                  pool_normalization="zscore",
+                                  source_backgrounds=_backgrounds({}, calls))
+    assert calls == [] and routed["background_languages"] == []
+
+
+def _pool_route_for_tests():
+    def route(query, *, top_k, language, video_ids, rank_by_relevance):
+        rows = POOL_SCORES[language][:top_k]
+        return {"video_ids": [v for v, _ in rows], "results": [
+            {"video_id": v, "dense_score": s, "lexical_score": 0.0} for v, s in rows]}
+    return route
+
+
+def test_missing_or_failing_backgrounds_keep_the_all_candidate_fallback(monkeypatch):
+    monkeypatch.delenv(query_variant_routing.POOL_NORMALIZATION_ENV, raising=False)
+
+    def broken(language, video_ids):
+        raise RuntimeError("router down")
+
+    for lookup in (broken, _backgrounds({"a": 0.4, "b": 0.4, "c": 0.4, "d": 0.4})):
+        routed = route_query_variants(SMALL_POOL_EXPANSION, top_k=3,
+                                      route_videos=_small_pool_route, source_backgrounds=lookup)
+        assert routed["video_ids"][0] == "j"
+        assert routed["background_languages"] == []

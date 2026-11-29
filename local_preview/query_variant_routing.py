@@ -32,8 +32,62 @@ SCORE_MARGIN_ENV = "YT_RAG_ROUTING_SCORE_MARGIN"
 DEFAULT_SCORE_MARGIN = 0.005
 SCORE_MARGIN_MAX_EXTRA = 3
 # A pool smaller than this has no useful baseline of its own (a lone video always
-# sits at its own median), so it is scored against every candidate instead.
+# sits at its own median). It is scored against its sources' background relevance
+# when one is available (see ``background_baselines``), else against every candidate.
 MIN_POOL_SIZE = 3
+
+
+SHIFT_NORMALIZATIONS = ("percentile", "median")
+
+
+def pool_center(values, method: str) -> float:
+    """Return the baseline a shift normalization subtracts from a pool's scores."""
+    values = list(values)
+    if method == "median":
+        return median(values)
+    return quantiles(values, n=100)[POOL_BASELINE_PERCENTILE - 1] if len(values) > 1 else values[0]
+
+
+def background_baselines(pools: list, backgrounds: list, method: str) -> list:
+    """Return a baseline for each pool too small to have one, or ``None``.
+
+    ``pools`` holds each language pool's ``{video_id: relevance}``; ``backgrounds``
+    holds each pool's ``{video_id: mean relevance on unrelated queries}`` (``None``
+    when unknown). A source's background carries the embedding model's bias for
+    its language, which does not depend on how many sources share that language.
+    The query's own offset, how far its baseline sits above the sources'
+    backgrounds, is taken from the pools large enough to have a baseline, so the
+    small pool lands on their scale. With no large pool every pool is scored
+    against its own backgrounds. A small pool without complete backgrounds gets
+    ``None`` and keeps the fallback to every candidate.
+    """
+
+    def background(index):
+        known = backgrounds[index] or {}
+        if not pools[index] or any(video_id not in known for video_id in pools[index]):
+            return None
+        return mean(known[video_id] for video_id in pools[index])
+
+    small = [len(pool) < MIN_POOL_SIZE for pool in pools]
+    if method not in SHIFT_NORMALIZATIONS or not any(small):
+        return [None] * len(pools)
+    offsets = []
+    for index, pool in enumerate(pools):
+        if small[index] or not pool:
+            continue
+        level = background(index)
+        if level is None:
+            return [None] * len(pools)
+        offsets.append(pool_center(pool.values(), method) - level)
+    offset = mean(offsets) if offsets else 0.0
+    baselines = []
+    for index in range(len(pools)):
+        level = background(index) if small[index] or not offsets else None
+        baselines.append(None if level is None else level + offset)
+    if not offsets and any(baseline is None for baseline in baselines):
+        # Without a large pool, only a complete set of backgrounds is comparable.
+        return [None] * len(pools)
+    return baselines
 
 
 def normalize_pool(scores: dict, method: str, reference: Optional[list] = None) -> dict:
@@ -44,15 +98,8 @@ def normalize_pool(scores: dict, method: str, reference: Optional[list] = None) 
     if not scores:
         return {}
     values = list(reference) if reference else list(scores.values())
-    if method == "percentile":
-        center = (
-            quantiles(values, n=100)[POOL_BASELINE_PERCENTILE - 1]
-            if len(values) > 1
-            else values[0]
-        )
-        return {key: value - center for key, value in scores.items()}
-    if method == "median":
-        center = median(values)
+    if method in SHIFT_NORMALIZATIONS:
+        center = pool_center(values, method)
         return {key: value - center for key, value in scores.items()}
     center, spread = mean(values), max(pstdev(values), MIN_POOL_STDEV)
     return {key: (value - center) / spread for key, value in scores.items()}
@@ -70,6 +117,7 @@ def route_query_variants(
     penalty_spares_best: Optional[bool] = None,
     score_margin: Optional[float] = None,
     max_results: Optional[int] = None,
+    source_backgrounds: Optional[Callable] = None,
 ) -> dict:
     """Route each language scope and combine candidates by comparable evidence.
 
@@ -83,7 +131,9 @@ def route_query_variants(
     keeps its unpenalized score, so a clear cross-language match is never dropped.
     ``score_margin`` also routes up to three more candidates scoring within that
     margin of the last one (0.005 by default; 0 turns it off). ``max_results``
-    caps the shortlist.
+    caps the shortlist. ``source_backgrounds(language, video_ids)`` returns each
+    source's mean relevance on unrelated queries; it is only called when a
+    language pool has fewer than ``MIN_POOL_SIZE`` sources.
     """
     started_at = clock()
     if translated_penalty is None:
@@ -145,16 +195,37 @@ def route_query_variants(
         for _, candidates in routed_variants
     ]
     all_scores = [score for pool in raw_pools for score in pool.values()]
-    for (variant, candidates), raw_pool in zip(routed_variants, raw_pools):
-        pool_scores = (
-            normalize_pool(
+    baselines = [None] * len(raw_pools)
+    if (
+        normalize
+        and source_backgrounds is not None
+        and pool_normalization in SHIFT_NORMALIZATIONS
+        and any(len(pool) < MIN_POOL_SIZE for pool in raw_pools)
+    ):
+        backgrounds = []
+        for (variant, _), raw_pool in zip(routed_variants, raw_pools):
+            try:
+                backgrounds.append(source_backgrounds(variant["language"], list(raw_pool)))
+            except Exception:
+                # Backgrounds only refine small pools; the fallback still ranks them.
+                backgrounds.append(None)
+        baselines = background_baselines(raw_pools, backgrounds, pool_normalization)
+    background_languages = [
+        variant["language"]
+        for (variant, _), raw_pool, baseline in zip(routed_variants, raw_pools, baselines)
+        if baseline is not None and len(raw_pool) < MIN_POOL_SIZE
+    ]
+    for (variant, candidates), raw_pool, baseline in zip(routed_variants, raw_pools, baselines):
+        if not normalize:
+            pool_scores = {}
+        elif baseline is not None:
+            pool_scores = {key: value - baseline for key, value in raw_pool.items()}
+        else:
+            pool_scores = normalize_pool(
                 raw_pool,
                 pool_normalization,
                 reference=all_scores if len(raw_pool) < MIN_POOL_SIZE else None,
             )
-            if normalize
-            else {}
-        )
         for rank, candidate in enumerate(candidates, start=1):
             video_id = candidate["video_id"]
             dense_score = candidate.get("dense_score")
@@ -251,5 +322,6 @@ def route_query_variants(
             else "language_scoped_rrf"
         ),
         "route_attempts": route_attempts,
+        "background_languages": background_languages,
         "latency_ms": round((clock() - started_at) * 1000, 3),
     }
