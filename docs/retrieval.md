@@ -113,12 +113,14 @@ change the gap, or to `off` to keep equal shares.
 `multilingual_retrieval.pool_strengths` and `trailing_languages` record the
 scores and which languages were ranked last.
 At the `k` cut, a tie goes to the chunk from a language whose evidence passed
-the sufficiency check. Routing stops at a scope only if that evidence survives
-the merge, or if the kept chunks of all languages pass together, each judged
-against its own language's question, retrieval mode and rank, so excerpts that
-corroborate each other across languages count. Otherwise it widens as for
-insufficient evidence. Ask's final evidence check judges the kept chunks the
-same way.
+the sufficiency check. After the merge, routing decides once on the chunks it
+kept: each language's kept chunks are rechecked against that language's
+question, retrieval mode, ranks and scores, and the kept chunks of all languages
+are also judged together, so excerpts that corroborate each other across
+languages count. Routing stops at a scope only if that decision passes;
+otherwise it widens as for insufficient evidence. Ask's final evidence check
+reuses the same decision when it answers from exactly those chunks
+(`answer_grounding.evidence`), so routing and Ask never disagree.
 `video_routing.stages[].sufficient_before_merge` records the check before the
 merge.
 Stored relevance feedback still adjusts each chunk's score. If a language search
