@@ -1927,7 +1927,8 @@ def test_reused_decision_requires_the_same_chunk_text(monkeypatch):
     monkeypatch.setattr(local_api, "assess_grounded_answer_evidence", assess)
     row = {"video_id": "en_video", "chunk_index": 0, "language": "en", "rank": 1,
            "text": "Expanded context that supports the answer.", "start": 0.0, "end": 9.0}
-    decision = {"assessment": {"sufficient": True, "warnings": [], "confidence_cap": "high"},
+    decision = {"question": "q",
+                "assessment": {"sufficient": True, "warnings": [], "confidence_cap": "high"},
                 "chunk_ids": ["en_video:0"],
                 "fingerprint": local_api.LocalRAGService._evidence_fingerprint([row])}
     _answer_stub(service)
@@ -2075,3 +2076,45 @@ def test_reused_warnings_follow_asks_answer_language(monkeypatch):
     assert result["status"] == "answered"
     assert "The answer relies mainly on a single excerpt." in result["warnings"]
     assert not any("抜粋" in warning for warning in result["warnings"])
+
+
+def test_reused_grounding_requires_the_same_question(monkeypatch):
+    """Grounding made for one question must not let another skip the check."""
+    service = _english_question_service()
+    calls = []
+
+    def assess(**kwargs):
+        calls.append(kwargs["question"])
+        return {"sufficient": False, "reason_code": "fixture", "warnings": [],
+                "confidence_cap": "low"}
+
+    monkeypatch.setattr(local_api, "assess_grounded_answer_evidence", assess)
+    row = {"video_id": "en_video", "chunk_index": 0, "language": "en", "rank": 1,
+           "text": "Feed the starter four hours before baking.", "start": 0.0, "end": 1.0}
+    retrieval = {"details": {"answer_grounding": {
+        "question": "When should the starter be fed?", "query_language": "en",
+        "scopes": [{"language": "en", "question": "When should the starter be fed?",
+                    "query_language": "en", "video_ids": ["en_video"],
+                    "retrieval_mode": "hybrid"}],
+        "evidence": {"question": "When should the starter be fed?",
+                     "assessment": {"sufficient": True, "warnings": [], "confidence_cap": "high"},
+                     "chunk_ids": ["en_video:0"],
+                     "fingerprint": local_api.LocalRAGService._evidence_fingerprint([row])},
+    }}}
+    _answer_stub(service)
+    kwargs = local_api.answer_grounding_kwargs(retrieval)
+    same = service.ask_with_sources("When should the starter be fed?", [row],
+                                    provider="chatgpt", **kwargs)
+    assert same["status"] == "answered" and calls == []
+    other = service.ask_with_sources("Who painted Guernica?", [row], provider="chatgpt", **kwargs)
+    assert other["status"] == "insufficient_evidence"
+    assert calls == ["Who painted Guernica?"]
+
+
+def test_lifted_gap_keeps_the_measured_pool_strengths(monkeypatch):
+    service = _multilingual_service()
+    _gate_lift_setup(monkeypatch, service)
+    result = service.retrieve_video_first("starter timing", k=2, video_top_k=2, agentic=False)
+    fusion = result["retrieval"]["details"]["multilingual_retrieval"]
+    assert fusion["pool_strengths"] == [pytest.approx(0.045), pytest.approx(0.013)]
+    assert fusion["trailing_languages"] == []

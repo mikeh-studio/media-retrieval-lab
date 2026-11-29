@@ -3571,7 +3571,7 @@ class LocalRAGService:
                 return [False] * len(strengths)
             return weak
 
-        def merge_retrievals(retrievals, preferred=None, strengths=None):
+        def merge_retrievals(retrievals, preferred=None, strengths=None, apply_gap=True):
             """Merge language searches; ``preferred`` flags scopes whose evidence passed.
 
             At the k cut, ties go to chunks from a preferred scope, so rank fusion
@@ -3612,7 +3612,7 @@ class LocalRAGService:
             # Dense scores already weigh each language's own evidence.
             weak = (
                 weak_scopes(strengths, preferred)
-                if effective_merge == "rrf"
+                if effective_merge == "rrf" and apply_gap
                 else [False] * len(retrievals)
             )
             for scoped_retrieval, scope_preferred, scope_weak in zip(
@@ -3988,7 +3988,12 @@ class LocalRAGService:
                     # No wider scope is left to fall back to, so a pool gap that
                     # cost the evidence would end in an abstention. Merge the same
                     # rows again with every language level.
-                    ungated = merge_retrievals(retrievals, preferred=preferred_scopes)
+                    ungated = merge_retrievals(
+                        retrievals,
+                        preferred=preferred_scopes,
+                        strengths=scope_strengths,
+                        apply_gap=False,
+                    )
                     ungated.pop("_query_language", None)
                     retry = decide(ungated)
                     if retry[0]:
@@ -4258,6 +4263,8 @@ class LocalRAGService:
         final_stage = routing_stages[-1] if routing_stages else {}
         if final_stage.get("evidence") is not None and "answer_grounding" in retrieval_details:
             retrieval_details["answer_grounding"]["evidence"] = {
+                # The decision only holds for the question it was made for.
+                "question": question,
                 "assessment": final_stage["evidence"],
                 "chunk_ids": final_stage["evidence_chunk_ids"],
                 "fingerprint": final_stage["evidence_fingerprint"],
@@ -8217,11 +8224,19 @@ class LocalRAGService:
         ``question``. ``evidence_assessment`` (``assessment`` and ``chunk_ids``)
         is routing's decision on the chunks it kept; it is reused as is when
         ``sources`` are exactly those chunks with the same text and times
-        (``fingerprint``), so both checks always agree.
+        (``fingerprint``), so both checks always agree. Its ``question`` must
+        match ``question``; otherwise all the grounding arguments are ignored.
         """
         scoped_provider = str(provider or DEFAULT_ASK_PROVIDER).strip().lower()
         if scoped_provider not in ASK_PROVIDERS:
             raise ValueError(_provider_error_message())
+        if evidence_assessment and evidence_assessment.get("question") != question:
+            # Grounding made for another question says nothing about this one:
+            # drop it and assess the sources against this question.
+            evidence_assessment = None
+            evidence_scopes = None
+            evidence_question = None
+            evidence_language = None
 
         answer_language = output_language or self._infer_query_language(question)
         selected_model = self._resolve_llm_model(scoped_provider, model)
