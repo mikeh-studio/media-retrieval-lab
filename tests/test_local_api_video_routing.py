@@ -608,6 +608,8 @@ def test_english_frieren_query_routes_to_japanese_video_after_translation():
     assert details["selected_video_ids"] == ["frieren1234"]
     assert details["query_expansion"]["translation_applied"] is True
     assert details["query_expansion"]["variants"][1]["language"] == "ja"
+    # Routing's own decision on these chunks travels with the grounding.
+    assert grounding.pop("evidence")["question"] == question
     assert grounding == {
         "question": "フリーレンのポッドキャストについて詳しく教えて。何が話されましたか",
         "query_language": "ja",
@@ -711,6 +713,7 @@ def test_untranslated_fallback_keeps_source_query_language_for_grounding():
     assert japanese_variant["language"] == "ja"
     assert japanese_variant["query_language"] == "en"
     assert details["video_routing"]["stages"][0]["sufficient"] is True
+    assert details["answer_grounding"].pop("evidence")["assessment"]["sufficient"] is True
     assert details["answer_grounding"] == {
         "question": "What does the video say about loneliness?",
         "query_language": "en",
@@ -2211,3 +2214,46 @@ def test_every_evidence_warning_has_a_static_translation():
     japanese = grounded_answer.EVIDENCE_WARNING_PAIRS[2][1]
     assert grounded_answer.localize_evidence_warnings([japanese, "other"], "en") == [
         grounded_answer.EVIDENCE_WARNING_PAIRS[2][0], "other"]
+
+
+def test_single_scope_ask_reuses_routings_effective_mode_decision(monkeypatch):
+    """One language only: a hybrid search that fell back to BM25 is judged as
+    lexical by routing, and Ask reuses that decision instead of rechecking as
+    hybrid."""
+    service = local_api.LocalRAGService.__new__(local_api.LocalRAGService)
+    service.engine = SimpleNamespace(library=SimpleNamespace(videos={"en_video": {"language": "en"}}))
+    service._expand_query_for_video_languages = lambda *args, **kwargs: {
+        "query_language": "en", "translation_applied": False, "translation_error": None,
+        "variants": [{"language": "en", "query": "starter timing", "query_language": "en",
+                      "kind": "original", "video_ids": ["en_video"]}]}
+    service._route_query_variants = lambda *args, **kwargs: {
+        "video_ids": ["en_video"], "results": [{"video_id": "en_video", "score": 0.1}],
+        "used_fallback": False, "fallback_reason": None, "fusion": "language_scoped_rrf",
+        "route_attempts": []}
+    modes = []
+
+    def assess(**kwargs):
+        modes.append(kwargs["retrieval_mode"])
+        return {"sufficient": kwargs["retrieval_mode"] == "lexical", "reason_code": "fixture",
+                "warnings": [], "confidence_cap": "medium"}
+
+    monkeypatch.setattr(local_api, "assess_grounded_answer_evidence", assess)
+
+    def retrieve(query, **kwargs):
+        rows = [{"video_id": "en_video", "chunk_index": 0, "language": "en", "rank": 1,
+                 "text": query, "score": 3.0, "lexical_score": 3.0, "start": 0.0, "end": 1.0}]
+        return {"results": rows, "retrieval_mode": "hybrid",
+                "details": {"status": "ok", "duration_ms": 1.0, "stages": {},
+                            "fallback": "lexical_only"}}
+
+    service.retrieve = retrieve
+    retrieval, result = _routing_and_ask(service, "starter timing", 1, agentic=False)
+    assert retrieval["details"]["video_routing"]["stages"][0]["sufficient"] is True
+    assert result["status"] == "answered"
+    assert modes == ["lexical"]
+
+
+def test_fingerprint_tells_a_missing_score_from_a_null_one():
+    row = {"video_id": "v", "chunk_index": 0, "text": "x", "score": 0.95}
+    fingerprint = local_api.LocalRAGService._evidence_fingerprint
+    assert fingerprint([row]) != fingerprint([{**row, "dense_score": None}])

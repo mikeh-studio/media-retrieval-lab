@@ -2735,13 +2735,17 @@ class LocalRAGService:
                     str(row.get("text") or ""),
                     row.get("start"),
                     row.get("end"),
-                    row.get("language"),
-                    row.get("dense_score"),
-                    row.get("lexical_score"),
+                    # A missing score and an explicit null score are scored
+                    # differently, so key presence is part of the fingerprint.
+                    *(
+                        [key in row, row.get(key)]
+                        for key in ("language", "dense_score", "lexical_score")
+                    ),
                     # The scope's own rank and score, which the decision used,
                     # not the merge's rewritten display values.
                     row.get("scope_rank") or row.get("rank"),
-                    row.get("scope_score", row.get("score")),
+                    ["scope_score" in row or "score" in row,
+                     row.get("scope_score", row.get("score"))],
                 ],
                 ensure_ascii=False,
                 default=str,
@@ -4010,6 +4014,14 @@ class LocalRAGService:
             sufficient_by_pooling = False
             retained_evidence = None
             gate_lifted = False
+            if len(retrievals) == 1:
+                # One scope: its own check is the decision, in its effective
+                # mode; Ask reuses it for the same chunks.
+                retained_evidence = (
+                    scope_checks[0][1](retrieval.get("results") or [])
+                    if agentic
+                    else deterministic_assessments[0]
+                )
             if len(retrievals) > 1:
                 sufficient, sufficient_by_pooling, retained_evidence = decide(retrieval)
                 gated = (
