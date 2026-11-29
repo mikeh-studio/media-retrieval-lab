@@ -304,3 +304,56 @@ def test_japanese_bigrams_and_language_scope_route_to_frieren_video(tmp_path):
         video_ids=["baseball123"],
     )
     assert scoped["video_ids"] == ["baseball123"]
+
+
+def test_source_backgrounds_average_relevance_over_the_language_queries():
+    from multilingual.video_routing import BACKGROUND_QUERIES, source_backgrounds
+
+    calls = []
+
+    def route(query, *, top_k, language, video_ids, rank_by_relevance):
+        calls.append((query, language, tuple(video_ids), top_k))
+        step = len(calls) * 0.01
+        return {"results": [
+            {"video_id": "a", "dense_score": 0.4 + step, "lexical_score": 0.0},
+            {"video_id": "b", "dense_score": 0.3, "lexical_score": 0.4},
+        ] if len(calls) > 1 else [{"video_id": "a", "dense_score": 0.41, "lexical_score": 0.0}]}
+
+    levels = source_backgrounds(route, "ja", ["a", "b"])
+    queries = BACKGROUND_QUERIES["ja"]
+    assert [call[0] for call in calls] == list(queries)
+    assert all(call[1:] == ("ja", ("a", "b"), 2) for call in calls)
+    expected_a = sum(0.4 + (i + 1) * 0.01 for i in range(len(queries))) / len(queries)
+    assert abs(levels["a"] - expected_a) < 1e-9
+    # "b" was missing from one result, so it has no background.
+    assert "b" not in levels
+    assert source_backgrounds(route, "fr", ["a"]) == {}
+    assert set(BACKGROUND_QUERIES["en"]) and len(BACKGROUND_QUERIES["en"]) == len(queries)
+
+
+def test_source_backgrounds_give_up_when_routing_falls_back_or_loses_chunk_scores():
+    from multilingual.video_routing import source_backgrounds
+
+    def route(query, **kwargs):
+        return {"used_fallback": True, "results": []}
+
+    assert source_backgrounds(route, "en", ["a"]) == {}
+
+    def profile_only(query, **kwargs):
+        return {"used_fallback": False, "chunk_score_error": "index missing",
+                "results": [{"video_id": "a", "dense_score": 0.8, "lexical_score": 0.0}]}
+
+    assert source_backgrounds(profile_only, "en", ["a"]) == {}
+
+
+def test_source_backgrounds_use_query_language_questions_on_the_pool_language():
+    from multilingual.video_routing import BACKGROUND_QUERIES, source_backgrounds
+
+    calls = []
+
+    def route(query, *, top_k, language, video_ids, rank_by_relevance):
+        calls.append((query, language))
+        return {"results": [{"video_id": "j", "dense_score": 0.5, "lexical_score": 0.0}]}
+
+    assert source_backgrounds(route, "ja", ["j"], query_language="en") == {"j": 0.5}
+    assert calls == [(query, "ja") for query in BACKGROUND_QUERIES["en"]]

@@ -103,6 +103,7 @@ from multilingual.text_processing import LANGUAGE_CONFIG  # noqa: E402
 from multilingual.video_routing import (  # noqa: E402
     MultiVectorVideoRouter,
     route_with_chunk_scores,
+    source_backgrounds,
 )
 from multilingual.video_library import TranscriptRequestPaused  # noqa: E402
 from multilingual.youtube_metadata import (  # noqa: E402
@@ -1025,6 +1026,7 @@ class LocalRAGService:
             self.video_router_lock = threading.Lock()
         with self.video_router_lock:
             self.video_router = None
+            self.source_background_cache = {}
 
     def _get_video_router(self) -> MultiVectorVideoRouter:
         """Load or rebuild the separate video-level routing index lazily."""
@@ -1239,6 +1241,37 @@ class LocalRAGService:
             "translation_error": translation_error,
         }
 
+    def _source_backgrounds(
+        self, language: str, video_ids: List[str], query_language: Optional[str] = None
+    ) -> dict:
+        """Return cached background relevance for sources in one language.
+
+        Computed on first use from the background queries, so only libraries
+        with a small language pool pay for it. The cache is cleared whenever the
+        router is marked stale, and a source's entry also lapses when its chunk
+        count changes. ``query_language`` is the language of the query that
+        searches this pool; it differs from ``language`` when translation failed.
+        """
+        cache = getattr(self, "source_background_cache", None)
+        if cache is None:
+            cache = self.source_background_cache = {}
+        videos = self.engine.library.videos
+
+        query_language = query_language or language
+
+        def key(video_id):
+            chunks = len((videos.get(video_id) or {}).get("chunks") or [])
+            return (video_id, language, query_language, chunks)
+
+        missing = [video_id for video_id in video_ids if key(video_id) not in cache]
+        if missing:
+            found = source_backgrounds(
+                self.route_videos, language, missing, query_language=query_language
+            )
+            for video_id, value in found.items():
+                cache[key(video_id)] = value
+        return {video_id: cache[key(video_id)] for video_id in video_ids if key(video_id) in cache}
+
     def _route_query_variants(self, expansion: dict, *, top_k: int) -> dict:
         """Return the video shortlist for the expanded query."""
         return route_query_variants(
@@ -1246,6 +1279,7 @@ class LocalRAGService:
             top_k=top_k,
             route_videos=self.route_videos,
             max_results=MAX_VIDEO_ROUTING_TOP_K,
+            source_backgrounds=self._source_backgrounds,
         )
 
     @staticmethod
@@ -4229,6 +4263,7 @@ class LocalRAGService:
                 "error": expansion.get("translation_error"),
             },
             "route_attempts": initial_route.get("route_attempts") or [],
+            "background_languages": initial_route.get("background_languages") or [],
             "stages": routing_stages,
         }
         if initial_route.get("error"):
