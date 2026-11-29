@@ -2118,3 +2118,96 @@ def test_lifted_gap_keeps_the_measured_pool_strengths(monkeypatch):
     fusion = result["retrieval"]["details"]["multilingual_retrieval"]
     assert fusion["pool_strengths"] == [pytest.approx(0.045), pytest.approx(0.013)]
     assert fusion["trailing_languages"] == []
+
+
+def test_lexical_only_fallback_is_judged_as_lexical(monkeypatch):
+    """A hybrid search that only matched BM25 must be judged as lexical everywhere,
+    so its BM25 score is not mistaken for dense similarity."""
+    service = _english_question_service()
+    monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
+    monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+    modes = []
+
+    def assess(**kwargs):
+        modes.append(kwargs["retrieval_mode"])
+        return {"sufficient": False, "reason_code": "fixture", "warnings": [],
+                "confidence_cap": "low"}
+
+    def pooled(scopes, **kwargs):
+        modes.extend(scope["retrieval_mode"] for scope in scopes)
+        return {"sufficient": False, "reason_code": "fixture", "warnings": [],
+                "confidence_cap": "low"}
+
+    monkeypatch.setattr(local_api, "assess_grounded_answer_evidence", assess)
+    monkeypatch.setattr(local_api, "assess_scoped_evidence", pooled)
+
+    def retrieve(query, **kwargs):
+        language = kwargs["language"]
+        rows = [{"video_id": kwargs["video_ids"][0], "chunk_index": 0, "language": language,
+                 "rank": 1, "text": "starter", "score": 3.0, "lexical_score": 3.0,
+                 "start": 0.0, "end": 1.0}]
+        return {"results": rows, "retrieval_mode": "hybrid",
+                "details": {"status": "ok", "duration_ms": 1.0, "stages": {},
+                            "fallback": "lexical_only"}}
+
+    service.retrieve = retrieve
+    service._route_query_variants = _pool_route(0.030, 0.030)
+    result = service.retrieve_video_first("starter timing", k=2, video_top_k=2, agentic=False)
+    stage = result["retrieval"]["details"]["video_routing"]["stages"][0]
+    assert {part["retrieval_mode"] for part in stage["language_stages"]} == {"lexical"}
+    assert modes and set(modes) == {"lexical"}
+    assert local_api.LocalRAGService._effective_retrieval_mode(
+        {"retrieval_mode": "hybrid", "details": {"fallback": "dense_only"}}, "hybrid") == "dense"
+
+
+def test_other_question_is_judged_without_the_old_scores(monkeypatch):
+    """A Japanese baking excerpt retrieved at dense 0.9 for a starter question
+    must not pass for an unrelated question on that old score (real assessment)."""
+    service = _english_question_service()
+    row = {"video_id": "ja_video", "chunk_index": 0, "language": "ja", "rank": 1,
+           "scope_rank": 1, "dense_score": 0.9, "lexical_score": 9.0, "score": 0.9,
+           "text": "サワードウのスターターは焼く4時間前に餌をあげるべきです。",
+           "start": 0.0, "end": 1.0}
+    retrieval = {"details": {"answer_grounding": {"evidence": {
+        "question": "When should the sourdough starter be fed before baking?",
+        "assessment": {"sufficient": True, "warnings": [], "confidence_cap": "high"},
+        "chunk_ids": ["ja_video:0"],
+        "fingerprint": local_api.LocalRAGService._evidence_fingerprint([row])}}}}
+    _answer_stub(service)
+    result = service.ask_with_sources("Who painted Guernica?", [row], provider="chatgpt",
+                                      **local_api.answer_grounding_kwargs(retrieval))
+    assert result["status"] == "insufficient_evidence"
+
+
+def test_rescored_chunk_is_reassessed(monkeypatch):
+    service = _english_question_service()
+    calls = []
+
+    def assess(**kwargs):
+        calls.append(1)
+        return {"sufficient": False, "reason_code": "fixture", "warnings": [],
+                "confidence_cap": "low"}
+
+    monkeypatch.setattr(local_api, "assess_grounded_answer_evidence", assess)
+    row = {"video_id": "ja_video", "chunk_index": 0, "language": "ja", "rank": 1,
+           "dense_score": 0.9, "text": "x", "start": 0.0, "end": 1.0}
+    decision = {"question": "q", "chunk_ids": ["ja_video:0"],
+                "assessment": {"sufficient": True, "warnings": [], "confidence_cap": "high"},
+                "fingerprint": local_api.LocalRAGService._evidence_fingerprint([row])}
+    _answer_stub(service)
+    rescored = service.ask_with_sources("q", [{**row, "dense_score": 0.01}], provider="chatgpt",
+                                        evidence_assessment=decision)
+    assert rescored["status"] == "insufficient_evidence" and calls
+
+
+def test_every_evidence_warning_has_a_static_translation():
+    import re
+    from local_preview import grounded_answer
+
+    source = Path(grounded_answer.__file__).read_text(encoding="utf-8")
+    pairs = re.findall(
+        r'_warning_text\(\s*[^,()]+,\s*"((?:[^"\\]|\\.)*)"\s*,\s*"((?:[^"\\]|\\.)*)"', source)
+    assert pairs and set(pairs) <= set(grounded_answer.EVIDENCE_WARNING_PAIRS)
+    japanese = grounded_answer.EVIDENCE_WARNING_PAIRS[2][1]
+    assert grounded_answer.localize_evidence_warnings([japanese, "other"], "en") == [
+        grounded_answer.EVIDENCE_WARNING_PAIRS[2][0], "other"]
