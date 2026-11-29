@@ -89,16 +89,44 @@ DEFAULT_EMBED_MODEL = "intfloat/multilingual-e5-large"
 EMBED_MODEL_ENV = "YT_RAG_EMBED_MODEL"
 
 
+QWEN3_EMBEDDING_QUERY_PREFIX = (
+    "Instruct: Given a web search query, retrieve relevant passages that "
+    "answer the query\nQuery:"
+)
+EMBEDDINGGEMMA_QUERY_PREFIX = "task: search result | query: "
+EMBEDDINGGEMMA_PASSAGE_PREFIX = "title: none | text: "
+
+
 def embedding_prefixes(model_name):
     """Return (query_prefix, passage_prefix) for a given embedding model.
 
-    E5-family models require the "query: "/"passage: " convention; most other
-    models (e.g. BAAI/bge-m3) expect raw text.
+    E5-family models require the "query: "/"passage: " convention.
+    Qwen3-Embedding instructs queries and embeds documents raw, and
+    EmbeddingGemma uses its retrieval task prompts (both from the model cards).
+    Other models (e.g. BAAI/bge-m3) expect raw text.
     """
     name = str(model_name or "").lower()
+    if "qwen3-embedding" in name:
+        return (QWEN3_EMBEDDING_QUERY_PREFIX, "")
+    if "embeddinggemma" in name:
+        return (EMBEDDINGGEMMA_QUERY_PREFIX, EMBEDDINGGEMMA_PASSAGE_PREFIX)
     if "e5" in name:
         return ("query: ", "passage: ")
     return ("", "")
+
+
+def embedding_artifact_scope(model_name):
+    """Return the index sub-directory for a model's dense artifacts.
+
+    The default model keeps the original ``data/index`` layout; any other
+    model gets its own ``models/<slug>`` directory so switching models never
+    rebuilds or overwrites the default index and router.
+    """
+    name = str(model_name or "").strip()
+    if not name or name == DEFAULT_EMBED_MODEL:
+        return ""
+    slug = re.sub(r"[^a-z0-9._-]+", "-", name.lower()).strip("-.")
+    return os.path.join("models", slug or "unnamed")
 
 
 # Registry: add a new language by adding one entry here + one Tokenizer subclass.

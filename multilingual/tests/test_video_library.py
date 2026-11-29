@@ -767,3 +767,71 @@ class TestEmbeddingMetadataReconciliation:
         assert lib2.index is not None
         assert lib2.index.ntotal == len(lib2.chunk_map)
         assert os.path.exists(self._index_path(tmp_data_dir))
+
+
+class TestPerModelIndexScope:
+    """A non-default embedding model keeps its own index beside the default."""
+
+    @staticmethod
+    def _processor(model_name, dim):
+        processor = FakeProcessor()
+        processor.embed_dim = dim
+        processor.embed_model_name = model_name
+        processor.embedding_metadata = lambda: {
+            "backend": "sentence_transformers",
+            "model": model_name,
+            "dim": dim,
+        }
+        return processor
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_other_model_does_not_touch_default_index(
+        self, mock_api_cls, tmp_data_dir
+    ):
+        from multilingual.text_processing import DEFAULT_EMBED_MODEL
+        from multilingual.video_library import VideoLibrary
+
+        mock_api = MagicMock()
+        mock_api.fetch.return_value = _make_transcript(5)
+        mock_api_cls.return_value = mock_api
+        default = VideoLibrary(
+            data_dir=tmp_data_dir, processor=self._processor(DEFAULT_EMBED_MODEL, 768)
+        )
+        default.add_video("https://www.youtube.com/watch?v=abc12345678")
+        default.save()
+        default_index = os.path.join(tmp_data_dir, "index", "library.faiss")
+        manifest_path = os.path.join(tmp_data_dir, "library", "library.json")
+        with open(default_index, "rb") as f:
+            default_bytes = f.read()
+        with open(manifest_path) as f:
+            default_manifest = json.load(f)
+
+        other = VideoLibrary(
+            data_dir=tmp_data_dir,
+            processor=self._processor("Qwen/Qwen3-Embedding-0.6B", 1024),
+        )
+        scoped_dir = os.path.join(
+            tmp_data_dir, "index", "models", "qwen-qwen3-embedding-0.6b"
+        )
+        assert other._index_dir() == scoped_dir
+        assert other.index.d == 1024
+        assert os.path.exists(os.path.join(scoped_dir, "library.faiss"))
+        with open(os.path.join(scoped_dir, "embedding.json")) as f:
+            assert json.load(f)["model"] == "Qwen/Qwen3-Embedding-0.6B"
+        with open(default_index, "rb") as f:
+            assert f.read() == default_bytes
+        with open(manifest_path) as f:
+            assert json.load(f) == default_manifest
+
+        # Reloading either model reuses its own index without a rebuild.
+        again = VideoLibrary(
+            data_dir=tmp_data_dir,
+            processor=self._processor("Qwen/Qwen3-Embedding-0.6B", 1024),
+        )
+        assert again.index_embedding_metadata["model"] == "Qwen/Qwen3-Embedding-0.6B"
+        back = VideoLibrary(
+            data_dir=tmp_data_dir, processor=self._processor(DEFAULT_EMBED_MODEL, 768)
+        )
+        assert back.index.d == 768
+        with open(default_index, "rb") as f:
+            assert f.read() == default_bytes

@@ -73,6 +73,29 @@ class TestEmbeddingModelConfig:
             "passage: ",
         )
 
+    def test_qwen3_and_embeddinggemma_use_model_card_prompts(self):
+        from multilingual.text_processing import embedding_prefixes
+
+        query, passage = embedding_prefixes("Qwen/Qwen3-Embedding-0.6B")
+        assert query.startswith("Instruct: ") and query.endswith("\nQuery:")
+        assert passage == ""
+        assert embedding_prefixes("google/embeddinggemma-300m") == (
+            "task: search result | query: ",
+            "title: none | text: ",
+        )
+
+    def test_artifact_scope_keeps_default_layout(self):
+        from multilingual.text_processing import (
+            DEFAULT_EMBED_MODEL,
+            embedding_artifact_scope,
+        )
+
+        assert embedding_artifact_scope(DEFAULT_EMBED_MODEL) == ""
+        assert embedding_artifact_scope("") == ""
+        assert embedding_artifact_scope("google/embeddinggemma-300m") == (
+            "models/google-embeddinggemma-300m"
+        )
+
     def test_non_e5_models_use_no_prefixes(self):
         from multilingual.text_processing import embedding_prefixes
 
