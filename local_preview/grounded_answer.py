@@ -62,8 +62,40 @@ def default_error_answer(language: str) -> str:
     return "Answer generation is currently unavailable. You can still inspect the retrieved evidence."
 
 
+# Every evidence warning in both languages, so a decision made for one answer
+# language can be shown in another. Each ``_warning_text`` call must use a pair
+# listed here (a test checks it).
+EVIDENCE_WARNING_PAIRS = (
+    ("No transcript chunks matched the question.",
+     "質問に合う書き起こしチャンクが見つかりませんでした。"),
+    ("The excerpts match only part of the question.",
+     "抜粋は質問の一部にしか一致しません。"),
+    ("The answer relies mainly on a single excerpt.",
+     "根拠は主に1つの抜粋に依存しています。"),
+    ("The best retrieved chunk is too weak to support a grounded answer.",
+     "最上位の取得チャンクだけでは、根拠として弱すぎます。"),
+    ("Retrieved evidence is too thin or weakly matched to answer confidently.",
+     "取得された根拠は薄く、質問との一致も弱いため、確信を持って回答できません。"),
+    ("Retrieved evidence is split across weakly supported chunks.",
+     "取得された根拠が複数の弱いチャンクに分散しています。"),
+)
+_WARNING_TRANSLATIONS: Dict[str, Dict[str, str]] = {
+    text: {"en": english, "ja": japanese}
+    for english, japanese in EVIDENCE_WARNING_PAIRS
+    for text in (english, japanese)
+}
+
+
 def _warning_text(language: str, english: str, japanese: str) -> str:
     return japanese if language == "ja" else english
+
+
+def localize_evidence_warnings(warnings: List[str], language: str) -> List[str]:
+    """Render evidence-check warnings in ``language``; unknown text is kept."""
+    target = "ja" if language == "ja" else "en"
+    return [
+        _WARNING_TRANSLATIONS.get(warning, {}).get(target, warning) for warning in warnings
+    ]
 
 
 def _clamp(value: float, lower: float = 0.0, upper: float = 1.0) -> float:
@@ -285,7 +317,7 @@ def _normalize_lexical_signal(row: dict, top_lexical_score: float) -> float:
     return _clamp(float(lexical_score) / top_lexical_score)
 
 
-def assess_grounded_answer_evidence(
+def _assess_rows(
     *,
     question: str,
     rows: List[dict],
@@ -293,22 +325,8 @@ def assess_grounded_answer_evidence(
     tokenize_fn: Callable[[str, str], List[str]],
     answer_language: str,
     query_language: Optional[str] = None,
-) -> dict:
-    """Decide whether retrieval evidence is strong enough to justify generation."""
-    if not rows:
-        return {
-            "sufficient": False,
-            "confidence_cap": "low",
-            "warnings": [
-                _warning_text(
-                    answer_language,
-                    "No transcript chunks matched the question.",
-                    "質問に合う書き起こしチャンクが見つかりませんでした。",
-                )
-            ],
-            "reason_code": "no_results",
-        }
-
+) -> Tuple[List[dict], List[set]]:
+    """Score each row against ``question``; return the rows and question parts."""
     # Language the query was tokenized in. When the caller translated the
     # question into the evidence language (query_language set), overlap is
     # computed in that language; otherwise it falls back to the answer
@@ -407,14 +425,94 @@ def assess_grounded_answer_evidence(
             }
         )
 
-    decision = _evidence_decision(
-        assessed_rows, len(rows), answer_language, "evidence_strength", "effective_overlap"
+    return assessed_rows, part_token_sets
+
+
+def assess_grounded_answer_evidence(
+    *,
+    question: str,
+    rows: List[dict],
+    retrieval_mode: str,
+    tokenize_fn: Callable[[str, str], List[str]],
+    answer_language: str,
+    query_language: Optional[str] = None,
+) -> dict:
+    """Decide whether retrieval evidence is strong enough to justify generation."""
+    if not rows:
+        return _no_results(answer_language)
+
+    assessed_rows, part_token_sets = _assess_rows(
+        question=question,
+        rows=rows,
+        retrieval_mode=retrieval_mode,
+        tokenize_fn=tokenize_fn,
+        answer_language=answer_language,
+        query_language=query_language,
     )
-    if decision["sufficient"] or not part_token_sets:
+    return _decide(assessed_rows, len(rows), answer_language, bool(part_token_sets))
+
+
+def assess_scoped_evidence(
+    scopes: List[dict],
+    *,
+    tokenize_fn: Callable[[str, str], List[str]],
+    answer_language: str,
+) -> dict:
+    """Decide on evidence gathered by several searches, each judged on its own terms.
+
+    Each scope is a dict with ``question``, ``rows``, ``retrieval_mode`` and
+    ``query_language``: its rows are scored against its own question, in its own
+    retrieval mode and at their own ranks. The scored rows are then pooled, so
+    excerpts from different language searches that support the answer count
+    together, as they would within one search.
+    """
+    assessed_rows: List[dict] = []
+    row_count = 0
+    has_parts = False
+    for scope in scopes:
+        if not scope.get("rows"):
+            continue
+        scored, parts = _assess_rows(
+            question=scope["question"],
+            rows=scope["rows"],
+            retrieval_mode=scope.get("retrieval_mode") or "hybrid",
+            tokenize_fn=tokenize_fn,
+            answer_language=answer_language,
+            query_language=scope.get("query_language"),
+        )
+        assessed_rows.extend(scored)
+        row_count += len(scope["rows"])
+        has_parts = has_parts or bool(parts)
+    if not assessed_rows:
+        return _no_results(answer_language)
+    return _decide(assessed_rows, row_count, answer_language, has_parts)
+
+
+def _no_results(answer_language: str) -> dict:
+    return {
+        "sufficient": False,
+        "confidence_cap": "low",
+        "warnings": [
+            _warning_text(
+                answer_language,
+                "No transcript chunks matched the question.",
+                "質問に合う書き起こしチャンクが見つかりませんでした。",
+            )
+        ],
+        "reason_code": "no_results",
+    }
+
+
+def _decide(assessed_rows: List[dict], row_count: int, answer_language: str, has_parts: bool) -> dict:
+    """Turn scored rows into a decision, trying question parts if the whole fails."""
+    decision = _evidence_decision(
+        assessed_rows, row_count, answer_language, "evidence_strength", "effective_overlap"
+    )
+    if decision["sufficient"] or not has_parts:
         return decision
     partial = _evidence_decision(
         assessed_rows,
-        len(rows),
+        row_count,
         answer_language,
         "part_evidence_strength",
         "part_effective_overlap",

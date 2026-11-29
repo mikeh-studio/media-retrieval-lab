@@ -608,6 +608,8 @@ def test_english_frieren_query_routes_to_japanese_video_after_translation():
     assert details["selected_video_ids"] == ["frieren1234"]
     assert details["query_expansion"]["translation_applied"] is True
     assert details["query_expansion"]["variants"][1]["language"] == "ja"
+    # Routing's own decision on these chunks travels with the grounding.
+    assert grounding.pop("evidence")["question"] == question
     assert grounding == {
         "question": "フリーレンのポッドキャストについて詳しく教えて。何が話されましたか",
         "query_language": "ja",
@@ -711,6 +713,7 @@ def test_untranslated_fallback_keeps_source_query_language_for_grounding():
     assert japanese_variant["language"] == "ja"
     assert japanese_variant["query_language"] == "en"
     assert details["video_routing"]["stages"][0]["sufficient"] is True
+    assert details["answer_grounding"].pop("evidence")["assessment"]["sufficient"] is True
     assert details["answer_grounding"] == {
         "question": "What does the video say about loneliness?",
         "query_language": "en",
@@ -968,6 +971,135 @@ def test_multilingual_chunk_merge_modes(monkeypatch, merge, expected):
     assert result["retrieval"]["details"]["multilingual_retrieval"]["fusion"] == (merge or "rrf")
 
 
+def _pool_route(en_score, ja_score, fusion="language_pool_percentile"):
+    return lambda *args, **kwargs: {
+        "video_ids": ["en_video", "ja_video"],
+        "results": [
+            {"video_id": "en_video", "language": "en", "score": en_score},
+            {"video_id": "ja_video", "language": "ja", "score": ja_score},
+        ],
+        "used_fallback": False,
+        "fallback_reason": None,
+        "dense_available": True,
+        "lexical_available": True,
+        "fusion": fusion,
+    }
+
+
+def _pool_gap_service(monkeypatch, passed=("en", "ja")):
+    service = _multilingual_service()
+    monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
+    monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+    monkeypatch.setattr(
+        local_api, "assess_grounded_answer_evidence",
+        lambda **kwargs: {
+            "sufficient": bool(kwargs["rows"])
+            and kwargs["rows"][0]["language"] in passed,
+            "reason_code": "fixture",
+        },
+    )
+
+    def retrieve(query, **kwargs):
+        language = kwargs["language"]
+        rows = [
+            {"video_id": kwargs["video_ids"][0], "chunk_index": index, "text": query,
+             "language": language, "dense_score": 0.8}
+            for index in range(3)
+        ]
+        return {"results": rows, "details": {"status": "ok", "duration_ms": 1.0, "stages": {}},
+                "retrieval_mode": "hybrid"}
+
+    service.retrieve = retrieve
+    return service
+
+
+def _languages(result):
+    return [row["language"] for row in result["retrieval"]["results"]]
+
+
+def test_rank_merge_ranks_a_trailing_language_pool_last(monkeypatch):
+    """A language whose best routed source trails by more than the gap fills leftover slots."""
+    service = _pool_gap_service(monkeypatch)
+    service._route_query_variants = _pool_route(0.045, 0.013)
+    result = service.retrieve_video_first("starter timing", k=4, video_top_k=2, agentic=False)
+    assert _languages(result) == ["en", "en", "en", "ja"]
+    fusion = result["retrieval"]["details"]["multilingual_retrieval"]
+    assert fusion["trailing_languages"] == ["ja"]
+    assert fusion["pool_strengths"] == [pytest.approx(0.045), pytest.approx(0.013)]
+    stage = result["retrieval"]["details"]["video_routing"]["stages"][0]
+    assert stage["sufficient"] is True
+    assert [part["pool_strength"] for part in stage["language_stages"]] == [
+        pytest.approx(0.045), pytest.approx(0.013)]
+
+
+def test_rank_merge_keeps_close_language_pools_level(monkeypatch):
+    service = _pool_gap_service(monkeypatch)
+    service._route_query_variants = _pool_route(0.045, 0.035)
+    result = service.retrieve_video_first("starter timing", k=4, video_top_k=2, agentic=False)
+    assert sorted(_languages(result)) == ["en", "en", "ja", "ja"]
+    assert result["retrieval"]["details"]["multilingual_retrieval"]["trailing_languages"] == []
+
+
+@pytest.mark.parametrize(
+    "setting, fusion, expected",
+    [
+        ("off", "language_pool_percentile", ["en", "en", "ja", "ja"]),
+        ("0.05", "language_pool_percentile", ["en", "en", "ja", "ja"]),
+        ("", "language_scoped_relevance", ["en", "en", "ja", "ja"]),
+        ("", "language_pool_zscore", ["en", "en", "ja", "ja"]),
+        ("0.01", "language_pool_median", ["en", "en", "en", "ja"]),
+        ("0.01", "language_pool_percentile", ["en", "en", "en", "ja"]),
+    ],
+)
+def test_pool_gap_setting_and_score_source(monkeypatch, setting, fusion, expected):
+    """The gap can be turned off or widened, and needs pool-relative routing scores."""
+    service = _pool_gap_service(monkeypatch)
+    monkeypatch.setenv(local_api.MULTILINGUAL_POOL_GAP_ENV, setting)
+    service._route_query_variants = _pool_route(0.045, 0.025, fusion=fusion)
+    result = service.retrieve_video_first("starter timing", k=4, video_top_k=2, agentic=False)
+    assert sorted(_languages(result)) == expected
+
+
+def test_pool_gap_uses_the_pool_score_before_the_translated_penalty(monkeypatch):
+    """A translated-query penalty shapes the shortlist, not the chunk merge."""
+    service = _pool_gap_service(monkeypatch)
+    route = _pool_route(0.0, -0.03)
+    routed = route()
+    routed["results"][0]["variant_hits"] = [{"language": "en", "pool_score": 0.0}]
+    routed["results"][1]["variant_hits"] = [{"language": "ja", "pool_score": 0.0}]
+    service._route_query_variants = lambda *args, **kwargs: routed
+    result = service.retrieve_video_first("starter timing", k=4, video_top_k=2, agentic=False)
+    assert sorted(_languages(result)) == ["en", "en", "ja", "ja"]
+    fusion = result["retrieval"]["details"]["multilingual_retrieval"]
+    assert fusion["trailing_languages"] == []
+    assert fusion["pool_strengths"] == [pytest.approx(0.0), pytest.approx(0.0)]
+
+
+def test_negative_pool_gap_is_rejected(monkeypatch):
+    service = _pool_gap_service(monkeypatch)
+    monkeypatch.setenv(local_api.MULTILINGUAL_POOL_GAP_ENV, "-0.1")
+    with pytest.raises(ValueError, match="pool gap"):
+        service.retrieve_video_first("starter timing", k=4, video_top_k=2, agentic=False)
+
+
+def test_trailing_pool_stays_level_when_only_its_evidence_passed(monkeypatch):
+    service = _pool_gap_service(monkeypatch, passed=("ja",))
+    service._route_query_variants = _pool_route(0.045, 0.013)
+    result = service.retrieve_video_first("starter timing", k=4, video_top_k=2, agentic=False)
+    assert sorted(_languages(result)) == ["en", "en", "ja", "ja"]
+    details = result["retrieval"]["details"]
+    assert details["multilingual_retrieval"]["trailing_languages"] == []
+    assert details["video_routing"]["stages"][0]["sufficient"] is True
+
+
+def test_dense_merge_ignores_the_pool_gap(monkeypatch):
+    service = _pool_gap_service(monkeypatch)
+    monkeypatch.setenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, "dense")
+    service._route_query_variants = _pool_route(0.045, 0.013)
+    result = service.retrieve_video_first("starter timing", k=4, video_top_k=2, agentic=False)
+    assert result["retrieval"]["details"]["multilingual_retrieval"]["trailing_languages"] == []
+
+
 def test_unknown_multilingual_chunk_merge_is_rejected(monkeypatch):
     service = _multilingual_service()
     monkeypatch.setenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, "weighted")
@@ -1203,11 +1335,16 @@ def _japanese_only_evidence(**kwargs):
     return {"sufficient": passed, "reason_code": "fixture"}
 
 
+def _japanese_only_pooled(scopes, **kwargs):
+    return _japanese_only_evidence(rows=[row for scope in scopes for row in scope["rows"]])
+
+
 def test_rank_merge_tie_keeps_the_chunk_that_passed_the_evidence_check(monkeypatch):
     """At k=1 both top chunks tie under rank fusion; the passing one must survive."""
     service = _multilingual_service()
     monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
     monkeypatch.setattr(local_api, "assess_grounded_answer_evidence", _japanese_only_evidence)
+    monkeypatch.setattr(local_api, "assess_scoped_evidence", _japanese_only_pooled)
     service.retrieve = _tie_retrieve({"en": 0.86, "ja": 0.80})
 
     result = service.retrieve_video_first("starter timing", k=1, video_top_k=2, agentic=False)
@@ -1227,6 +1364,7 @@ def test_merge_that_drops_the_passing_chunk_is_not_sufficient(monkeypatch):
     service.engine.library.videos["other_video"] = {"language": "en"}
     monkeypatch.setenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, "dense")
     monkeypatch.setattr(local_api, "assess_grounded_answer_evidence", _japanese_only_evidence)
+    monkeypatch.setattr(local_api, "assess_scoped_evidence", _japanese_only_pooled)
     service.retrieve = _tie_retrieve({"en": 0.86, "ja": 0.80})
 
     result = service.retrieve_video_first("starter timing", k=1, video_top_k=2, agentic=False)
@@ -1237,3 +1375,895 @@ def test_merge_that_drops_the_passing_chunk_is_not_sufficient(monkeypatch):
     assert stages[0]["sufficient"] is False
     # Insufficient routed evidence moves on to the whole library instead of stopping.
     assert stages[-1]["scope"] == "global_fallback"
+
+
+def test_one_language_merge_grounds_the_final_check_in_that_language(monkeypatch):
+    """Both scopes are searched but only Japanese chunks are kept, so Ask's final
+    evidence check uses the Japanese question it was routed with."""
+    service = _multilingual_service()
+    monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
+    checks = []
+
+    def assess(**kwargs):
+        checks.append((kwargs["question"], kwargs.get("query_language")))
+        return {"sufficient": bool(kwargs["rows"]) and kwargs["question"] == "発酵のタイミング",
+                "reason_code": "fixture", "warnings": [], "confidence_cap": "medium"}
+
+    monkeypatch.setattr(local_api, "assess_grounded_answer_evidence", assess)
+
+    def retrieve(query, **kwargs):
+        language = kwargs["language"]
+        rows = [] if language == "en" else [
+            {"video_id": "ja_video", "chunk_index": index, "text": query, "language": "ja",
+             "lexical_score": 5.0 - index, "start": 0.0, "end": 1.0}
+            for index in range(4)
+        ]
+        return {"results": rows, "details": {"status": "ok", "duration_ms": 1.0, "stages": {}},
+                "retrieval_mode": "lexical"}
+
+    service.retrieve = retrieve
+    outcome = service.retrieve_video_first("starter timing", k=4, video_top_k=2, agentic=False)
+    retrieval = outcome["retrieval"]
+    stage = retrieval["details"]["video_routing"]["stages"][0]
+    assert [part["language"] for part in stage["language_stages"]] == ["en", "ja"]
+    assert {row["language"] for row in retrieval["results"]} == {"ja"}
+    grounding = retrieval["details"]["answer_grounding"]
+    assert {key: grounding[key] for key in ("question", "query_language", "answer_language")} == {
+        "question": "発酵のタイミング", "query_language": "ja", "answer_language": "en"}
+    # The surviving scope also keeps its own retrieval mode for Ask's check.
+    assert [(scope["language"], scope["retrieval_mode"]) for scope in grounding["scopes"]] == [
+        ("ja", "lexical")]
+
+    service._resolve_llm_model = lambda provider, model: "test-model"
+    service._llm_text_response = lambda **kwargs: {
+        "provider": "chatgpt", "model": "test-model",
+        "text": json.dumps({
+            "status": "answered", "confidence": "medium", "answer": "Timing [1].",
+            "citations": [{"citation_id": 1, "reason": "Covers timing."}],
+            "warnings": [], "has_conflict": False,
+        }),
+    }
+    checks.clear()
+    result = service.ask_with_sources(
+        "starter timing", retrieval["results"], provider="chatgpt",
+        retrieval_mode=retrieval["retrieval_mode"],
+        **local_api.answer_grounding_kwargs(retrieval),
+    )
+    # Ask reuses routing's decision on these exact chunks instead of reassessing.
+    assert checks == []
+    # Without routing's decision, it checks them against the Japanese question.
+    kwargs = local_api.answer_grounding_kwargs(retrieval)
+    kwargs.pop("evidence_assessment")
+    service.ask_with_sources("starter timing", retrieval["results"], provider="chatgpt",
+                             retrieval_mode=retrieval["retrieval_mode"], **kwargs)
+    assert ("発酵のタイミング", "ja") in checks
+    assert result["status"] == "answered"
+
+
+def test_answer_grounding_kwargs_are_empty_without_grounding():
+    assert local_api.answer_grounding_kwargs({"details": {}}) == {}
+
+
+def test_mixed_merge_checks_each_language_against_its_own_question(monkeypatch):
+    """Three Japanese chunks and one trailing English chunk survive; Ask's final
+    check passes on the Japanese chunks with the Japanese question, as routing did."""
+    service = _multilingual_service()
+    monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
+    monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+    checks = []
+
+    def assess(**kwargs):
+        rows = kwargs["rows"]
+        checks.append((kwargs["question"], sorted({row["language"] for row in rows})))
+        passed = (bool(rows) and kwargs["question"] == "発酵のタイミング"
+                  and all(row["language"] == "ja" for row in rows))
+        return {"sufficient": passed, "reason_code": "fixture", "warnings": [],
+                "confidence_cap": "medium"}
+
+    monkeypatch.setattr(local_api, "assess_grounded_answer_evidence", assess)
+
+    def retrieve(query, **kwargs):
+        language = kwargs["language"]
+        rows = [
+            {"video_id": kwargs["video_ids"][0], "chunk_index": index, "text": query,
+             "language": language, "lexical_score": 5.0 - index, "start": 0.0, "end": 1.0}
+            for index in range(3)
+        ]
+        return {"results": rows, "details": {"status": "ok", "duration_ms": 1.0, "stages": {}},
+                "retrieval_mode": "lexical"}
+
+    service.retrieve = retrieve
+    service._route_query_variants = _pool_route(0.013, 0.045)
+    outcome = service.retrieve_video_first("starter timing", k=4, video_top_k=2, agentic=False)
+    retrieval = outcome["retrieval"]
+    assert _languages(outcome) == ["ja", "ja", "ja", "en"]
+    assert retrieval["details"]["video_routing"]["stages"][0]["sufficient"] is True
+    scopes = retrieval["details"]["answer_grounding"]["scopes"]
+    assert [scope["language"] for scope in scopes] == ["en", "ja"]
+
+    service._resolve_llm_model = lambda provider, model: "test-model"
+    service._llm_text_response = lambda **kwargs: {
+        "provider": "chatgpt", "model": "test-model",
+        "text": json.dumps({
+            "status": "answered", "confidence": "medium", "answer": "Timing [1].",
+            "citations": [{"citation_id": 1, "reason": "Covers timing."}],
+            "warnings": [], "has_conflict": False,
+        }),
+    }
+    checks.clear()
+    result = service.ask_with_sources(
+        "starter timing", retrieval["results"], provider="chatgpt",
+        retrieval_mode=retrieval["retrieval_mode"],
+        **local_api.answer_grounding_kwargs(retrieval),
+    )
+    # Ask reuses routing's decision on these exact chunks; without it, each
+    # scope is checked against its own question.
+    assert checks == []
+    kwargs = local_api.answer_grounding_kwargs(retrieval)
+    kwargs.pop("evidence_assessment")
+    service.ask_with_sources("starter timing", retrieval["results"], provider="chatgpt",
+                             retrieval_mode=retrieval["retrieval_mode"], **kwargs)
+    assert sorted(checks) == [("starter timing", ["en"]), ("発酵のタイミング", ["ja"])]
+    assert result["status"] == "answered"
+
+
+def _answer_stub(service, confidence="high"):
+    service._resolve_llm_model = lambda provider, model: "test-model"
+    service._llm_text_response = lambda **kwargs: {
+        "provider": "chatgpt", "model": "test-model",
+        "text": json.dumps({
+            "status": "answered", "confidence": confidence, "answer": "Timing [1].",
+            "citations": [{"citation_id": 1, "reason": "Covers timing."}],
+            "warnings": [], "has_conflict": False,
+        }),
+    }
+
+
+def test_final_check_uses_each_chunks_rank_in_its_own_scope(monkeypatch):
+    """Routing accepted two English chunks at scoped ranks 1 and 2; an interleaved
+    Japanese chunk pushes the second to merged rank 3. Ask must judge them at the
+    ranks routing did, so the two checks agree."""
+    service = _multilingual_service()
+    service._expand_query_for_video_languages = lambda *args, **kwargs: {
+        "query_language": "ja", "translation_applied": True, "translation_error": None,
+        "variants": [
+            {"language": "ja", "query": "発酵のタイミング", "query_language": "ja",
+             "kind": "original", "video_ids": ["ja_video"]},
+            {"language": "en", "query": "starter timing", "query_language": "en",
+             "kind": "translated", "video_ids": ["en_video"]},
+        ],
+    }
+    monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
+    monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+
+    def assess(**kwargs):
+        # Needs two English chunks in the top two ranks.
+        top = [row for row in kwargs["rows"]
+               if row["language"] == "en" and int(row["rank"]) <= 2]
+        passed = kwargs["question"] == "starter timing" and len(top) >= 2
+        return {"sufficient": passed, "reason_code": "fixture", "warnings": [],
+                "confidence_cap": "high"}
+
+    monkeypatch.setattr(local_api, "assess_grounded_answer_evidence", assess)
+
+    def retrieve(query, **kwargs):
+        language = kwargs["language"]
+        count = 2 if language == "en" else 1
+        rows = [
+            {"video_id": kwargs["video_ids"][0], "chunk_index": index, "text": query,
+             "language": language, "rank": index + 1, "lexical_score": 5.0 - index,
+             "start": 0.0, "end": 1.0}
+            for index in range(count)
+        ]
+        return {"results": rows, "details": {"status": "ok", "duration_ms": 1.0, "stages": {}},
+                "retrieval_mode": "lexical"}
+
+    service.retrieve = retrieve
+    service._route_query_variants = _pool_route(0.030, 0.030)
+    outcome = service.retrieve_video_first("発酵のタイミング", k=3, video_top_k=2, agentic=False)
+    retrieval = outcome["retrieval"]
+    assert [(row["language"], row["rank"]) for row in retrieval["results"]] == [
+        ("en", 1), ("ja", 2), ("en", 3)]
+    assert retrieval["details"]["video_routing"]["stages"][0]["sufficient"] is True
+
+    _answer_stub(service)
+    result = service.ask_with_sources(
+        "発酵のタイミング", retrieval["results"], provider="chatgpt",
+        retrieval_mode=retrieval["retrieval_mode"],
+        **local_api.answer_grounding_kwargs(retrieval),
+    )
+    assert result["status"] == "answered"
+
+
+@pytest.mark.parametrize("order", [("en", "ja"), ("ja", "en")])
+def test_final_check_keeps_the_strongest_passing_scope(monkeypatch, order):
+    """One supporting English chunk and three supporting Japanese chunks both pass;
+    the Japanese assessment is stronger, whichever scope is checked first."""
+    service = _multilingual_service()
+    single = "The answer relies mainly on one excerpt."
+
+    def assess(**kwargs):
+        rows = kwargs["rows"]
+        if len(rows) >= 3:
+            return {"sufficient": True, "warnings": [], "confidence_cap": "high"}
+        return {"sufficient": True, "warnings": [single], "confidence_cap": "medium"}
+
+    monkeypatch.setattr(local_api, "assess_grounded_answer_evidence", assess)
+    sources = [
+        {"video_id": "en_video", "chunk_index": 0, "text": "starter timing", "language": "en",
+         "rank": 1, "scope_rank": 1, "start": 0.0, "end": 1.0},
+    ] + [
+        {"video_id": "ja_video", "chunk_index": index, "text": "発酵のタイミング",
+         "language": "ja", "rank": index + 2, "scope_rank": index + 1,
+         "start": 0.0, "end": 1.0}
+        for index in range(3)
+    ]
+    scopes = {
+        "en": {"language": "en", "question": "starter timing", "query_language": "en",
+               "video_ids": ["en_video"]},
+        "ja": {"language": "ja", "question": "発酵のタイミング", "query_language": "ja",
+               "video_ids": ["ja_video"]},
+    }
+    _answer_stub(service)
+    result = service.ask_with_sources(
+        "starter timing", sources, provider="chatgpt", retrieval_mode="lexical",
+        evidence_scopes=[scopes[language] for language in order],
+    )
+    assert result["status"] == "answered"
+    assert result["confidence"] == "high"
+    assert single not in result["warnings"]
+
+
+def _english_question_service():
+    service = _multilingual_service()
+    service._expand_query_for_video_languages = lambda *args, **kwargs: {
+        "query_language": "en", "translation_applied": True, "translation_error": None,
+        "variants": [
+            {"language": "en", "query": "When should the sourdough starter be fed before baking?",
+             "query_language": "en", "kind": "original", "video_ids": ["en_video"]},
+            {"language": "ja", "query": "サワードウのスターターは焼く前にいつ餌をあげるべきですか？",
+             "query_language": "ja", "kind": "translated", "video_ids": ["ja_video"]},
+        ],
+    }
+    return service
+
+
+def test_final_check_uses_each_scopes_effective_retrieval_mode(monkeypatch):
+    """An agentic keyword search scores its rows as lexical under a hybrid request;
+    Ask's final check must score them the same way (real evidence assessment)."""
+    service = _english_question_service()
+    monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
+    monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+    texts = {"en": ["Sourdough starter timing before baking matters.", "We fed it before baking."],
+             "ja": ["今日は天気が良いです。"]}
+
+    def retrieve_agentic(query, **kwargs):
+        language = kwargs["language"]
+        rows = [{"video_id": kwargs["video_ids"][0], "chunk_index": index, "language": language,
+                 "rank": index + 1, "text": text, "lexical_score": 9.0 - index,
+                 "start": 0.0, "end": 1.0}
+                for index, text in enumerate(texts[language])]
+        return {"retrieval": {"retrieval_mode": "lexical", "details": {}, "results": rows},
+                "sufficient": language == "en"}
+
+    service.retrieve_agentic = retrieve_agentic
+    service._route_query_variants = _pool_route(0.030, 0.030)
+    question = "When should the sourdough starter be fed before baking?"
+    outcome = service.retrieve_video_first(question, k=3, video_top_k=2, agentic=True,
+                                           retrieval_mode="hybrid")
+    retrieval = outcome["retrieval"]
+    scopes = retrieval["details"]["answer_grounding"]["scopes"]
+    assert {scope["language"]: scope["retrieval_mode"] for scope in scopes} == {
+        "en": "lexical", "ja": "lexical"}
+
+    _answer_stub(service)
+    result = service.ask_with_sources(question, retrieval["results"], provider="chatgpt",
+                                      retrieval_mode="hybrid",
+                                      **local_api.answer_grounding_kwargs(retrieval))
+    assert result["status"] == "answered"
+
+
+def test_final_check_counts_corroborating_excerpts_across_languages(monkeypatch):
+    """One English and one Japanese excerpt confirm the same fact. Each alone is a
+    single excerpt; together they are multi-chunk support (real evidence assessment)."""
+    service = _english_question_service()
+    sources = [
+        {"video_id": "en_video", "chunk_index": 0, "language": "en", "rank": 1, "scope_rank": 1,
+         "text": "Feed the sourdough starter four hours before baking.",
+         "dense_score": 0.90, "lexical_score": 9.0, "start": 0.0, "end": 1.0},
+        {"video_id": "ja_video", "chunk_index": 0, "language": "ja", "rank": 2, "scope_rank": 1,
+         "text": "サワードウのスターターは焼く4時間前に餌をあげるべきです。",
+         "dense_score": 0.90, "lexical_score": 9.0, "start": 0.0, "end": 1.0},
+    ]
+    scopes = [
+        {"language": "en", "question": "When should the sourdough starter be fed before baking?",
+         "query_language": "en", "video_ids": ["en_video"], "retrieval_mode": "hybrid"},
+        {"language": "ja", "question": "サワードウのスターターは焼く前にいつ餌をあげるべきですか？",
+         "query_language": "ja", "video_ids": ["ja_video"], "retrieval_mode": "hybrid"},
+    ]
+    _answer_stub(service)
+    for order in (scopes, scopes[::-1]):
+        result = service.ask_with_sources(
+            "When should the sourdough starter be fed before baking?", sources,
+            provider="chatgpt", retrieval_mode="hybrid", evidence_scopes=order)
+        assert result["status"] == "answered"
+        assert result["confidence"] == "high"
+        assert "The answer relies mainly on a single excerpt." not in result["warnings"]
+
+
+def test_single_surviving_language_keeps_its_retrieval_mode(monkeypatch):
+    """Japanese finds nothing, so only the English agentic keyword search survives;
+    Ask must check its rows as lexical, as routing did (real evidence assessment)."""
+    service = _english_question_service()
+    monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
+    monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+    texts = {"en": ["Sourdough starter timing before baking matters.", "We fed it before baking."],
+             "ja": []}
+
+    def retrieve_agentic(query, **kwargs):
+        language = kwargs["language"]
+        rows = [{"video_id": kwargs["video_ids"][0], "chunk_index": index, "language": language,
+                 "rank": index + 1, "text": text, "lexical_score": 9.0 - index,
+                 "start": 0.0, "end": 1.0}
+                for index, text in enumerate(texts[language])]
+        return {"retrieval": {"retrieval_mode": "lexical", "details": {}, "results": rows},
+                "sufficient": language == "en"}
+
+    service.retrieve_agentic = retrieve_agentic
+    service._route_query_variants = _pool_route(0.030, 0.030)
+    question = "When should the sourdough starter be fed before baking?"
+    outcome = service.retrieve_video_first(question, k=3, video_top_k=2, agentic=True,
+                                           retrieval_mode="hybrid")
+    retrieval = outcome["retrieval"]
+    assert retrieval["details"]["video_routing"]["stages"][0]["sufficient"] is True
+    assert {row["language"] for row in retrieval["results"]} == {"en"}
+
+    _answer_stub(service)
+    result = service.ask_with_sources(question, retrieval["results"], provider="chatgpt",
+                                      retrieval_mode="hybrid",
+                                      **local_api.answer_grounding_kwargs(retrieval))
+    assert result["status"] == "answered"
+
+
+def test_routing_accepts_corroborating_excerpts_before_widening(monkeypatch):
+    """Each language's excerpt is too weak alone but they support the answer
+    together, so routing stops at the shortlist instead of widening and Ask agrees
+    (real evidence assessment)."""
+    service = _english_question_service()
+    service.engine.library.videos["other_video"] = {"language": "en"}
+    monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
+    monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+    texts = {"en": "Sourdough starter timing before baking matters.",
+             "ja": "スターターは焼く前に餌をあげます。"}
+
+    def retrieve(query, **kwargs):
+        language = kwargs["language"]
+        rows = [{"video_id": kwargs["video_ids"][0], "chunk_index": 0, "language": language,
+                 "rank": 1, "text": texts[language], "dense_score": 0.6,
+                 "lexical_score": 3.0, "start": 0.0, "end": 1.0}]
+        return {"results": rows, "details": {"status": "ok", "duration_ms": 1.0, "stages": {}},
+                "retrieval_mode": "hybrid"}
+
+    service.retrieve = retrieve
+    service._route_query_variants = _pool_route(0.030, 0.030)
+    question = "When should the sourdough starter be fed before baking?"
+    outcome = service.retrieve_video_first(question, k=2, video_top_k=2, agentic=False)
+    retrieval = outcome["retrieval"]
+    stages = retrieval["details"]["video_routing"]["stages"]
+    assert [stage["scope"] for stage in stages] == ["routed_top_k"]
+    assert stages[0]["sufficient_before_merge"] is False
+    assert stages[0]["sufficient_by_pooling"] is True
+
+    _answer_stub(service)
+    result = service.ask_with_sources(question, retrieval["results"], provider="chatgpt",
+                                      retrieval_mode=retrieval["retrieval_mode"],
+                                      **local_api.answer_grounding_kwargs(retrieval))
+    assert result["status"] == "answered"
+
+
+@pytest.mark.parametrize("setting", ["nan", "inf", "-inf"])
+def test_non_finite_pool_gap_is_rejected(monkeypatch, setting):
+    service = _pool_gap_service(monkeypatch)
+    monkeypatch.setenv(local_api.MULTILINGUAL_POOL_GAP_ENV, setting)
+    with pytest.raises(ValueError, match="pool gap"):
+        service.retrieve_video_first("starter timing", k=4, video_top_k=2, agentic=False)
+
+
+def _routing_and_ask(service, question, k, **kwargs):
+    outcome = service.retrieve_video_first(question, k=k, video_top_k=2, **kwargs)
+    retrieval = outcome["retrieval"]
+    _answer_stub(service)
+    result = service.ask_with_sources(question, retrieval["results"], provider="chatgpt",
+                                      retrieval_mode=retrieval["retrieval_mode"],
+                                      **local_api.answer_grounding_kwargs(retrieval))
+    return retrieval, result
+
+
+def test_ask_agrees_with_routing_on_score_only_rows(monkeypatch):
+    """Rows carrying only a fused ``score`` (no dense or lexical component) are
+    judged once, so the merge's rewritten score cannot flip Ask's decision."""
+    service = _english_question_service()
+    monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
+    monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+    texts = {"en": "Sourdough starter timing before baking matters.",
+             "ja": "スターターは焼く前に餌をあげます。"}
+
+    def retrieve(query, **kwargs):
+        language = kwargs["language"]
+        rows = [{"video_id": kwargs["video_ids"][0], "chunk_index": 0, "language": language,
+                 "rank": 1, "text": texts[language], "score": 1.1, "start": 0.0, "end": 1.0}]
+        return {"results": rows, "details": {"status": "ok", "duration_ms": 1.0, "stages": {}},
+                "retrieval_mode": "hybrid"}
+
+    service.retrieve = retrieve
+    service._route_query_variants = _pool_route(0.030, 0.030)
+    retrieval, result = _routing_and_ask(
+        service, "When should the sourdough starter be fed before baking?", 2, agentic=False)
+    stage = retrieval["details"]["video_routing"]["stages"][-1]
+    assert (result["status"] == "answered") == bool(stage["sufficient"])
+
+
+def test_failed_scoped_check_is_not_retried_unscoped(monkeypatch):
+    """When the scopes cover every source and all fail, Ask declines instead of
+    retrying in the request's mode, which did not produce the rows."""
+    service = _english_question_service()
+
+    def assess(**kwargs):
+        return {"sufficient": kwargs["retrieval_mode"] == "lexical", "reason_code": "fixture",
+                "warnings": [], "confidence_cap": "medium"}
+
+    monkeypatch.setattr(local_api, "assess_grounded_answer_evidence", assess)
+    sources = [{"video_id": "ja_video", "chunk_index": 0, "language": "ja", "rank": 1,
+                "scope_rank": 1, "text": "x", "dense_score": 0.5, "start": 0.0, "end": 1.0}]
+    scopes = [{"language": "ja", "question": "q", "query_language": "ja",
+               "video_ids": ["ja_video"], "retrieval_mode": "dense"}]
+    _answer_stub(service)
+    result = service.ask_with_sources("q", sources, provider="chatgpt", retrieval_mode="lexical",
+                                      evidence_scopes=scopes)
+    assert result["status"] == "insufficient_evidence"
+
+
+def test_routing_rechecks_a_scope_that_failed_before_the_cut(monkeypatch):
+    """English fails with its runner-up but passes once the merge drops it; routing
+    must not widen past evidence that Ask would accept."""
+    service = _english_question_service()
+    service.engine.library.videos["other_video"] = {"language": "en"}
+    monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
+    monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+
+    def assess(**kwargs):
+        texts = [row["text"] for row in kwargs["rows"]]
+        passed = "strong" in texts and "runner-up" not in texts
+        return {"sufficient": passed, "reason_code": "fixture", "warnings": [],
+                "confidence_cap": "medium"}
+
+    monkeypatch.setattr(local_api, "assess_grounded_answer_evidence", assess)
+    monkeypatch.setattr(local_api, "assess_scoped_evidence",
+                        lambda scopes, **kwargs: {"sufficient": False, "warnings": [],
+                                                  "confidence_cap": "low"})
+    texts = {"en": ["strong", "runner-up"], "ja": ["borderline"]}
+
+    def retrieve(query, **kwargs):
+        language = kwargs["language"]
+        rows = [{"video_id": kwargs["video_ids"][0], "chunk_index": index, "language": language,
+                 "rank": index + 1, "text": text, "dense_score": 0.7, "start": 0.0, "end": 1.0}
+                for index, text in enumerate(texts[language])]
+        return {"results": rows, "details": {"status": "ok", "duration_ms": 1.0, "stages": {}},
+                "retrieval_mode": "hybrid"}
+
+    service.retrieve = retrieve
+    service._route_query_variants = _pool_route(0.030, 0.030)
+    retrieval, result = _routing_and_ask(service, "starter timing", 2, agentic=False)
+    stages = retrieval["details"]["video_routing"]["stages"]
+    assert [stage["scope"] for stage in stages] == ["routed_top_k"]
+    assert stages[0]["sufficient_before_merge"] is False
+    assert stages[0]["sufficient"] is True
+    assert result["status"] == "answered"
+
+
+def test_agentic_grounding_uses_the_language_routing_assessed_in(monkeypatch):
+    """A Japanese variant kept in Latin script ("PlayStation") is assessed as
+    English by agentic routing. Ask, given only a subset of the kept chunks, must
+    reassess in that same language rather than the variant's declared one."""
+    service = _multilingual_service()
+    service._expand_query_for_video_languages = lambda *args, **kwargs: {
+        "query_language": "en", "translation_applied": True, "translation_error": None,
+        "variants": [
+            {"language": "en", "query": "PlayStation history", "query_language": "en",
+             "kind": "original", "video_ids": ["en_video"]},
+            {"language": "ja", "query": "PlayStation", "query_language": "ja",
+             "kind": "translated", "video_ids": ["ja_video"]},
+        ],
+    }
+    monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
+    monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+    languages = []
+
+    def assess(**kwargs):
+        languages.append(kwargs.get("query_language"))
+        # Accepts the cross-language hit only when judged as an English query.
+        passed = bool(kwargs["rows"]) and kwargs.get("query_language") == "en"
+        return {"sufficient": passed, "reason_code": "fixture", "warnings": [],
+                "confidence_cap": "medium"}
+
+    monkeypatch.setattr(local_api, "assess_grounded_answer_evidence", assess)
+
+    def retrieve_agentic(query, **kwargs):
+        language = kwargs["language"]
+        rows = [] if language == "en" else [
+            {"video_id": "ja_video", "chunk_index": index, "language": "ja", "rank": index + 1,
+             "text": "プレイステーション", "dense_score": 0.9, "start": 0.0, "end": 1.0}
+            for index in range(2)]
+        return {"retrieval": {"retrieval_mode": "hybrid", "details": {}, "results": rows},
+                "sufficient": bool(rows)}
+
+    service.retrieve_agentic = retrieve_agentic
+    service._route_query_variants = _pool_route(0.030, 0.030)
+    outcome = service.retrieve_video_first("PlayStation history", k=2, video_top_k=2, agentic=True)
+    retrieval = outcome["retrieval"]
+    assert retrieval["details"]["video_routing"]["stages"][-1]["sufficient"] is True
+    grounding = retrieval["details"]["answer_grounding"]
+    assert grounding["query_language"] == "en"
+    assert [scope["query_language"] for scope in grounding["scopes"]] == ["en"]
+
+    # One of the two kept chunks: routing's decision no longer applies, so Ask
+    # reassesses, in the language routing judged the scope in.
+    _answer_stub(service)
+    languages.clear()
+    result = service.ask_with_sources("PlayStation history", retrieval["results"][:1],
+                                      provider="chatgpt", retrieval_mode="hybrid",
+                                      **local_api.answer_grounding_kwargs(retrieval))
+    assert languages and set(languages) == {"en"}
+    assert result["status"] == "answered"
+
+def test_reused_decision_requires_the_same_chunk_text(monkeypatch):
+    """An agentic context read can widen a chunk's text under the same identity;
+    routing's decision is only reused for identical content."""
+    service = _english_question_service()
+    calls = []
+
+    def assess(**kwargs):
+        calls.append(1)
+        return {"sufficient": False, "reason_code": "fixture", "warnings": [],
+                "confidence_cap": "low"}
+
+    monkeypatch.setattr(local_api, "assess_grounded_answer_evidence", assess)
+    row = {"video_id": "en_video", "chunk_index": 0, "language": "en", "rank": 1,
+           "text": "Expanded context that supports the answer.", "start": 0.0, "end": 9.0}
+    decision = {"question": "q",
+                "assessment": {"sufficient": True, "warnings": [], "confidence_cap": "high"},
+                "chunk_ids": ["en_video:0"],
+                "fingerprint": local_api.LocalRAGService._evidence_fingerprint([row])}
+    _answer_stub(service)
+    same = service.ask_with_sources("q", [row], provider="chatgpt", evidence_assessment=decision)
+    assert same["status"] == "answered" and calls == []
+    anchor = {**row, "text": "Original anchor only.", "end": 1.0}
+    changed = service.ask_with_sources("q", [anchor], provider="chatgpt",
+                                       evidence_assessment=decision)
+    assert changed["status"] == "insufficient_evidence" and calls
+
+
+def test_subset_reassessment_uses_each_chunks_scoped_score(monkeypatch):
+    """Rows without a dense score are judged on ``score``; Ask restores the scope's
+    own score, not the merge's fused one (real evidence assessment)."""
+    service = _english_question_service()
+    question = "When should the sourdough starter be fed before baking?"
+    row = {"video_id": "en_video", "chunk_index": 0, "language": "en", "rank": 1,
+           "scope_rank": 1, "score": 1 / 61, "scope_score": 0.95,
+           "text": "Feed the sourdough starter four hours before baking.",
+           "start": 0.0, "end": 1.0}
+    scope = {"language": "en", "question": question, "query_language": "en",
+             "video_ids": ["en_video"], "retrieval_mode": "hybrid"}
+    _answer_stub(service)
+    result = service.ask_with_sources(question, [row], provider="chatgpt",
+                                      retrieval_mode="hybrid", evidence_scopes=[scope])
+    fused = service.ask_with_sources(question, [{k: v for k, v in row.items() if k != "scope_score"}],
+                                     provider="chatgpt", retrieval_mode="hybrid",
+                                     evidence_scopes=[scope])
+    assert result["status"] == "answered"
+    assert fused["status"] == "insufficient_evidence"
+
+
+def test_reused_agentic_warnings_are_in_the_answer_language(monkeypatch):
+    """Only the translated Japanese agentic scope keeps a strong single excerpt; the
+    reused warning must be in English for an English question."""
+    service = _english_question_service()
+    monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
+    monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+
+    def retrieve_agentic(query, **kwargs):
+        language = kwargs["language"]
+        rows = [] if language == "en" else [
+            {"video_id": "ja_video", "chunk_index": 0, "language": "ja", "rank": 1,
+             "text": "サワードウのスターターは焼く4時間前に餌をあげるべきです。",
+             "dense_score": 0.9, "lexical_score": 9.0, "start": 0.0, "end": 1.0}]
+        return {"retrieval": {"retrieval_mode": "hybrid", "details": {}, "results": rows},
+                "sufficient": bool(rows)}
+
+    service.retrieve_agentic = retrieve_agentic
+    service._route_query_variants = _pool_route(0.030, 0.030)
+    retrieval, result = _routing_and_ask(
+        service, "When should the sourdough starter be fed before baking?", 2, agentic=True)
+    assert result["status"] == "answered"
+    assert "The answer relies mainly on a single excerpt." in result["warnings"]
+    assert not any("抜粋" in warning for warning in result["warnings"])
+
+
+@pytest.mark.parametrize("strengths, expected", [
+    ((0.05, 0.03), []),
+    ((0.05, 0.0299), ["ja"]),
+])
+def test_pool_exactly_at_the_gap_stays_level(monkeypatch, strengths, expected):
+    service = _pool_gap_service(monkeypatch)
+    service._route_query_variants = _pool_route(*strengths)
+    result = service.retrieve_video_first("starter timing", k=4, video_top_k=2, agentic=False)
+    assert result["retrieval"]["details"]["multilingual_retrieval"]["trailing_languages"] == expected
+
+
+def _gate_lift_setup(monkeypatch, service):
+    monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
+    monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+    monkeypatch.setattr(
+        local_api, "assess_grounded_answer_evidence",
+        lambda **kwargs: {"sufficient": False, "reason_code": "fixture", "warnings": [],
+                          "confidence_cap": "low"})
+    # Only an English and a Japanese chunk together pass.
+    monkeypatch.setattr(
+        local_api, "assess_scoped_evidence",
+        lambda scopes, **kwargs: {
+            "sufficient": sum(1 for scope in scopes if scope["rows"]) > 1,
+            "reason_code": "fixture", "warnings": [], "confidence_cap": "medium"})
+
+    def retrieve(query, **kwargs):
+        language = kwargs["language"]
+        rows = [{"video_id": kwargs["video_ids"][0], "chunk_index": index, "text": query,
+                 "language": language, "rank": index + 1, "dense_score": 0.8,
+                 "start": 0.0, "end": 1.0}
+                for index in range(2)]
+        return {"results": rows, "details": {"status": "ok", "duration_ms": 1.0, "stages": {}},
+                "retrieval_mode": "hybrid"}
+
+    service.retrieve = retrieve
+    service._route_query_variants = _pool_route(0.045, 0.013)
+
+
+def test_pool_gap_is_lifted_when_the_shortlist_covers_the_library(monkeypatch):
+    """With no wider scope left, a gated merge that loses the evidence is redone
+    with every language level instead of ending in an abstention."""
+    service = _multilingual_service()
+    _gate_lift_setup(monkeypatch, service)
+    result = service.retrieve_video_first("starter timing", k=2, video_top_k=2, agentic=False)
+    stages = result["retrieval"]["details"]["video_routing"]["stages"]
+    assert [stage["scope"] for stage in stages] == ["routed_top_k"]
+    assert stages[0]["pool_gap_lifted"] is True
+    assert stages[0]["sufficient"] is True
+    assert sorted(_languages(result)) == ["en", "ja"]
+
+
+def test_pool_gap_stays_when_a_wider_scope_exists(monkeypatch):
+    service = _multilingual_service()
+    service.engine.library.videos["other_video"] = {"language": "en"}
+    _gate_lift_setup(monkeypatch, service)
+    result = service.retrieve_video_first("starter timing", k=2, video_top_k=2, agentic=False)
+    stages = result["retrieval"]["details"]["video_routing"]["stages"]
+    assert stages[0]["scope"] == "routed_top_k"
+    assert stages[0]["pool_gap_lifted"] is False
+    assert stages[0]["sufficient"] is False
+
+
+def test_reused_warnings_follow_asks_answer_language(monkeypatch):
+    """A request's language override makes routing word its warnings in Japanese;
+    Ask answers the English question with English warnings (real assessment)."""
+    service = _english_question_service()
+    expansion = service._expand_query_for_video_languages()
+    service._expand_query_for_video_languages = lambda *args, **kwargs: {
+        **expansion, "query_language": "ja"}
+    monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
+    monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+
+    def retrieve(query, **kwargs):
+        language = kwargs["language"]
+        rows = [] if language == "en" else [
+            {"video_id": "ja_video", "chunk_index": 0, "language": "ja", "rank": 1,
+             "text": "サワードウのスターターは焼く4時間前に餌をあげるべきです。",
+             "dense_score": 0.9, "lexical_score": 9.0, "start": 0.0, "end": 1.0}]
+        return {"results": rows, "details": {"status": "ok", "duration_ms": 1.0, "stages": {}},
+                "retrieval_mode": "hybrid"}
+
+    service.retrieve = retrieve
+    service._route_query_variants = _pool_route(0.030, 0.030)
+    retrieval, result = _routing_and_ask(
+        service, "When should the sourdough starter be fed before baking?", 2, agentic=False)
+    evidence = retrieval["details"]["answer_grounding"]["evidence"]["assessment"]
+    assert any("抜粋" in warning for warning in evidence["warnings"])
+    assert result["status"] == "answered"
+    assert "The answer relies mainly on a single excerpt." in result["warnings"]
+    assert not any("抜粋" in warning for warning in result["warnings"])
+
+
+def test_reused_grounding_requires_the_same_question(monkeypatch):
+    """Grounding made for one question must not let another skip the check."""
+    service = _english_question_service()
+    calls = []
+
+    def assess(**kwargs):
+        calls.append(kwargs["question"])
+        return {"sufficient": False, "reason_code": "fixture", "warnings": [],
+                "confidence_cap": "low"}
+
+    monkeypatch.setattr(local_api, "assess_grounded_answer_evidence", assess)
+    row = {"video_id": "en_video", "chunk_index": 0, "language": "en", "rank": 1,
+           "text": "Feed the starter four hours before baking.", "start": 0.0, "end": 1.0}
+    retrieval = {"details": {"answer_grounding": {
+        "question": "When should the starter be fed?", "query_language": "en",
+        "scopes": [{"language": "en", "question": "When should the starter be fed?",
+                    "query_language": "en", "video_ids": ["en_video"],
+                    "retrieval_mode": "hybrid"}],
+        "evidence": {"question": "When should the starter be fed?",
+                     "assessment": {"sufficient": True, "warnings": [], "confidence_cap": "high"},
+                     "chunk_ids": ["en_video:0"],
+                     "fingerprint": local_api.LocalRAGService._evidence_fingerprint([row])},
+    }}}
+    _answer_stub(service)
+    kwargs = local_api.answer_grounding_kwargs(retrieval)
+    same = service.ask_with_sources("When should the starter be fed?", [row],
+                                    provider="chatgpt", **kwargs)
+    assert same["status"] == "answered" and calls == []
+    other = service.ask_with_sources("Who painted Guernica?", [row], provider="chatgpt", **kwargs)
+    assert other["status"] == "insufficient_evidence"
+    assert calls == ["Who painted Guernica?"]
+
+
+def test_lifted_gap_keeps_the_measured_pool_strengths(monkeypatch):
+    service = _multilingual_service()
+    _gate_lift_setup(monkeypatch, service)
+    result = service.retrieve_video_first("starter timing", k=2, video_top_k=2, agentic=False)
+    fusion = result["retrieval"]["details"]["multilingual_retrieval"]
+    assert fusion["pool_strengths"] == [pytest.approx(0.045), pytest.approx(0.013)]
+    assert fusion["trailing_languages"] == []
+
+
+def test_lexical_only_fallback_is_judged_as_lexical(monkeypatch):
+    """A hybrid search that only matched BM25 must be judged as lexical everywhere,
+    so its BM25 score is not mistaken for dense similarity."""
+    service = _english_question_service()
+    monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
+    monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+    modes = []
+
+    def assess(**kwargs):
+        modes.append(kwargs["retrieval_mode"])
+        return {"sufficient": False, "reason_code": "fixture", "warnings": [],
+                "confidence_cap": "low"}
+
+    def pooled(scopes, **kwargs):
+        modes.extend(scope["retrieval_mode"] for scope in scopes)
+        return {"sufficient": False, "reason_code": "fixture", "warnings": [],
+                "confidence_cap": "low"}
+
+    monkeypatch.setattr(local_api, "assess_grounded_answer_evidence", assess)
+    monkeypatch.setattr(local_api, "assess_scoped_evidence", pooled)
+
+    def retrieve(query, **kwargs):
+        language = kwargs["language"]
+        rows = [{"video_id": kwargs["video_ids"][0], "chunk_index": 0, "language": language,
+                 "rank": 1, "text": "starter", "score": 3.0, "lexical_score": 3.0,
+                 "start": 0.0, "end": 1.0}]
+        return {"results": rows, "retrieval_mode": "hybrid",
+                "details": {"status": "ok", "duration_ms": 1.0, "stages": {},
+                            "fallback": "lexical_only"}}
+
+    service.retrieve = retrieve
+    service._route_query_variants = _pool_route(0.030, 0.030)
+    result = service.retrieve_video_first("starter timing", k=2, video_top_k=2, agentic=False)
+    stage = result["retrieval"]["details"]["video_routing"]["stages"][0]
+    assert {part["retrieval_mode"] for part in stage["language_stages"]} == {"lexical"}
+    assert modes and set(modes) == {"lexical"}
+    assert local_api.LocalRAGService._effective_retrieval_mode(
+        {"retrieval_mode": "hybrid", "details": {"fallback": "dense_only"}}, "hybrid") == "dense"
+
+
+def test_other_question_is_judged_without_the_old_scores(monkeypatch):
+    """A Japanese baking excerpt retrieved at dense 0.9 for a starter question
+    must not pass for an unrelated question on that old score (real assessment)."""
+    service = _english_question_service()
+    row = {"video_id": "ja_video", "chunk_index": 0, "language": "ja", "rank": 1,
+           "scope_rank": 1, "dense_score": 0.9, "lexical_score": 9.0, "score": 0.9,
+           "text": "サワードウのスターターは焼く4時間前に餌をあげるべきです。",
+           "start": 0.0, "end": 1.0}
+    retrieval = {"details": {"answer_grounding": {"evidence": {
+        "question": "When should the sourdough starter be fed before baking?",
+        "assessment": {"sufficient": True, "warnings": [], "confidence_cap": "high"},
+        "chunk_ids": ["ja_video:0"],
+        "fingerprint": local_api.LocalRAGService._evidence_fingerprint([row])}}}}
+    _answer_stub(service)
+    result = service.ask_with_sources("Who painted Guernica?", [row], provider="chatgpt",
+                                      **local_api.answer_grounding_kwargs(retrieval))
+    assert result["status"] == "insufficient_evidence"
+
+
+def test_rescored_chunk_is_reassessed(monkeypatch):
+    service = _english_question_service()
+    calls = []
+
+    def assess(**kwargs):
+        calls.append(1)
+        return {"sufficient": False, "reason_code": "fixture", "warnings": [],
+                "confidence_cap": "low"}
+
+    monkeypatch.setattr(local_api, "assess_grounded_answer_evidence", assess)
+    row = {"video_id": "ja_video", "chunk_index": 0, "language": "ja", "rank": 1,
+           "dense_score": 0.9, "text": "x", "start": 0.0, "end": 1.0}
+    decision = {"question": "q", "chunk_ids": ["ja_video:0"],
+                "assessment": {"sufficient": True, "warnings": [], "confidence_cap": "high"},
+                "fingerprint": local_api.LocalRAGService._evidence_fingerprint([row])}
+    _answer_stub(service)
+    rescored = service.ask_with_sources("q", [{**row, "dense_score": 0.01}], provider="chatgpt",
+                                        evidence_assessment=decision)
+    assert rescored["status"] == "insufficient_evidence" and calls
+
+
+def test_every_evidence_warning_has_a_static_translation():
+    import re
+    from local_preview import grounded_answer
+
+    source = Path(grounded_answer.__file__).read_text(encoding="utf-8")
+    pairs = re.findall(
+        r'_warning_text\(\s*[^,()]+,\s*"((?:[^"\\]|\\.)*)"\s*,\s*"((?:[^"\\]|\\.)*)"', source)
+    assert pairs and set(pairs) <= set(grounded_answer.EVIDENCE_WARNING_PAIRS)
+    japanese = grounded_answer.EVIDENCE_WARNING_PAIRS[2][1]
+    assert grounded_answer.localize_evidence_warnings([japanese, "other"], "en") == [
+        grounded_answer.EVIDENCE_WARNING_PAIRS[2][0], "other"]
+
+
+def test_single_scope_ask_reuses_routings_effective_mode_decision(monkeypatch):
+    """One language only: a hybrid search that fell back to BM25 is judged as
+    lexical by routing, and Ask reuses that decision instead of rechecking as
+    hybrid."""
+    service = local_api.LocalRAGService.__new__(local_api.LocalRAGService)
+    service.engine = SimpleNamespace(library=SimpleNamespace(videos={"en_video": {"language": "en"}}))
+    service._expand_query_for_video_languages = lambda *args, **kwargs: {
+        "query_language": "en", "translation_applied": False, "translation_error": None,
+        "variants": [{"language": "en", "query": "starter timing", "query_language": "en",
+                      "kind": "original", "video_ids": ["en_video"]}]}
+    service._route_query_variants = lambda *args, **kwargs: {
+        "video_ids": ["en_video"], "results": [{"video_id": "en_video", "score": 0.1}],
+        "used_fallback": False, "fallback_reason": None, "fusion": "language_scoped_rrf",
+        "route_attempts": []}
+    modes = []
+
+    def assess(**kwargs):
+        modes.append(kwargs["retrieval_mode"])
+        return {"sufficient": kwargs["retrieval_mode"] == "lexical", "reason_code": "fixture",
+                "warnings": [], "confidence_cap": "medium"}
+
+    monkeypatch.setattr(local_api, "assess_grounded_answer_evidence", assess)
+
+    def retrieve(query, **kwargs):
+        rows = [{"video_id": "en_video", "chunk_index": 0, "language": "en", "rank": 1,
+                 "text": query, "score": 3.0, "lexical_score": 3.0, "start": 0.0, "end": 1.0}]
+        return {"results": rows, "retrieval_mode": "hybrid",
+                "details": {"status": "ok", "duration_ms": 1.0, "stages": {},
+                            "fallback": "lexical_only"}}
+
+    service.retrieve = retrieve
+    retrieval, result = _routing_and_ask(service, "starter timing", 1, agentic=False)
+    assert retrieval["details"]["video_routing"]["stages"][0]["sufficient"] is True
+    assert result["status"] == "answered"
+    assert modes == ["lexical"]
+
+
+def test_fingerprint_tells_a_missing_score_from_a_null_one():
+    row = {"video_id": "v", "chunk_index": 0, "text": "x", "score": 0.95}
+    fingerprint = local_api.LocalRAGService._evidence_fingerprint
+    assert fingerprint([row]) != fingerprint([{**row, "dense_score": None}])
+
+
+def test_whole_question_support_beats_partial_support_on_a_tie():
+    single = {"sufficient": True, "confidence_cap": "medium", "reason_code": "strong_single_chunk",
+              "warnings": ["The answer relies mainly on a single excerpt."]}
+    partial = {"sufficient": True, "confidence_cap": "medium",
+               "reason_code": "partial_question_support",
+               "warnings": ["The excerpts match only part of the question."]}
+    for candidates in ([("en", single), ("", partial)], [("", partial), ("en", single)]):
+        assert local_api.strongest_evidence(candidates) is single
