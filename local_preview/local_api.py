@@ -1039,6 +1039,7 @@ class LocalRAGService:
                 router = MultiVectorVideoRouter(
                     library.processor,
                     data_dir=library.data_dir,
+                    artifact_dir=library._index_dir(),
                 )
                 loaded = router.load()
                 if loaded and router.is_stale(library.videos):

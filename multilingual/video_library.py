@@ -44,7 +44,11 @@ from multilingual.source_model import (
     normalize_source,
     timestamp_url,
 )
-from multilingual.text_processing import TextProcessor, LANGUAGE_CONFIG
+from multilingual.text_processing import (
+    LANGUAGE_CONFIG,
+    TextProcessor,
+    embedding_artifact_scope,
+)
 from multilingual.youtube_metadata import (
     YouTubeMetadataClient,
     canonical_youtube_url,
@@ -153,8 +157,22 @@ class VideoLibrary:
     def _manifest_path(self):
         return os.path.join(self._library_dir(), "library.json")
 
+    def _artifact_scope(self):
+        """Sub-directory for the active model's dense artifacts ("" = default)."""
+        return embedding_artifact_scope(
+            getattr(self.processor, "embed_model_name", "")
+        )
+
     def _index_dir(self):
+        """Directory for the active embedding model's FAISS index and router."""
+        scope = self._artifact_scope()
+        if scope:
+            return os.path.join(self.data_dir, "index", scope)
         return os.path.join(self.data_dir, "index")
+
+    def _scoped_embedding_path(self):
+        """Embedding metadata for a non-default model's own index directory."""
+        return os.path.join(self._index_dir(), "embedding.json")
 
     def _index_path(self):
         return os.path.join(self._index_dir(), "library.faiss")
@@ -958,14 +976,21 @@ class VideoLibrary:
         os.makedirs(self._videos_dir(), exist_ok=True)
         os.makedirs(self._index_dir(), exist_ok=True)
 
-        # Save library manifest
+        # Save library manifest. A non-default embedding model records its
+        # metadata beside its own index, so the manifest keeps describing the
+        # default model's index.
+        active_embedding = (
+            self.index_embedding_metadata or self.processor.embedding_metadata()
+        )
+        manifest_embedding = active_embedding
+        if self._artifact_scope():
+            manifest_embedding = self._read_manifest_embedding()
+        library_metadata = {"chunking": self.current_chunking_metadata()}
+        if manifest_embedding:
+            library_metadata["embedding"] = manifest_embedding
         manifest = {
             "format_version": LIBRARY_FORMAT_VERSION,
-            "library_metadata": {
-                "chunking": self.current_chunking_metadata(),
-                "embedding": self.index_embedding_metadata
-                or self.processor.embedding_metadata(),
-            },
+            "library_metadata": library_metadata,
             "videos": list(self.videos.keys()),
         }
 
@@ -1003,6 +1028,10 @@ class VideoLibrary:
                 faiss.write_index(self.index, temporary)
         elif os.path.exists(index_path) and not self._preserve_saved_index:
             os.remove(index_path)
+        if self._artifact_scope() and self.index is not None:
+            with _atomic_library_path(self._scoped_embedding_path()) as temporary:
+                with open(temporary, "w", encoding="utf-8") as f:
+                    json.dump(active_embedding, f, ensure_ascii=False, indent=2)
 
         with _atomic_library_path(self._manifest_path()) as temporary:
             with open(temporary, "w", encoding="utf-8") as f:
@@ -1038,6 +1067,9 @@ class VideoLibrary:
             )
 
         self._rebuild_chunk_map()
+
+        if self._artifact_scope():
+            self._loaded_embedding_metadata = self._read_scoped_embedding()
 
         if os.path.exists(index_path):
             self.index = faiss.read_index(index_path)
@@ -1122,6 +1154,25 @@ class VideoLibrary:
         print("Hash-embedding parameters changed; rebuilding index.")
         self._rebuild_index()
         self.save()
+
+    def _read_manifest_embedding(self):
+        """Return the embedding metadata currently stored in library.json."""
+        try:
+            with open(self._manifest_path(), "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+        except (OSError, ValueError):
+            return None
+        embedding = (manifest.get("library_metadata") or {}).get("embedding")
+        return embedding if isinstance(embedding, dict) and embedding else None
+
+    def _read_scoped_embedding(self):
+        """Return a non-default model's saved index metadata, if any."""
+        try:
+            with open(self._scoped_embedding_path(), "r", encoding="utf-8") as f:
+                embedding = json.load(f)
+        except (OSError, ValueError):
+            return None
+        return embedding if isinstance(embedding, dict) and embedding else None
 
     def _load_split_layout(self, manifest_path):
         with open(manifest_path, "r", encoding="utf-8") as f:
