@@ -40,6 +40,67 @@ def video_relevance(dense_score: Optional[float], lexical_score: Optional[float]
     return (dense_score or 0.0) + 0.25 * (lexical_score or 0.0)
 
 
+# Unrelated everyday questions, one list per transcript language. A source's mean
+# relevance on them is its background: how high the embedding model scores it
+# when nothing in it matches. The lists must stay translations of each other so
+# backgrounds compare across languages; add one when adding a language.
+BACKGROUND_QUERIES = {
+    "en": (
+        "How do I bake sourdough bread at home?",
+        "What is the best way to train a puppy?",
+        "Which hiking trails are good in autumn?",
+        "How do I fix a leaking kitchen faucet?",
+        "What are the rules of cricket?",
+        "How should I care for houseplants in winter?",
+        "What is a good recipe for chicken curry?",
+        "How do I change a flat bicycle tire?",
+    ),
+    "ja": (
+        "自宅でサワードウパンを焼くにはどうすればいいですか？",
+        "子犬をしつける一番良い方法は何ですか？",
+        "秋におすすめのハイキングコースはどこですか？",
+        "台所の水漏れする蛇口を直すにはどうすればいいですか？",
+        "クリケットのルールは何ですか？",
+        "冬に観葉植物をどう世話すればいいですか？",
+        "チキンカレーのおいしいレシピは何ですか？",
+        "自転車のパンクしたタイヤを交換するにはどうすればいいですか？",
+    ),
+}
+
+
+def source_backgrounds(route_videos, language: str, video_ids) -> dict:
+    """Return each source's mean relevance on the language's background queries.
+
+    ``route_videos`` is called like ``LocalRAGService.route_videos``. Sources
+    absent from every routed result, and languages with no query list, get no
+    background.
+    """
+    queries = BACKGROUND_QUERIES.get(str(language or "").strip().lower())
+    video_ids = list(video_ids)
+    if not queries or not video_ids:
+        return {}
+    totals = {}
+    for query in queries:
+        routed = route_videos(
+            query,
+            top_k=len(video_ids),
+            language=language,
+            video_ids=video_ids,
+            rank_by_relevance=True,
+        )
+        if routed.get("used_fallback"):
+            return {}
+        for row in routed.get("results") or []:
+            totals.setdefault(row["video_id"], []).append(
+                video_relevance(row.get("dense_score"), row.get("lexical_score"))
+            )
+    return {
+        video_id: sum(values) / len(values)
+        for video_id, values in totals.items()
+        if len(values) == len(queries)
+    }
+
+
 def chunk_route_scores(best_by_video) -> dict:
     """Score each video by its best transcript chunks: 0.7 x best + 0.3 x second.
 

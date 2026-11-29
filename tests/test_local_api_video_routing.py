@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from multilingual.video_routing import MultiVectorVideoRouter
+from multilingual.video_routing import BACKGROUND_QUERIES, MultiVectorVideoRouter
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -547,8 +547,10 @@ def test_english_frieren_query_routes_to_japanese_video_after_translation():
         ),
     }
 
+    background_queries = {q for qs in BACKGROUND_QUERIES.values() for q in qs}
+
     def route_videos(query, *, top_k, language, video_ids=None, rank_by_relevance=False):
-        del query, top_k
+        del top_k
         if language == "ja":
             video_id = "frieren1234"
             lexical_score = 0.7
@@ -556,6 +558,7 @@ def test_english_frieren_query_routes_to_japanese_video_after_translation():
             video_id = "nba12345678"
             lexical_score = None
         assert video_id in video_ids
+        unrelated = query in background_queries
         return {
             "video_ids": [video_id],
             "results": [
@@ -564,8 +567,8 @@ def test_english_frieren_query_routes_to_japanese_video_after_translation():
                     "title": video_id,
                     "language": language,
                     "source": {"platform": "youtube"},
-                    "dense_score": 0.5,
-                    "lexical_score": lexical_score,
+                    "dense_score": 0.3 if unrelated else 0.5,
+                    "lexical_score": None if unrelated else lexical_score,
                 }
             ],
             "used_fallback": False,
@@ -606,6 +609,8 @@ def test_english_frieren_query_routes_to_japanese_video_after_translation():
     grounding = outcome["retrieval"]["details"]["answer_grounding"]
 
     assert details["selected_video_ids"] == ["frieren1234"]
+    # Both language pools hold one source, so both are scored on their backgrounds.
+    assert details["background_languages"] == ["en", "ja"]
     assert details["query_expansion"]["translation_applied"] is True
     assert details["query_expansion"]["variants"][1]["language"] == "ja"
     # Routing's own decision on these chunks travels with the grounding.
@@ -2267,3 +2272,30 @@ def test_whole_question_support_beats_partial_support_on_a_tie():
                "warnings": ["The excerpts match only part of the question."]}
     for candidates in ([("en", single), ("", partial)], [("", partial), ("en", single)]):
         assert local_api.strongest_evidence(candidates) is single
+
+
+def test_source_backgrounds_are_cached_per_source_until_the_router_goes_stale():
+    service = local_api.LocalRAGService.__new__(local_api.LocalRAGService)
+    videos = {"a": {"chunks": [1, 2]}, "b": {"chunks": [1]}}
+    service.engine = SimpleNamespace(library=SimpleNamespace(videos=videos))
+    routed_scopes = []
+
+    def route_videos(query, *, top_k, language, video_ids, rank_by_relevance):
+        routed_scopes.append(tuple(video_ids))
+        return {"results": [{"video_id": v, "dense_score": 0.5, "lexical_score": 0.0}
+                            for v in video_ids]}
+
+    service.route_videos = route_videos
+    assert service._source_backgrounds("en", ["a"]) == {"a": 0.5}
+    first = len(routed_scopes)
+    assert service._source_backgrounds("en", ["a", "b"]) == {"a": 0.5, "b": 0.5}
+    # Only the new source was scored.
+    assert set(routed_scopes[first:]) == {("b",)}
+    count = len(routed_scopes)
+    videos["a"]["chunks"].append(3)
+    service._source_backgrounds("en", ["a", "b"])
+    assert set(routed_scopes[count:]) == {("a",)}
+    count = len(routed_scopes)
+    service._mark_video_router_stale()
+    service._source_backgrounds("en", ["a", "b"])
+    assert set(routed_scopes[count:]) == {("a", "b")}
