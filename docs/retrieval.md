@@ -101,9 +101,29 @@ margin, or to `0` to route exactly `video_top_k` sources.
 When the routed videos span several languages, chunks from each language search
 are merged by rank, alternating between languages. Set
 `YT_RAG_MULTILINGUAL_CHUNK_MERGE=dense` to merge by dense similarity instead.
+Alternating gives a language an equal share of the `k` chunks even when its
+sources only reached the shortlist as near ties. So under rank merge, a language
+whose best routed source scores more than 0.02 below the best language's (on
+the routing's pool-relative score, before any translated-query penalty) is
+ranked after the other languages and only fills the slots they leave. The gap is
+in relevance units, so it applies to the `percentile` and `median` baselines
+only; under `zscore` the languages stay level. The exception is a trailing language whose evidence
+passed when no leading language's did. Set `YT_RAG_MULTILINGUAL_POOL_GAP` to
+change the gap, or to `off` to keep equal shares. When the shortlist already
+covers the whole library, so no wider scope is left, and the gap cost the
+evidence, the same chunks are merged again with every language level
+(`pool_gap_lifted` on the routing stage).
+`multilingual_retrieval.pool_strengths` and `trailing_languages` record the
+scores and which languages were ranked last.
 At the `k` cut, a tie goes to the chunk from a language whose evidence passed
-the sufficiency check. Routing stops at a scope only if that evidence survives
-the merge; otherwise it widens as for insufficient evidence.
+the sufficiency check. After the merge, routing decides once on the chunks it
+kept: each language's kept chunks are rechecked against that language's
+question, retrieval mode, ranks and scores, and the kept chunks of all languages
+are also judged together, so excerpts that corroborate each other across
+languages count. Routing stops at a scope only if that decision passes;
+otherwise it widens as for insufficient evidence. Ask's final evidence check
+reuses the same decision when it answers from exactly those chunks
+(`answer_grounding.evidence`), so routing and Ask never disagree.
 `video_routing.stages[].sufficient_before_merge` records the check before the
 merge.
 Stored relevance feedback still adjusts each chunk's score. If a language search

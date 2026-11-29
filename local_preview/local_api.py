@@ -137,6 +137,8 @@ from local_preview.grounded_answer import (  # noqa: E402
     ANSWER_CONFIDENCE_LEVELS,
     ANSWER_STATUSES,
     assess_grounded_answer_evidence,
+    assess_scoped_evidence,
+    localize_evidence_warnings,
     build_citation_catalog,
     build_grounded_answer_messages,
     build_retrieved_chunks_payload,
@@ -183,6 +185,15 @@ MULTILINGUAL_CHUNK_MERGES = ("rrf", "dense")
 # Dense scores from different language searches are not on one scale, so chunks
 # from several language searches are merged by rank unless set to "dense".
 DEFAULT_MULTILINGUAL_CHUNK_MERGE = "rrf"
+# Rank merge gives every language search an equal share of the k chunks, even one
+# whose sources only reached the shortlist as near ties. A language whose best
+# routed source scores more than this below the best language's (on the routing's
+# pool-relative score) is ranked after the others. "off" keeps equal shares.
+MULTILINGUAL_POOL_GAP_ENV = "YT_RAG_MULTILINGUAL_POOL_GAP"
+DEFAULT_MULTILINGUAL_POOL_GAP = 0.02
+# The gap is in relevance units, so it only applies to routing scores that shift
+# relevance by a baseline; z-scored pools are left level.
+POOL_GAP_FUSIONS = ("language_pool_percentile", "language_pool_median")
 HYBRID_OPTIMIZED_WEIGHTS = {
     "dense": 0.475,
     "lexical": 0.475,
@@ -414,6 +425,60 @@ if openai is not None:  # pragma: no branch
         openai.NotFoundError,
         openai.BadRequestError,
     )
+
+
+EVIDENCE_CAP_ORDER = {"high": 0, "medium": 1, "low": 2}
+# Row fields measured against a particular question.
+QUERY_SCORE_KEYS = frozenset({
+    "rank", "score", "scope_rank", "scope_score", "dense_score", "lexical_score",
+    "multilingual_score", "feedback_adjustment",
+})
+
+
+def strongest_evidence(candidates) -> Optional[dict]:
+    """Return the strongest of ``(label, assessment)`` pairs, or ``None``.
+
+    A passing assessment beats a failing one; then the higher confidence cap,
+    then fewer warnings, then support for the whole question over support for
+    only part of it. The label only breaks exact ties, so the order the
+    candidates come in never decides.
+    """
+    candidates = [(label or "", assessment) for label, assessment in candidates if assessment]
+    if not candidates:
+        return None
+    return min(
+        candidates,
+        key=lambda item: (
+            not item[1].get("sufficient"),
+            EVIDENCE_CAP_ORDER.get(item[1].get("confidence_cap"), 3),
+            len(item[1].get("warnings") or []),
+            item[1].get("reason_code") == "partial_question_support",
+            item[0],
+        ),
+    )[1]
+
+
+def answer_grounding_kwargs(retrieval: dict) -> dict:
+    """Return the ``ask_with_sources`` evidence arguments a retrieval asks for.
+
+    Video-first retrieval records ``answer_grounding`` when its chunks come from
+    language scopes. With one scope, the final evidence check uses that scope's
+    question and query language instead of the original question. When several
+    scopes were searched, ``scopes`` also lets the check judge each surviving
+    scope's chunks on its own question, retrieval mode and ranks, and
+    ``evidence`` carries routing's own decision on the kept chunks, which Ask
+    reuses when it answers from exactly those chunks.
+    """
+    grounding = (retrieval.get("details") or {}).get("answer_grounding") or {}
+    kwargs = {}
+    if grounding.get("scopes"):
+        kwargs["evidence_scopes"] = list(grounding["scopes"])
+    if grounding.get("question"):
+        kwargs["evidence_question"] = grounding["question"]
+        kwargs["evidence_language"] = grounding.get("query_language")
+    if grounding.get("evidence"):
+        kwargs["evidence_assessment"] = grounding["evidence"]
+    return kwargs
 
 
 class SummaryGenerationError(RuntimeError):
@@ -2642,6 +2707,56 @@ class LocalRAGService:
         return results
 
     @staticmethod
+    def _effective_retrieval_mode(retrieval: dict, default: str) -> str:
+        """Return the mode a retrieval's rows were actually scored in.
+
+        A hybrid search that found matches in only one index reports
+        ``hybrid`` with a ``fallback``; judging its BM25 scores as dense
+        similarity would inflate the evidence.
+        """
+        mode = retrieval.get("retrieval_mode", default)
+        fallback = (retrieval.get("details") or {}).get("fallback")
+        if mode == "hybrid" and fallback == "lexical_only":
+            return "lexical"
+        if mode == "hybrid" and fallback == "dense_only":
+            return "dense"
+        return mode
+
+    @staticmethod
+    def _evidence_fingerprint(rows: List[dict]) -> str:
+        """Hash the chunks an evidence decision was made on: identity, text, times.
+
+        A chunk can keep its identity while its text or scores change (an
+        agentic context read widens it, a new search rescored it), so a decision
+        is only reused for identical content and assessment inputs.
+        """
+        parts = sorted(
+            json.dumps(
+                [
+                    LocalRAGService._chunk_identity(row),
+                    str(row.get("text") or ""),
+                    row.get("start"),
+                    row.get("end"),
+                    # A missing score and an explicit null score are scored
+                    # differently, so key presence is part of the fingerprint.
+                    *(
+                        [key in row, row.get(key)]
+                        for key in ("language", "dense_score", "lexical_score")
+                    ),
+                    # The scope's own rank and score, which the decision used,
+                    # not the merge's rewritten display values.
+                    row.get("scope_rank") or row.get("rank"),
+                    ["scope_score" in row or "score" in row,
+                     row.get("scope_score", row.get("score"))],
+                ],
+                ensure_ascii=False,
+                default=str,
+            )
+            for row in rows
+        )
+        return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+    @staticmethod
     def _chunk_identity(row: dict) -> str:
         video_id = row.get("video_id", "")
         chunk_index = row.get("chunk_index")
@@ -3455,18 +3570,58 @@ class LocalRAGService:
         )
         if chunk_merge not in MULTILINGUAL_CHUNK_MERGES:
             raise ValueError(f"Unknown multilingual chunk merge: {chunk_merge!r}")
+        pool_gap_setting = (
+            os.environ.get(MULTILINGUAL_POOL_GAP_ENV, "").strip().lower()
+        )
+        if pool_gap_setting in ("off", "none"):
+            pool_gap = None
+        elif pool_gap_setting:
+            pool_gap = float(pool_gap_setting)
+            if not math.isfinite(pool_gap) or pool_gap < 0:
+                raise ValueError(
+                    "Multilingual pool gap must be a finite, non-negative number "
+                    f"(or off): {pool_gap_setting!r}"
+                )
+        else:
+            pool_gap = DEFAULT_MULTILINGUAL_POOL_GAP
 
-        def merge_retrievals(retrievals, preferred=None):
+        def weak_scopes(strengths, preferred):
+            """Flag language scopes whose routed sources trail the best scope's.
+
+            Needs a comparable routing score for every scope. A trailing scope is
+            kept level when its evidence passed and no leading scope's did.
+            """
+            if (
+                pool_gap is None
+                or len(strengths) < 2
+                or any(strength is None for strength in strengths)
+            ):
+                return [False] * len(strengths)
+            best = max(strengths)
+            # A pool exactly at the gap stays level despite float rounding.
+            weak = [best - strength > pool_gap + 1e-9 for strength in strengths]
+            if any(w and p for w, p in zip(weak, preferred)) and not any(
+                p and not w for w, p in zip(weak, preferred)
+            ):
+                return [False] * len(strengths)
+            return weak
+
+        def merge_retrievals(retrievals, preferred=None, strengths=None, apply_gap=True):
             """Merge language searches; ``preferred`` flags scopes whose evidence passed.
 
             At the k cut, ties go to chunks from a preferred scope, so rank fusion
             cannot keep an unrelated chunk over the one that passed the check.
+            ``strengths`` holds each scope's best routing pool score; under rank
+            merge, a scope trailing the best by more than the pool gap only fills
+            slots the other scopes leave empty.
             """
             if len(retrievals) == 1:
                 return retrievals[0]
             preferred = list(preferred or [False] * len(retrievals))
+            strengths = list(strengths or [None] * len(retrievals))
             merged: Dict[str, dict] = {}
             from_preferred = set()
+            from_weak = set()
             # Dense scores only compare languages when every search produced them;
             # lexical mode, or a hybrid search that fell back to lexical, ranks by rank.
             # A cross-encoder order is not reflected in dense scores, so a reranked
@@ -3489,7 +3644,15 @@ class LocalRAGService:
                 )
             ):
                 effective_merge = "rrf"
-            for scoped_retrieval, scope_preferred in zip(retrievals, preferred):
+            # Dense scores already weigh each language's own evidence.
+            weak = (
+                weak_scopes(strengths, preferred)
+                if effective_merge == "rrf" and apply_gap
+                else [False] * len(retrievals)
+            )
+            for scoped_retrieval, scope_preferred, scope_weak in zip(
+                retrievals, preferred, weak
+            ):
                 for rank, row in enumerate(
                     scoped_retrieval.get("results") or [],
                     start=1,
@@ -3497,7 +3660,17 @@ class LocalRAGService:
                     key = self._chunk_identity(row)
                     if scope_preferred:
                         from_preferred.add(key)
-                    entry = merged.setdefault(key, dict(row))
+                    if scope_weak:
+                        from_weak.add(key)
+                    if key not in merged:
+                        merged[key] = dict(row)
+                        # The merge renumbers ranks; Ask's per-scope evidence
+                        # check needs the rank routing assessed this chunk at.
+                        merged[key]["scope_rank"] = int(row.get("rank") or rank)
+                        # The merge also rewrites ``score``; rows without a dense
+                        # score are judged on it, so keep the scope's own value.
+                        merged[key]["scope_score"] = row.get("score")
+                    entry = merged[key]
                     if effective_merge == "dense":
                         # Cosine similarity is comparable across language searches;
                         # rank is not. Lexical-only hits carry no dense score.
@@ -3515,6 +3688,7 @@ class LocalRAGService:
             rows = sorted(
                 merged.values(),
                 key=lambda row: (
+                    self._chunk_identity(row) in from_weak,
                     -float(row.get("multilingual_score", 0.0)),
                     self._chunk_identity(row) not in from_preferred,
                     self._chunk_identity(row),
@@ -3577,13 +3751,48 @@ class LocalRAGService:
                         "result_sets": len(retrievals),
                         "fusion": effective_merge,
                         "requested_fusion": chunk_merge,
+                        "pool_strengths": strengths,
+                        "pool_gap": pool_gap,
+                        "trailing_languages": [
+                            retrieval.get("_query_language")
+                            for retrieval, scope_weak in zip(retrievals, weak)
+                            if scope_weak
+                        ],
                     },
                 },
                 "results": rows,
             }
 
-        def run_scope(scope_ids, scope_label):
+        def pool_strength(row):
+            """Return a routed source's pool score before any translated-query penalty.
+
+            The penalty only shapes the shortlist; a source that made it should
+            not have its language's chunks ranked last for it as well.
+            """
+            hits = [
+                float(hit["pool_score"])
+                for hit in row.get("variant_hits") or []
+                if hit.get("pool_score") is not None
+            ]
+            if hits:
+                return max(hits)
+            return float(row["score"]) if row.get("score") is not None else None
+
+        def run_scope(scope_ids, scope_label, route=None):
+            """Retrieve inside one scope; ``route`` is the routing that chose it."""
             nonlocal final_outcome
+            # Only shift-based pool scores compare across languages on the gap's
+            # scale; z-scores are in standard deviations.
+            route_scores = (
+                {
+                    row["video_id"]: score
+                    for row in route.get("results") or []
+                    for score in [pool_strength(row)]
+                    if score is not None
+                }
+                if route and route.get("fusion") in POOL_GAP_FUSIONS
+                else {}
+            )
             if scope_ids is None and len(expansion["variants"]) == 1:
                 grouped_scopes = [
                     (
@@ -3623,6 +3832,8 @@ class LocalRAGService:
             deterministic_assessments = []
             language_stages = []
             scope_checks = []
+            scope_terms = []
+            scope_strengths = []
             for (
                 retrieval_language,
                 scoped_query,
@@ -3645,12 +3856,17 @@ class LocalRAGService:
 
                     def reassess(rows, scoped_query=scoped_query, retrieval=scoped_retrieval):
                         # Same check retrieve_agentic applies to its own rows.
+                        # Scored in the language inferred from the query, as
+                        # retrieve_agentic scores it; warnings in Ask's language.
                         return assess_grounded_answer_evidence(
                             question=scoped_query,
                             rows=rows,
-                            retrieval_mode=retrieval.get("retrieval_mode", retrieval_mode),
+                            retrieval_mode=self._effective_retrieval_mode(
+                                retrieval, retrieval_mode
+                            ),
                             tokenize_fn=self._tokenize_for_lexical,
-                            answer_language=self._infer_query_language(scoped_query),
+                            answer_language=expansion["query_language"],
+                            query_language=self._infer_query_language(scoped_query),
                         )
                 else:
                     scoped_retrieval = self.retrieve(
@@ -3665,9 +3881,8 @@ class LocalRAGService:
                     assessment = assess_grounded_answer_evidence(
                         question=scoped_query,
                         rows=scoped_retrieval.get("results") or [],
-                        retrieval_mode=scoped_retrieval.get(
-                            "retrieval_mode",
-                            retrieval_mode,
+                        retrieval_mode=self._effective_retrieval_mode(
+                            scoped_retrieval, retrieval_mode
                         ),
                         tokenize_fn=self._tokenize_for_lexical,
                         answer_language=expansion["query_language"],
@@ -3685,13 +3900,35 @@ class LocalRAGService:
                         return assess_grounded_answer_evidence(
                             question=scoped_query,
                             rows=rows,
-                            retrieval_mode=retrieval.get("retrieval_mode", retrieval_mode),
+                            retrieval_mode=self._effective_retrieval_mode(
+                                retrieval, retrieval_mode
+                            ),
                             tokenize_fn=self._tokenize_for_lexical,
                             answer_language=expansion["query_language"],
                             query_language=query_language,
                         )
 
                 scope_checks.append((scoped_sufficient, reassess))
+                # The terms ``reassess`` judges this scope on, for the pooled check.
+                scope_terms.append(
+                    {
+                        "question": scoped_query,
+                        "query_language": (
+                            self._infer_query_language(scoped_query)
+                            if agentic
+                            else query_language
+                        ),
+                        "retrieval_mode": self._effective_retrieval_mode(
+                            scoped_retrieval, retrieval_mode
+                        ),
+                    }
+                )
+                scope_scores = [
+                    route_scores[video_id]
+                    for video_id in grouped_ids or []
+                    if video_id in route_scores
+                ]
+                scope_strengths.append(max(scope_scores) if scope_scores else None)
                 scoped_retrieval["_query_language"] = retrieval_language
                 retrievals.append(scoped_retrieval)
                 language_stages.append(
@@ -3700,7 +3937,15 @@ class LocalRAGService:
                         "query_language": query_language,
                         "video_ids": grouped_ids,
                         "result_count": len(scoped_retrieval.get("results") or []),
+                        # The mode this scope's rows were scored in; an agentic
+                        # keyword search is lexical even under a hybrid request.
+                        "retrieval_mode": self._effective_retrieval_mode(
+                            scoped_retrieval, retrieval_mode
+                        ),
+                        # The query language this scope's evidence was judged in.
+                        "assessment_language": scope_terms[-1]["query_language"],
                         "sufficient": scoped_sufficient,
+                        "pool_strength": scope_strengths[-1],
                         "reason_code": (
                             None
                             if agentic
@@ -3709,31 +3954,100 @@ class LocalRAGService:
                     }
                 )
 
+            def decide(merged):
+                """Decide once on the chunks a merge kept.
+
+                Each scope's kept chunks are rechecked on its own terms, at their
+                own ranks and scores, even if the scope failed before the cut;
+                the kept chunks of all scopes are also judged together, so
+                excerpts that corroborate each other across languages count.
+                Ask reuses this decision for the same chunks.
+                """
+                kept = {self._chunk_identity(row) for row in merged.get("results") or []}
+                kept_by_scope = [
+                    [
+                        row
+                        for row in scoped.get("results") or []
+                        if self._chunk_identity(row) in kept
+                    ]
+                    for scoped in retrievals
+                ]
+                candidates = [
+                    (stage["language"], check(rows))
+                    for (_, check), rows, stage in zip(
+                        scope_checks, kept_by_scope, language_stages
+                    )
+                    if rows
+                ]
+                pooled = None
+                if sum(1 for rows in kept_by_scope if rows) > 1:
+                    pooled = assess_scoped_evidence(
+                        [
+                            {**terms, "rows": rows}
+                            for terms, rows in zip(scope_terms, kept_by_scope)
+                        ],
+                        tokenize_fn=self._tokenize_for_lexical,
+                        answer_language=expansion["query_language"],
+                    )
+                    candidates.append(("", pooled))
+                evidence = strongest_evidence(candidates)
+                passed = bool(evidence and evidence.get("sufficient"))
+                by_pooling = bool(
+                    passed
+                    and pooled is not None
+                    and pooled.get("sufficient")
+                    and not any(
+                        assessment.get("sufficient")
+                        for language, assessment in candidates
+                        if language
+                    )
+                )
+                return passed, by_pooling, evidence
+
+            preferred_scopes = [passed for passed, _ in scope_checks]
             retrieval = merge_retrievals(
-                retrievals, preferred=[passed for passed, _ in scope_checks]
+                retrievals,
+                preferred=preferred_scopes,
+                strengths=scope_strengths,
             )
             retrieval.pop("_query_language", None)
             sufficient_before_merge = any(passed for passed, _ in scope_checks)
             sufficient = sufficient_before_merge
-            if len(retrievals) > 1 and sufficient:
-                # The merge keeps only k chunks; stop only if the evidence that
-                # passed survived it.
-                kept = {
-                    self._chunk_identity(row) for row in retrieval.get("results") or []
-                }
-                sufficient = any(
-                    passed
-                    and bool(
-                        check(
-                            [
-                                row
-                                for row in scoped.get("results") or []
-                                if self._chunk_identity(row) in kept
-                            ]
-                        ).get("sufficient")
-                    )
-                    for (passed, check), scoped in zip(scope_checks, retrievals)
+            sufficient_by_pooling = False
+            retained_evidence = None
+            gate_lifted = False
+            if len(retrievals) == 1:
+                # One scope: its own check is the decision, in its effective
+                # mode; Ask reuses it for the same chunks.
+                retained_evidence = (
+                    scope_checks[0][1](retrieval.get("results") or [])
+                    if agentic
+                    else deterministic_assessments[0]
                 )
+            if len(retrievals) > 1:
+                sufficient, sufficient_by_pooling, retained_evidence = decide(retrieval)
+                gated = (
+                    (retrieval.get("details") or {}).get("multilingual_retrieval") or {}
+                ).get("trailing_languages")
+                scope_covers_library = set(
+                    all_video_ids if scope_ids is None else scope_ids
+                ) >= set(all_video_ids)
+                if not sufficient and gated and scope_covers_library:
+                    # No wider scope is left to fall back to, so a pool gap that
+                    # cost the evidence would end in an abstention. Merge the same
+                    # rows again with every language level.
+                    ungated = merge_retrievals(
+                        retrievals,
+                        preferred=preferred_scopes,
+                        strengths=scope_strengths,
+                        apply_gap=False,
+                    )
+                    ungated.pop("_query_language", None)
+                    retry = decide(ungated)
+                    if retry[0]:
+                        retrieval = ungated
+                        sufficient, sufficient_by_pooling, retained_evidence = retry
+                        gate_lifted = True
             if agentic:
                 if len(agentic_outcomes) == 1:
                     final_outcome = agentic_outcomes[0]
@@ -3814,7 +4128,23 @@ class LocalRAGService:
                     "result_count": len(retrieval.get("results") or []),
                     "sufficient": sufficient,
                     "sufficient_before_merge": sufficient_before_merge,
+                    "sufficient_by_pooling": sufficient_by_pooling,
+                    "pool_gap_lifted": gate_lifted,
                     "language_stages": language_stages,
+                    **(
+                        {
+                            "evidence": retained_evidence,
+                            "evidence_chunk_ids": sorted(
+                                self._chunk_identity(row)
+                                for row in retrieval.get("results") or []
+                            ),
+                            "evidence_fingerprint": self._evidence_fingerprint(
+                                retrieval.get("results") or []
+                            ),
+                        }
+                        if retained_evidence is not None
+                        else {}
+                    ),
                 }
             )
             return retrieval, sufficient
@@ -3823,7 +4153,9 @@ class LocalRAGService:
             initial_route.get("used_fallback")
         )
         if route_is_usable:
-            retrieval, sufficient = run_scope(selected_ids, "routed_top_k")
+            retrieval, sufficient = run_scope(
+                selected_ids, "routed_top_k", route=initial_route
+            )
         else:
             retrieval, sufficient = run_scope(None, "global_fallback")
 
@@ -3848,6 +4180,7 @@ class LocalRAGService:
                     retrieval, sufficient = run_scope(
                         expanded_ids,
                         "routed_expanded",
+                        route=expanded_route,
                     )
 
         final_scope = routing_stages[-1].get("video_ids")
@@ -3908,16 +4241,81 @@ class LocalRAGService:
         retrieval_details = retrieval.setdefault("details", {})
         retrieval_details["video_routing"] = routing_details
         final_language_stages = routing_stages[-1].get("language_stages") or []
+        grounding_language = None
+        grounding_scopes = None
         if len(final_language_stages) == 1:
             grounding_language = final_language_stages[0]["language"]
+        elif final_language_stages:
+            # The merge can keep chunks from one language only, for example when
+            # the other scope found nothing or trailed. Those chunks are checked
+            # against that language's question, as routing checked them.
+            stage_language = {
+                video_id: stage["language"]
+                for stage in final_language_stages
+                for video_id in stage.get("video_ids") or []
+            }
+            retained = {
+                stage_language.get(row.get("video_id"))
+                for row in retrieval.get("results") or []
+            }
+            if len(retained) == 1 and None not in retained:
+                grounding_language = next(iter(retained))
+            if None not in retained:
+                # Chunks from several languages survived. Each scope's chunks
+                # are checked against that scope's question, as routing did, so
+                # a merge that kept a minority of one scope's chunks cannot
+                # fail the check its evidence passed. The original language
+                # goes first.
+                scopes = sorted(
+                    (stage for stage in final_language_stages if stage["language"] in retained),
+                    key=lambda stage: stage["language"] != original_variant["language"],
+                )
+                # Scopes carry each search's mode and ranks; with one survivor
+                # they also keep Ask's check on that search's own terms.
+                grounding_scopes = {
+                    "answer_language": expansion["query_language"],
+                    "scopes": [
+                        {
+                            "language": stage["language"],
+                            "question": variants_by_language.get(
+                                stage["language"], original_variant
+                            )["query"],
+                            "query_language": stage.get("assessment_language")
+                            or variants_by_language.get(
+                                stage["language"], original_variant
+                            )["query_language"],
+                            "video_ids": list(stage.get("video_ids") or []),
+                            "retrieval_mode": stage.get("retrieval_mode"),
+                        }
+                        for stage in scopes
+                    ],
+                }
+        if grounding_language is not None:
             grounding_variant = variants_by_language.get(
                 grounding_language,
                 original_variant,
             )
+            grounding_stage = next(
+                (stage for stage in final_language_stages if stage["language"] == grounding_language),
+                {},
+            )
             retrieval_details["answer_grounding"] = {
                 "question": grounding_variant["query"],
-                "query_language": grounding_variant["query_language"],
+                "query_language": grounding_stage.get("assessment_language")
+                or grounding_variant["query_language"],
                 "answer_language": expansion["query_language"],
+                **({"scopes": grounding_scopes["scopes"]} if grounding_scopes else {}),
+            }
+        elif grounding_scopes:
+            retrieval_details["answer_grounding"] = grounding_scopes
+        final_stage = routing_stages[-1] if routing_stages else {}
+        if final_stage.get("evidence") is not None and "answer_grounding" in retrieval_details:
+            retrieval_details["answer_grounding"]["evidence"] = {
+                # The decision only holds for the question it was made for.
+                "question": question,
+                "assessment": final_stage["evidence"],
+                "chunk_ids": final_stage["evidence_chunk_ids"],
+                "fingerprint": final_stage["evidence_fingerprint"],
             }
         return {
             "retrieval": retrieval,
@@ -7857,10 +8255,42 @@ class LocalRAGService:
         max_output_tokens: int = ASK_MAX_TOKENS,
         strict_evidence: bool = False,
         output_language: Optional[str] = None,
+        evidence_scopes: Optional[List[dict]] = None,
+        evidence_assessment: Optional[dict] = None,
     ) -> dict:
+        """Answer from ``sources`` after the grounded-evidence check.
+
+        ``evidence_scopes`` (each a ``question``, ``query_language`` and
+        ``video_ids``) checks each scope's sources against its own question, at
+        the rank each source had in its own scope's search (``scope_rank``), as
+        routing assessed them, in each scope's own retrieval mode. The scopes'
+        rows are also judged together, so excerpts from different languages
+        corroborate each other. The strongest passing assessment is the
+        evidence, whatever order the scopes come in. If none passes and the
+        scopes cover every source, that failed decision stands; otherwise the
+        check falls back to every source against ``evidence_question`` or
+        ``question``. ``evidence_assessment`` (``assessment`` and ``chunk_ids``)
+        is routing's decision on the chunks it kept; it is reused as is when
+        ``sources`` are exactly those chunks with the same text and times
+        (``fingerprint``), so both checks always agree. Its ``question`` must
+        match ``question``; otherwise all the grounding arguments are ignored.
+        """
         scoped_provider = str(provider or DEFAULT_ASK_PROVIDER).strip().lower()
         if scoped_provider not in ASK_PROVIDERS:
             raise ValueError(_provider_error_message())
+        evidence_sources = sources
+        if evidence_assessment and evidence_assessment.get("question") != question:
+            # Grounding made for another question says nothing about this one.
+            # Drop it, and judge the sources on their text alone: their ranks
+            # and scores were measured against the other question.
+            evidence_assessment = None
+            evidence_scopes = None
+            evidence_question = None
+            evidence_language = None
+            evidence_sources = [
+                {key: value for key, value in row.items() if key not in QUERY_SCORE_KEYS}
+                for row in sources
+            ]
 
         answer_language = output_language or self._infer_query_language(question)
         selected_model = self._resolve_llm_model(scoped_provider, model)
@@ -7887,14 +8317,80 @@ class LocalRAGService:
         # Explicitly selected canonical passages do not carry trusted retrieval
         # scores. Do not apply the retrieval-score gate to this separate flow;
         # ask the model to abstain when the selected evidence is insufficient.
-        evidence = {"sufficient": True, "warnings": [], "confidence_cap": "medium"} if strict_evidence else assess_grounded_answer_evidence(
-            question=evidence_question or question,
-            rows=sources,
-            retrieval_mode=retrieval_mode,
-            tokenize_fn=self._tokenize_for_lexical,
-            answer_language=answer_language,
-            query_language=evidence_language,
-        )
+        def assess(rows, scope_question, scope_language, scope_mode=None):
+            return assess_grounded_answer_evidence(
+                question=scope_question,
+                rows=rows,
+                retrieval_mode=scope_mode or retrieval_mode,
+                tokenize_fn=self._tokenize_for_lexical,
+                answer_language=answer_language,
+                query_language=scope_language,
+            )
+
+        evidence = None
+        if strict_evidence:
+            evidence = {"sufficient": True, "warnings": [], "confidence_cap": "medium"}
+        elif (
+            evidence_assessment
+            and evidence_assessment.get("assessment")
+            and evidence_assessment.get("fingerprint")
+            == self._evidence_fingerprint(sources)
+        ):
+            # Same chunks with the same text and times: routing's decision holds,
+            # with its warnings shown in this answer's language.
+            evidence = dict(evidence_assessment["assessment"])
+            evidence["warnings"] = localize_evidence_warnings(
+                list(evidence.get("warnings") or []), answer_language
+            )
+        candidates = []
+        scoped_evidence = []
+        covered = set()
+        for scope in [] if evidence is not None else evidence_scopes or []:
+            scope_ids = set(scope.get("video_ids") or [])
+            scope_rows = [
+                {
+                    **row,
+                    "rank": row.get("scope_rank") or row.get("rank"),
+                    **({"score": row["scope_score"]} if "scope_score" in row else {}),
+                }
+                for row in sources
+                if row.get("video_id") in scope_ids
+            ]
+            if not scope_rows or not scope.get("question"):
+                continue
+            covered.update(self._chunk_identity(row) for row in scope_rows)
+            scoped_evidence.append({
+                "question": scope["question"],
+                "rows": scope_rows,
+                "retrieval_mode": scope.get("retrieval_mode") or retrieval_mode,
+                "query_language": scope.get("query_language"),
+            })
+            candidates.append((
+                scope.get("language") or "",
+                assess(
+                    scope_rows, scope["question"], scope.get("query_language"),
+                    scope.get("retrieval_mode"),
+                ),
+            ))
+        if len(scoped_evidence) > 1:
+            # Excerpts from different languages can corroborate each other:
+            # pool every scope's rows, each scored on its own scope's terms.
+            candidates.append(("", assess_scoped_evidence(
+                scoped_evidence,
+                tokenize_fn=self._tokenize_for_lexical,
+                answer_language=answer_language,
+            )))
+        scoped_decision = strongest_evidence(candidates)
+        if scoped_decision is not None and (
+            scoped_decision.get("sufficient")
+            or covered >= {self._chunk_identity(row) for row in sources}
+        ):
+            # A failed scoped decision stands when the scopes cover every
+            # source: retrying unscoped would judge rows in a mode or language
+            # that did not produce them.
+            evidence = scoped_decision
+        if evidence is None:
+            evidence = assess(evidence_sources, evidence_question or question, evidence_language)
         if not evidence["sufficient"]:
             return {
                 "status": "insufficient_evidence",
@@ -9573,14 +10069,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                     "retrieval_mode": retrieval["retrieval_mode"],
                     "model": model_override,
                 }
-                answer_grounding = (
-                    (retrieval.get("details") or {}).get("answer_grounding") or {}
-                )
-                if answer_grounding.get("question"):
-                    ask_kwargs["evidence_question"] = answer_grounding["question"]
-                    ask_kwargs["evidence_language"] = answer_grounding.get(
-                        "query_language"
-                    )
+                ask_kwargs.update(answer_grounding_kwargs(retrieval))
                 result = SERVICE.ask_with_sources(
                     question,
                     retrieval["results"],
