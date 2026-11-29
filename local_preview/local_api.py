@@ -137,6 +137,7 @@ from local_preview.grounded_answer import (  # noqa: E402
     ANSWER_CONFIDENCE_LEVELS,
     ANSWER_STATUSES,
     assess_grounded_answer_evidence,
+    assess_scoped_evidence,
     build_citation_catalog,
     build_grounded_answer_messages,
     build_retrieved_chunks_payload,
@@ -3824,6 +3825,9 @@ class LocalRAGService:
                         "query_language": query_language,
                         "video_ids": grouped_ids,
                         "result_count": len(scoped_retrieval.get("results") or []),
+                        # The mode this scope's rows were scored in; an agentic
+                        # keyword search is lexical even under a hybrid request.
+                        "retrieval_mode": scoped_retrieval.get("retrieval_mode", retrieval_mode),
                         "sufficient": scoped_sufficient,
                         "pool_strength": scope_strengths[-1],
                         "reason_code": (
@@ -4078,6 +4082,7 @@ class LocalRAGService:
                                 stage["language"], original_variant
                             )["query_language"],
                             "video_ids": list(stage.get("video_ids") or []),
+                            "retrieval_mode": stage.get("retrieval_mode"),
                         }
                         for stage in scopes
                     ],
@@ -8037,8 +8042,10 @@ class LocalRAGService:
         ``evidence_scopes`` (each a ``question``, ``query_language`` and
         ``video_ids``) checks each scope's sources against its own question, at
         the rank each source had in its own scope's search (``scope_rank``), as
-        routing assessed them. The strongest passing assessment is the evidence,
-        whatever order the scopes come in. If none passes, the check falls back
+        routing assessed them, in each scope's own retrieval mode. The scopes'
+        rows are also judged together, so excerpts from different languages
+        corroborate each other. The strongest passing assessment is the
+        evidence, whatever order the scopes come in. If none passes, the check falls back
         to every source against ``evidence_question`` or ``question``.
         """
         scoped_provider = str(provider or DEFAULT_ASK_PROVIDER).strip().lower()
@@ -8070,11 +8077,11 @@ class LocalRAGService:
         # Explicitly selected canonical passages do not carry trusted retrieval
         # scores. Do not apply the retrieval-score gate to this separate flow;
         # ask the model to abstain when the selected evidence is insufficient.
-        def assess(rows, scope_question, scope_language):
+        def assess(rows, scope_question, scope_language, scope_mode=None):
             return assess_grounded_answer_evidence(
                 question=scope_question,
                 rows=rows,
-                retrieval_mode=retrieval_mode,
+                retrieval_mode=scope_mode or retrieval_mode,
                 tokenize_fn=self._tokenize_for_lexical,
                 answer_language=answer_language,
                 query_language=scope_language,
@@ -8084,6 +8091,7 @@ class LocalRAGService:
         if strict_evidence:
             evidence = {"sufficient": True, "warnings": [], "confidence_cap": "medium"}
         passing = []
+        scoped_evidence = []
         for scope in [] if strict_evidence else evidence_scopes or []:
             scope_ids = set(scope.get("video_ids") or [])
             scope_rows = [
@@ -8093,9 +8101,28 @@ class LocalRAGService:
             ]
             if not scope_rows or not scope.get("question"):
                 continue
-            scoped = assess(scope_rows, scope["question"], scope.get("query_language"))
+            scoped_evidence.append({
+                "question": scope["question"],
+                "rows": scope_rows,
+                "retrieval_mode": scope.get("retrieval_mode") or retrieval_mode,
+                "query_language": scope.get("query_language"),
+            })
+            scoped = assess(
+                scope_rows, scope["question"], scope.get("query_language"),
+                scope.get("retrieval_mode"),
+            )
             if scoped.get("sufficient"):
                 passing.append((scope.get("language") or "", scoped))
+        if len(scoped_evidence) > 1:
+            # Excerpts from different languages can corroborate each other:
+            # pool every scope's rows, each scored on its own scope's terms.
+            pooled = assess_scoped_evidence(
+                scoped_evidence,
+                tokenize_fn=self._tokenize_for_lexical,
+                answer_language=answer_language,
+            )
+            if pooled.get("sufficient"):
+                passing.append(("", pooled))
         if passing:
             # Highest confidence cap, then fewest warnings; the language name
             # only breaks exact ties, so scope order never decides.
