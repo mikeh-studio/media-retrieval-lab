@@ -1859,15 +1859,27 @@ def test_routing_rechecks_a_scope_that_failed_before_the_cut(monkeypatch):
 
 
 def test_agentic_grounding_uses_the_language_routing_assessed_in(monkeypatch):
-    """Agentic routing assesses a Japanese variant kept in Latin script as English;
-    Ask reuses that decision rather than reassessing it as a Japanese query."""
-    service = _english_question_service()
+    """A Japanese variant kept in Latin script ("PlayStation") is assessed as
+    English by agentic routing. Ask, given only a subset of the kept chunks, must
+    reassess in that same language rather than the variant's declared one."""
+    service = _multilingual_service()
+    service._expand_query_for_video_languages = lambda *args, **kwargs: {
+        "query_language": "en", "translation_applied": True, "translation_error": None,
+        "variants": [
+            {"language": "en", "query": "PlayStation history", "query_language": "en",
+             "kind": "original", "video_ids": ["en_video"]},
+            {"language": "ja", "query": "PlayStation", "query_language": "ja",
+             "kind": "translated", "video_ids": ["ja_video"]},
+        ],
+    }
     monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
     monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+    languages = []
 
     def assess(**kwargs):
-        # Accepts the cross-language hit only when not judged as a Japanese query.
-        passed = bool(kwargs["rows"]) and kwargs.get("query_language") in (None, "en")
+        languages.append(kwargs.get("query_language"))
+        # Accepts the cross-language hit only when judged as an English query.
+        passed = bool(kwargs["rows"]) and kwargs.get("query_language") == "en"
         return {"sufficient": passed, "reason_code": "fixture", "warnings": [],
                 "confidence_cap": "medium"}
 
@@ -1876,13 +1888,109 @@ def test_agentic_grounding_uses_the_language_routing_assessed_in(monkeypatch):
     def retrieve_agentic(query, **kwargs):
         language = kwargs["language"]
         rows = [] if language == "en" else [
-            {"video_id": "ja_video", "chunk_index": 0, "language": "ja", "rank": 1,
-             "text": "プレイステーション", "dense_score": 0.9, "start": 0.0, "end": 1.0}]
+            {"video_id": "ja_video", "chunk_index": index, "language": "ja", "rank": index + 1,
+             "text": "プレイステーション", "dense_score": 0.9, "start": 0.0, "end": 1.0}
+            for index in range(2)]
         return {"retrieval": {"retrieval_mode": "hybrid", "details": {}, "results": rows},
                 "sufficient": bool(rows)}
 
     service.retrieve_agentic = retrieve_agentic
     service._route_query_variants = _pool_route(0.030, 0.030)
-    retrieval, result = _routing_and_ask(service, "PlayStation", 2, agentic=True)
+    outcome = service.retrieve_video_first("PlayStation history", k=2, video_top_k=2, agentic=True)
+    retrieval = outcome["retrieval"]
     assert retrieval["details"]["video_routing"]["stages"][-1]["sufficient"] is True
+    grounding = retrieval["details"]["answer_grounding"]
+    assert grounding["query_language"] == "en"
+    assert [scope["query_language"] for scope in grounding["scopes"]] == ["en"]
+
+    # One of the two kept chunks: routing's decision no longer applies, so Ask
+    # reassesses, in the language routing judged the scope in.
+    _answer_stub(service)
+    languages.clear()
+    result = service.ask_with_sources("PlayStation history", retrieval["results"][:1],
+                                      provider="chatgpt", retrieval_mode="hybrid",
+                                      **local_api.answer_grounding_kwargs(retrieval))
+    assert languages and set(languages) == {"en"}
     assert result["status"] == "answered"
+
+def test_reused_decision_requires_the_same_chunk_text(monkeypatch):
+    """An agentic context read can widen a chunk's text under the same identity;
+    routing's decision is only reused for identical content."""
+    service = _english_question_service()
+    calls = []
+
+    def assess(**kwargs):
+        calls.append(1)
+        return {"sufficient": False, "reason_code": "fixture", "warnings": [],
+                "confidence_cap": "low"}
+
+    monkeypatch.setattr(local_api, "assess_grounded_answer_evidence", assess)
+    row = {"video_id": "en_video", "chunk_index": 0, "language": "en", "rank": 1,
+           "text": "Expanded context that supports the answer.", "start": 0.0, "end": 9.0}
+    decision = {"assessment": {"sufficient": True, "warnings": [], "confidence_cap": "high"},
+                "chunk_ids": ["en_video:0"],
+                "fingerprint": local_api.LocalRAGService._evidence_fingerprint([row])}
+    _answer_stub(service)
+    same = service.ask_with_sources("q", [row], provider="chatgpt", evidence_assessment=decision)
+    assert same["status"] == "answered" and calls == []
+    anchor = {**row, "text": "Original anchor only.", "end": 1.0}
+    changed = service.ask_with_sources("q", [anchor], provider="chatgpt",
+                                       evidence_assessment=decision)
+    assert changed["status"] == "insufficient_evidence" and calls
+
+
+def test_subset_reassessment_uses_each_chunks_scoped_score(monkeypatch):
+    """Rows without a dense score are judged on ``score``; Ask restores the scope's
+    own score, not the merge's fused one (real evidence assessment)."""
+    service = _english_question_service()
+    question = "When should the sourdough starter be fed before baking?"
+    row = {"video_id": "en_video", "chunk_index": 0, "language": "en", "rank": 1,
+           "scope_rank": 1, "score": 1 / 61, "scope_score": 0.95,
+           "text": "Feed the sourdough starter four hours before baking.",
+           "start": 0.0, "end": 1.0}
+    scope = {"language": "en", "question": question, "query_language": "en",
+             "video_ids": ["en_video"], "retrieval_mode": "hybrid"}
+    _answer_stub(service)
+    result = service.ask_with_sources(question, [row], provider="chatgpt",
+                                      retrieval_mode="hybrid", evidence_scopes=[scope])
+    fused = service.ask_with_sources(question, [{k: v for k, v in row.items() if k != "scope_score"}],
+                                     provider="chatgpt", retrieval_mode="hybrid",
+                                     evidence_scopes=[scope])
+    assert result["status"] == "answered"
+    assert fused["status"] == "insufficient_evidence"
+
+
+def test_reused_agentic_warnings_are_in_the_answer_language(monkeypatch):
+    """Only the translated Japanese agentic scope keeps a strong single excerpt; the
+    reused warning must be in English for an English question."""
+    service = _english_question_service()
+    monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
+    monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+
+    def retrieve_agentic(query, **kwargs):
+        language = kwargs["language"]
+        rows = [] if language == "en" else [
+            {"video_id": "ja_video", "chunk_index": 0, "language": "ja", "rank": 1,
+             "text": "サワードウのスターターは焼く4時間前に餌をあげるべきです。",
+             "dense_score": 0.9, "lexical_score": 9.0, "start": 0.0, "end": 1.0}]
+        return {"retrieval": {"retrieval_mode": "hybrid", "details": {}, "results": rows},
+                "sufficient": bool(rows)}
+
+    service.retrieve_agentic = retrieve_agentic
+    service._route_query_variants = _pool_route(0.030, 0.030)
+    retrieval, result = _routing_and_ask(
+        service, "When should the sourdough starter be fed before baking?", 2, agentic=True)
+    assert result["status"] == "answered"
+    assert "The answer relies mainly on a single excerpt." in result["warnings"]
+    assert not any("抜粋" in warning for warning in result["warnings"])
+
+
+@pytest.mark.parametrize("strengths, expected", [
+    ((0.05, 0.03), []),
+    ((0.05, 0.0299), ["ja"]),
+])
+def test_pool_exactly_at_the_gap_stays_level(monkeypatch, strengths, expected):
+    service = _pool_gap_service(monkeypatch)
+    service._route_query_variants = _pool_route(*strengths)
+    result = service.retrieve_video_first("starter timing", k=4, video_top_k=2, agentic=False)
+    assert result["retrieval"]["details"]["multilingual_retrieval"]["trailing_languages"] == expected
