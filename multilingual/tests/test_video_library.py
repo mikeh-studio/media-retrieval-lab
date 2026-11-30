@@ -996,3 +996,91 @@ class TestPerModelIndexScope:
         library.remove_video("def12345678")
         library.save()
         assert outside_file.exists()
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_scoped_index_without_fingerprint_rebuilds(
+        self, mock_api_cls, tmp_data_dir, capsys
+    ):
+        from multilingual.text_processing import embedding_artifact_scope
+
+        self._build_default(tmp_data_dir, mock_api_cls)
+        self._open(tmp_data_dir, self.QWEN, 1024)
+        meta_path = os.path.join(
+            tmp_data_dir, "index", embedding_artifact_scope(self.QWEN), "embedding.json"
+        )
+        with open(meta_path) as f:
+            bare = json.load(f)["embedding"]
+        with open(meta_path, "w") as f:
+            json.dump(bare, f)
+        capsys.readouterr()
+
+        self._open(tmp_data_dir, self.QWEN, 1024)
+        assert "chunk text or passage prompt changed" in capsys.readouterr().out
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_failed_purge_keeps_the_source_listed(self, mock_api_cls, tmp_data_dir):
+        from multilingual.text_processing import DEFAULT_EMBED_MODEL
+
+        self._build_default(tmp_data_dir, mock_api_cls, ("abc12345678", "def12345678"))
+        library = self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768)
+        library.remove_video("def12345678")
+
+        def fail():
+            raise OSError("cannot remove router file")
+
+        library._purge_deleted_source_artifacts = fail
+        with pytest.raises(OSError):
+            library.save()
+        reopened = self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768)
+        assert "def12345678" in reopened.videos
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_removing_a_source_drops_inactive_chunk_indexes(
+        self, mock_api_cls, tmp_data_dir
+    ):
+        from multilingual.text_processing import DEFAULT_EMBED_MODEL, embedding_artifact_scope
+
+        self._build_default(tmp_data_dir, mock_api_cls, ("abc12345678", "def12345678"))
+        self._open(tmp_data_dir, self.QWEN, 1024)
+        scoped_dir = os.path.join(tmp_data_dir, "index", embedding_artifact_scope(self.QWEN))
+        assert os.path.exists(os.path.join(scoped_dir, "library.faiss"))
+
+        library = self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768)
+        library.remove_video("def12345678")
+        library.save()
+        assert not os.path.exists(os.path.join(scoped_dir, "library.faiss"))
+        assert not os.path.exists(os.path.join(scoped_dir, "embedding.json"))
+        assert os.path.exists(os.path.join(tmp_data_dir, "index", "library.faiss"))
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_upgrade_adopts_unscoped_index_without_rebuilding(
+        self, mock_api_cls, tmp_data_dir, capsys
+    ):
+        import shutil
+
+        from multilingual.text_processing import embedding_artifact_scope
+
+        # Recreate the old single-directory layout for a non-default model:
+        # its index in index/ and its metadata in library.json.
+        self._build_default(tmp_data_dir, mock_api_cls)
+        qwen = self._open(tmp_data_dir, self.QWEN, 1024)
+        scoped_dir = os.path.join(tmp_data_dir, "index", embedding_artifact_scope(self.QWEN))
+        shutil.copy(
+            os.path.join(scoped_dir, "library.faiss"),
+            os.path.join(tmp_data_dir, "index", "library.faiss"),
+        )
+        shutil.rmtree(os.path.join(tmp_data_dir, "index", "models"))
+        manifest_path = os.path.join(tmp_data_dir, "library", "library.json")
+        with open(manifest_path) as f:
+            manifest = json.load(f)
+        manifest["library_metadata"]["embedding"] = qwen.processor.embedding_metadata()
+        manifest["library_metadata"].pop("index_fingerprint", None)
+        with open(manifest_path, "w") as f:
+            json.dump(manifest, f)
+        capsys.readouterr()
+
+        adopted = self._open(tmp_data_dir, self.QWEN, 1024)
+        output = capsys.readouterr().out
+        assert "Generating embeddings" not in output and "Index is stale" not in output
+        assert adopted.index.d == 1024
+        assert not os.path.exists(scoped_dir)

@@ -94,6 +94,18 @@ class OCREvidenceRetriever:
                 )
                 self._cache[scoped_video_id] = (None, [])
                 return self._cache[scoped_video_id]
+        elif legacy_passage_prefix(current.get("model")) != embedding_prefixes(
+            current.get("model")
+        )[1]:
+            # Legacy index without a sidecar was embedded with the old prompt
+            # rule, which differs from this model's current passage prompt.
+            print(
+                f"Warning: OCR index for {scoped_video_id} predates passage "
+                f"prompts for {current.get('model')}. Skipping; rebuild with: "
+                f"python pipelines/embed_ocr.py --video-id {scoped_video_id}"
+            )
+            self._cache[scoped_video_id] = (None, [])
+            return self._cache[scoped_video_id]
         elif index_dim != current_dim:
             # Legacy index without a sidecar: dimension mismatch is the only
             # detectable signal (an equal-dim model change cannot be detected).
