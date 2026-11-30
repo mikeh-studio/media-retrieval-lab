@@ -8,7 +8,11 @@ from typing import Dict, List, Optional
 
 import faiss
 
-from multilingual.text_processing import TextProcessor
+from multilingual.text_processing import (
+    TextProcessor,
+    embedding_prefixes,
+    legacy_passage_prefix,
+)
 from pipelines.embed_ocr import infer_language
 from pipelines.video_ocr_common import (
     DEFAULT_DATA_DIR,
@@ -65,6 +69,20 @@ class OCREvidenceRetriever:
                 saved.get(key) != current.get(key)
                 for key in ("backend", "model", "dim")
             )
+            # Sidecars written before prompts were recorded used the old rule.
+            saved_prefix = saved.get("passage_prefix")
+            if not isinstance(saved_prefix, str):
+                saved_prefix = legacy_passage_prefix(saved.get("model"))
+            prompt_mismatch = saved_prefix != embedding_prefixes(current.get("model"))[1]
+            if prompt_mismatch and not metadata_mismatch:
+                print(
+                    f"Warning: OCR index for {scoped_video_id} was built with a "
+                    f"different passage prompt for {current.get('model')}. "
+                    f"Skipping; rebuild with: python pipelines/embed_ocr.py "
+                    f"--video-id {scoped_video_id}"
+                )
+                self._cache[scoped_video_id] = (None, [])
+                return self._cache[scoped_video_id]
             if metadata_mismatch or index_dim != current_dim:
                 print(
                     f"Warning: OCR index for {scoped_video_id} was built with "

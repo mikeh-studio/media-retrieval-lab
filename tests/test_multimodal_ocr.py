@@ -465,6 +465,7 @@ def test_embed_ocr_writes_embedding_sidecar(tmp_path):
         "backend": "hashing",
         "model": "local_hash",
         "dim": 2,
+        "passage_prefix": "",
     }
 
 
@@ -621,3 +622,53 @@ def test_grounded_prompt_prefers_cited_partial_answers_over_abstaining():
     assert "which parts the excerpts do not cover" in system_prompt
     assert "only when the excerpts answer no part of the question" in system_prompt
     assert "End every sentence that states a fact from the evidence with its own markers" in system_prompt
+
+
+class _PromptedProcessor(FakeProcessor):
+    """Fake processor in a model space whose passage prompt changed."""
+
+    def __init__(self, model):
+        self.model = model
+
+    def embedding_metadata(self):
+        return {"backend": "sentence_transformers", "model": self.model, "dim": 2}
+
+
+def test_ocr_retriever_skips_index_built_with_old_passage_prompt(tmp_path, capsys):
+    import json
+
+    from pipelines.video_ocr_common import ocr_index_embed_meta_path
+
+    data_dir = tmp_path / "data"
+    video_id = "demo_001"
+    index_path = _write_ocr_index_fixture(data_dir, video_id)
+    # Written before prompts were recorded: EmbeddingGemma passages were raw.
+    ocr_index_embed_meta_path(index_path).write_text(
+        json.dumps(
+            {"backend": "sentence_transformers", "model": "google/embeddinggemma-300m", "dim": 2}
+        )
+    )
+
+    retriever = OCREvidenceRetriever(
+        data_dir=data_dir, processor=_PromptedProcessor("google/embeddinggemma-300m")
+    )
+    assert retriever.search("inflation slide", video_id=video_id, top_k=1) == []
+    assert "different passage prompt" in capsys.readouterr().out
+
+
+def test_ocr_retriever_keeps_legacy_index_whose_prompt_is_unchanged(tmp_path):
+    import json
+
+    from pipelines.video_ocr_common import ocr_index_embed_meta_path
+
+    data_dir = tmp_path / "data"
+    video_id = "demo_001"
+    index_path = _write_ocr_index_fixture(data_dir, video_id)
+    model = "intfloat/multilingual-e5-large"
+    ocr_index_embed_meta_path(index_path).write_text(
+        json.dumps({"backend": "sentence_transformers", "model": model, "dim": 2})
+    )
+
+    retriever = OCREvidenceRetriever(data_dir=data_dir, processor=_PromptedProcessor(model))
+    results = retriever.search("inflation slide", video_id=video_id, top_k=1)
+    assert len(results) == 1
