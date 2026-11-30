@@ -478,6 +478,7 @@ class MultiVectorVideoRouter:
             "embedding_backend": embedding.get("backend"),
             "embedding_model": embedding.get("model"),
             "embedding_dim": int(embedding.get("dim") or 0),
+            "embedding_revision": embedding.get("revision") or None,
             "source_fingerprint": _stable_hash(profile_fingerprints),
             "profile_fingerprints": profile_fingerprints,
             "chunking_version": (
@@ -578,6 +579,7 @@ class MultiVectorVideoRouter:
             "embedding_backend",
             "embedding_model",
             "embedding_dim",
+            "embedding_revision",
             "source_fingerprint",
             "chunking_version",
             "vector_count",

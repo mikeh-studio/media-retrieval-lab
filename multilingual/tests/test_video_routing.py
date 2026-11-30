@@ -357,3 +357,30 @@ def test_source_backgrounds_use_query_language_questions_on_the_pool_language():
 
     assert source_backgrounds(route, "ja", ["j"], query_language="en") == {"j": 0.5}
     assert calls == [(query, "ja") for query in BACKGROUND_QUERIES["en"]]
+
+
+class _RevisionedProcessor(KeywordProcessor):
+    def __init__(self, revision=None):
+        super().__init__()
+        self.revision = revision
+
+    def embedding_metadata(self):
+        metadata = super().embedding_metadata()
+        if self.revision:
+            metadata["revision"] = self.revision
+        return metadata
+
+
+def test_router_goes_stale_when_model_revision_changes(tmp_path):
+    videos = {
+        "bread123456": make_video(
+            "bread123456", "Bread", "Bakers", "UCbread", ["sourdough starter"]
+        )
+    }
+    MultiVectorVideoRouter(_RevisionedProcessor("r1"), artifact_dir=str(tmp_path)).build(videos)
+    loaded = MultiVectorVideoRouter(_RevisionedProcessor("r2"), artifact_dir=str(tmp_path))
+    assert loaded.load() is True
+    assert "embedding_revision_changed" in loaded.stale_reasons(videos)
+    unpinned = MultiVectorVideoRouter(_RevisionedProcessor(), artifact_dir=str(tmp_path))
+    unpinned.build(videos)
+    assert unpinned.is_stale(videos) is False

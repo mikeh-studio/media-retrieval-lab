@@ -1055,9 +1055,6 @@ class TestPerModelIndexScope:
         assert os.path.exists(os.path.join(tmp_data_dir, "index", "library.faiss"))
 
     @patch("multilingual.video_library.YouTubeTranscriptApi")
-
-
-    @patch("multilingual.video_library.YouTubeTranscriptApi")
     def test_load_time_rebuild_does_not_rewrite_the_shared_manifest(
         self, mock_api_cls, tmp_data_dir
     ):
