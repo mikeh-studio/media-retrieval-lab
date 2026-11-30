@@ -1319,3 +1319,31 @@ class TestPerModelIndexScope:
         library.processor = self._processor(self.QWEN, 1024)
         with pytest.raises(ValueError, match="linked"):
             library._index_dir()
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_default_load_rebuild_keeps_sources_added_meanwhile(
+        self, mock_api_cls, tmp_data_dir
+    ):
+        from multilingual.text_processing import DEFAULT_EMBED_MODEL
+
+        self._build_default(tmp_data_dir, mock_api_cls)
+        self._edit_first_chunk(self._open(tmp_data_dir, self.QWEN, 1024), "edited elsewhere")
+        manifest_path = os.path.join(tmp_data_dir, "library", "library.json")
+        processor = self._processor(DEFAULT_EMBED_MODEL, 768)
+        real_generate = processor.generate_embeddings
+
+        def generate_while_another_process_ingests(chunks):
+            # Another process lists a new source while this rebuild embeds.
+            with open(manifest_path) as f:
+                manifest = json.load(f)
+            manifest["videos"].append("new12345678")
+            with open(manifest_path, "w") as f:
+                json.dump(manifest, f)
+            return real_generate(chunks)
+
+        processor.generate_embeddings = generate_while_another_process_ingests
+        from multilingual.video_library import VideoLibrary
+
+        VideoLibrary(data_dir=tmp_data_dir, processor=processor)
+        with open(manifest_path) as f:
+            assert "new12345678" in json.load(f)["videos"]

@@ -92,8 +92,11 @@ class TestEmbeddingModelConfig:
 
         assert embedding_artifact_scope(DEFAULT_EMBED_MODEL) == ""
         assert embedding_artifact_scope("") == ""
+        import os
+
         scope = embedding_artifact_scope("google/embeddinggemma-300m")
-        assert scope.startswith("models/google-embeddinggemma-300m-")
+        assert os.path.dirname(scope) == "models"
+        assert os.path.basename(scope).startswith("google-embeddinggemma-300m-")
         assert scope == embedding_artifact_scope("google/embeddinggemma-300m")
 
     def test_artifact_scope_keeps_colliding_slugs_apart(self):
