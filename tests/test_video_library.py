@@ -486,7 +486,7 @@ def test_revision_change_rebuilds_same_dimension_index():
     library.index = MagicMock(ntotal=1, d=128)
     library.chunk_map = ["one"]
     library._rebuild_index = MagicMock()
-    library.save = MagicMock()
+    library._publish_rebuilt_index = MagicMock()
     library._reconcile_index_embedding(
         {
             "backend": "sentence_transformers",
@@ -496,4 +496,4 @@ def test_revision_change_rebuilds_same_dimension_index():
         }
     )
     library._rebuild_index.assert_called_once_with()
-    library.save.assert_called_once_with()
+    library._publish_rebuilt_index.assert_called_once_with()

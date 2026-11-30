@@ -767,3 +767,332 @@ class TestEmbeddingMetadataReconciliation:
         assert lib2.index is not None
         assert lib2.index.ntotal == len(lib2.chunk_map)
         assert os.path.exists(self._index_path(tmp_data_dir))
+        assert os.path.exists(self._index_path(tmp_data_dir))
+
+
+class TestPerModelIndexScope:
+    """A non-default embedding model keeps its own index beside the default."""
+
+    @staticmethod
+    def _processor(model_name, dim):
+        processor = FakeProcessor()
+        processor.embed_dim = dim
+        processor.embed_model_name = model_name
+        processor.embedding_metadata = lambda: {
+            "backend": "sentence_transformers",
+            "model": model_name,
+            "dim": dim,
+        }
+        return processor
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_other_model_does_not_touch_default_index(
+        self, mock_api_cls, tmp_data_dir
+    ):
+        from multilingual.text_processing import DEFAULT_EMBED_MODEL
+        from multilingual.video_library import VideoLibrary
+
+        mock_api = MagicMock()
+        mock_api.fetch.return_value = _make_transcript(5)
+        mock_api_cls.return_value = mock_api
+        default = VideoLibrary(
+            data_dir=tmp_data_dir, processor=self._processor(DEFAULT_EMBED_MODEL, 768)
+        )
+        default.add_video("https://www.youtube.com/watch?v=abc12345678")
+        default.save()
+        default_index = os.path.join(tmp_data_dir, "index", "library.faiss")
+        manifest_path = os.path.join(tmp_data_dir, "library", "library.json")
+        with open(default_index, "rb") as f:
+            default_bytes = f.read()
+        with open(manifest_path) as f:
+            default_manifest = json.load(f)
+
+        other = VideoLibrary(
+            data_dir=tmp_data_dir,
+            processor=self._processor("Qwen/Qwen3-Embedding-0.6B", 1024),
+        )
+        from multilingual.text_processing import embedding_artifact_scope
+
+        scoped_dir = os.path.join(
+            tmp_data_dir, "index", embedding_artifact_scope("Qwen/Qwen3-Embedding-0.6B")
+        )
+        assert other._index_dir() == scoped_dir
+        assert other.index.d == 1024
+        assert os.path.exists(os.path.join(scoped_dir, "library.faiss"))
+        with open(os.path.join(scoped_dir, "embedding.json")) as f:
+            assert json.load(f)["embedding"]["model"] == "Qwen/Qwen3-Embedding-0.6B"
+        with open(default_index, "rb") as f:
+            assert f.read() == default_bytes
+        with open(manifest_path) as f:
+            assert json.load(f) == default_manifest
+
+        # Reloading either model reuses its own index without a rebuild.
+        again = VideoLibrary(
+            data_dir=tmp_data_dir,
+            processor=self._processor("Qwen/Qwen3-Embedding-0.6B", 1024),
+        )
+        assert again.index_embedding_metadata["model"] == "Qwen/Qwen3-Embedding-0.6B"
+        back = VideoLibrary(
+            data_dir=tmp_data_dir, processor=self._processor(DEFAULT_EMBED_MODEL, 768)
+        )
+        assert back.index.d == 768
+        with open(default_index, "rb") as f:
+            assert f.read() == default_bytes
+
+    QWEN = "Qwen/Qwen3-Embedding-0.6B"
+
+    def _open(self, tmp_data_dir, model, dim):
+        from multilingual.video_library import VideoLibrary
+
+        return VideoLibrary(data_dir=tmp_data_dir, processor=self._processor(model, dim))
+
+    @staticmethod
+    def _edit_first_chunk(library, text):
+        """Replace one chunk's text, keeping the chunk count, then persist."""
+        video_id = next(iter(library.videos))
+        library.videos[video_id]["chunks"][0]["embed_text"] = text
+        library._rebuild_index()
+        library.save()
+
+    def _build_default(self, tmp_data_dir, mock_api_cls, video_ids=("abc12345678",)):
+        from multilingual.text_processing import DEFAULT_EMBED_MODEL
+
+        mock_api = MagicMock()
+        mock_api.fetch.return_value = _make_transcript(5)
+        mock_api_cls.return_value = mock_api
+        library = self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768)
+        for video_id in video_ids:
+            library.add_video(f"https://www.youtube.com/watch?v={video_id}")
+        library.save()
+        return library
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_inactive_model_index_rebuilds_after_text_edit(
+        self, mock_api_cls, tmp_data_dir, capsys
+    ):
+        from multilingual.text_processing import DEFAULT_EMBED_MODEL
+
+        self._build_default(tmp_data_dir, mock_api_cls)
+        self._open(tmp_data_dir, self.QWEN, 1024)
+        self._edit_first_chunk(self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768), "new text")
+        capsys.readouterr()
+
+        self._open(tmp_data_dir, self.QWEN, 1024)
+        assert "chunk text or passage prompt changed" in capsys.readouterr().out
+        # Once rebuilt, the same model reopens without another rebuild.
+        self._open(tmp_data_dir, self.QWEN, 1024)
+        assert "Index is stale" not in capsys.readouterr().out
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_default_index_rebuilds_after_edit_under_other_model(
+        self, mock_api_cls, tmp_data_dir, capsys
+    ):
+        from multilingual.text_processing import DEFAULT_EMBED_MODEL
+
+        self._build_default(tmp_data_dir, mock_api_cls)
+        self._edit_first_chunk(self._open(tmp_data_dir, self.QWEN, 1024), "edited elsewhere")
+        capsys.readouterr()
+
+        self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768)
+        assert "chunk text or passage prompt changed" in capsys.readouterr().out
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_unfingerprinted_default_index_still_detects_later_edits(
+        self, mock_api_cls, tmp_data_dir, capsys
+    ):
+        from multilingual.text_processing import DEFAULT_EMBED_MODEL
+
+        self._build_default(tmp_data_dir, mock_api_cls)
+        manifest_path = os.path.join(tmp_data_dir, "library", "library.json")
+        with open(manifest_path) as f:
+            manifest = json.load(f)
+        manifest["library_metadata"].pop("index_fingerprint")
+        with open(manifest_path, "w") as f:
+            json.dump(manifest, f)
+
+        self._edit_first_chunk(self._open(tmp_data_dir, self.QWEN, 1024), "edited elsewhere")
+        capsys.readouterr()
+        self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768)
+        assert "chunk text or passage prompt changed" in capsys.readouterr().out
+
+    def test_hash_embeddings_keep_default_directory(self, tmp_data_dir):
+        from multilingual.video_library import VideoLibrary
+
+        processor = FakeProcessor()
+        processor.embed_model_name = "BAAI/bge-m3"
+        library = VideoLibrary(data_dir=tmp_data_dir, processor=processor)
+        assert library._index_dir() == os.path.join(tmp_data_dir, "index")
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_removing_a_source_purges_every_model_router(
+        self, mock_api_cls, tmp_data_dir
+    ):
+        from multilingual.text_processing import DEFAULT_EMBED_MODEL, embedding_artifact_scope
+        from multilingual.video_routing import ROUTER_ARTIFACT_FILES
+
+        self._build_default(tmp_data_dir, mock_api_cls, ("abc12345678", "def12345678"))
+        self._open(tmp_data_dir, self.QWEN, 1024)
+        directories = [
+            os.path.join(tmp_data_dir, "index"),
+            os.path.join(tmp_data_dir, "index", embedding_artifact_scope(self.QWEN)),
+        ]
+        for directory in directories:
+            for name in ROUTER_ARTIFACT_FILES:
+                with open(os.path.join(directory, name), "w") as f:
+                    f.write("transcript excerpt")
+
+        library = self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768)
+        library.remove_video("def12345678")
+        library.save()
+        for directory in directories:
+            for name in ROUTER_ARTIFACT_FILES:
+                assert not os.path.exists(os.path.join(directory, name))
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_leftover_source_folder_does_not_purge_routers_on_later_saves(
+        self, mock_api_cls, tmp_data_dir
+    ):
+        from multilingual.video_routing import ROUTER_ARTIFACT_FILES
+
+        library = self._build_default(tmp_data_dir, mock_api_cls)
+        leftover = os.path.join(tmp_data_dir, "library", "videos", "gone1234567")
+        os.makedirs(leftover)
+        with open(os.path.join(leftover, "stt_words.json"), "w") as f:
+            f.write("[]")
+        router_file = os.path.join(tmp_data_dir, "index", ROUTER_ARTIFACT_FILES[1])
+        with open(router_file, "w") as f:
+            f.write("{}")
+        library.save()
+        library.save()
+        assert os.path.exists(router_file)
+
+    def test_scope_follows_processor_metadata_without_model_attribute(self, tmp_data_dir):
+        from multilingual.text_processing import embedding_artifact_scope
+        from multilingual.video_library import VideoLibrary
+
+        processor = self._processor(self.QWEN, 1024)
+        del processor.embed_model_name
+        library = VideoLibrary(data_dir=tmp_data_dir, processor=processor)
+        assert library._index_dir() == os.path.join(
+            tmp_data_dir, "index", embedding_artifact_scope(self.QWEN)
+        )
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_router_purge_skips_linked_model_directories(
+        self, mock_api_cls, tmp_data_dir, tmp_path
+    ):
+        from multilingual.video_routing import ROUTER_ARTIFACT_FILES
+
+        library = self._build_default(
+            tmp_data_dir, mock_api_cls, ("abc12345678", "def12345678")
+        )
+        outside = tmp_path / "other_library_index"
+        outside.mkdir()
+        outside_file = outside / ROUTER_ARTIFACT_FILES[2]
+        outside_file.write_text("someone else's excerpts")
+        models_dir = os.path.join(tmp_data_dir, "index", "models")
+        os.makedirs(models_dir, exist_ok=True)
+        os.symlink(str(outside), os.path.join(models_dir, "linked"))
+
+        library.remove_video("def12345678")
+        library.save()
+        assert outside_file.exists()
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_scoped_index_without_fingerprint_rebuilds(
+        self, mock_api_cls, tmp_data_dir, capsys
+    ):
+        from multilingual.text_processing import embedding_artifact_scope
+
+        self._build_default(tmp_data_dir, mock_api_cls)
+        self._open(tmp_data_dir, self.QWEN, 1024)
+        meta_path = os.path.join(
+            tmp_data_dir, "index", embedding_artifact_scope(self.QWEN), "embedding.json"
+        )
+        with open(meta_path) as f:
+            saved = json.load(f)
+        saved.pop("chunk_fingerprint")
+        with open(meta_path, "w") as f:
+            json.dump(saved, f)
+        capsys.readouterr()
+
+        self._open(tmp_data_dir, self.QWEN, 1024)
+        assert "chunk text or passage prompt changed" in capsys.readouterr().out
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_failed_purge_keeps_the_source_listed(self, mock_api_cls, tmp_data_dir):
+        from multilingual.text_processing import DEFAULT_EMBED_MODEL
+
+        self._build_default(tmp_data_dir, mock_api_cls, ("abc12345678", "def12345678"))
+        library = self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768)
+        library.remove_video("def12345678")
+
+        def fail():
+            raise OSError("cannot remove router file")
+
+        library._purge_deleted_source_artifacts = fail
+        with pytest.raises(OSError):
+            library.save()
+        reopened = self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768)
+        assert "def12345678" in reopened.videos
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_removing_a_source_drops_inactive_chunk_indexes(
+        self, mock_api_cls, tmp_data_dir
+    ):
+        from multilingual.text_processing import DEFAULT_EMBED_MODEL, embedding_artifact_scope
+
+        self._build_default(tmp_data_dir, mock_api_cls, ("abc12345678", "def12345678"))
+        self._open(tmp_data_dir, self.QWEN, 1024)
+        scoped_dir = os.path.join(tmp_data_dir, "index", embedding_artifact_scope(self.QWEN))
+        assert os.path.exists(os.path.join(scoped_dir, "library.faiss"))
+
+        library = self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768)
+        library.remove_video("def12345678")
+        library.save()
+        assert not os.path.exists(os.path.join(scoped_dir, "library.faiss"))
+        assert not os.path.exists(os.path.join(scoped_dir, "embedding.json"))
+        assert os.path.exists(os.path.join(tmp_data_dir, "index", "library.faiss"))
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_load_time_rebuild_does_not_rewrite_the_shared_manifest(
+        self, mock_api_cls, tmp_data_dir
+    ):
+        self._build_default(tmp_data_dir, mock_api_cls)
+        manifest_path = os.path.join(tmp_data_dir, "library", "library.json")
+        before = os.stat(manifest_path).st_mtime_ns
+        with open(manifest_path) as f:
+            manifest_before = f.read()
+
+        self._open(tmp_data_dir, self.QWEN, 1024)
+        with open(manifest_path) as f:
+            assert f.read() == manifest_before
+        assert os.stat(manifest_path).st_mtime_ns == before
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_interrupted_sidecar_write_forces_a_rebuild(
+        self, mock_api_cls, tmp_data_dir, capsys
+    ):
+        from multilingual.text_processing import embedding_artifact_scope
+        from multilingual.video_library import _atomic_library_path
+
+        self._build_default(tmp_data_dir, mock_api_cls)
+        qwen = self._open(tmp_data_dir, self.QWEN, 1024)
+        sidecar = os.path.join(
+            tmp_data_dir, "index", embedding_artifact_scope(self.QWEN), "embedding.json"
+        )
+        real_atomic = _atomic_library_path
+
+        def failing(path):
+            if path == sidecar:
+                raise OSError("disk full")
+            return real_atomic(path)
+
+        qwen._rebuild_index()
+        with patch("multilingual.video_library._atomic_library_path", side_effect=failing):
+            with pytest.raises(OSError):
+                qwen._write_index_artifacts(qwen.index_embedding_metadata, "x")
+        assert not os.path.exists(sidecar)
+        capsys.readouterr()
+        self._open(tmp_data_dir, self.QWEN, 1024)
+        assert "Index is stale" in capsys.readouterr().out

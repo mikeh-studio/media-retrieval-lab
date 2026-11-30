@@ -29,6 +29,13 @@ from multilingual.source_model import canonical_url, is_youtube, normalize_sourc
 
 
 ROUTING_PROFILE_VERSION = 2
+# Router files, all quoting transcript text except the FAISS index.
+ROUTER_ARTIFACT_FILES = (
+    "video_router.faiss",
+    "video_router_map.json",
+    "video_router_profiles.json",
+    "video_router_manifest.json",
+)
 DEFAULT_MAX_SECTIONS = 5
 RRF_K = 60
 
@@ -471,6 +478,7 @@ class MultiVectorVideoRouter:
             "embedding_backend": embedding.get("backend"),
             "embedding_model": embedding.get("model"),
             "embedding_dim": int(embedding.get("dim") or 0),
+            "embedding_revision": embedding.get("revision") or None,
             "source_fingerprint": _stable_hash(profile_fingerprints),
             "profile_fingerprints": profile_fingerprints,
             "chunking_version": (
@@ -571,6 +579,7 @@ class MultiVectorVideoRouter:
             "embedding_backend",
             "embedding_model",
             "embedding_dim",
+            "embedding_revision",
             "source_fingerprint",
             "chunking_version",
             "vector_count",
