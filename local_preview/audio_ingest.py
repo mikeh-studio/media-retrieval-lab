@@ -373,6 +373,7 @@ class AudioIngestQueue:
         # Library save publishes the source record, shared index and manifest separately.
         affected.extend([
             record_path, Path(self.library._index_path()), Path(self.library._manifest_path()),
+            Path(self.library._scoped_embedding_path()),
         ])
         with _restore_on_error(affected, backup_dir=self.media_dir):
             if keep_audio:
