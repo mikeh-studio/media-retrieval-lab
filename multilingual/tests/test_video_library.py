@@ -1197,8 +1197,12 @@ class TestPerModelIndexScope:
                 raise OSError("read-only record")
             return real_remove(path, *args, **kwargs)
 
+        from multilingual.video_library import LibraryCleanupError
+
         with patch("multilingual.video_library.os.remove", side_effect=remove):
-            library.remove_video_and_save("def12345678")
+            with pytest.raises(LibraryCleanupError):
+                library.remove_video_and_save("def12345678")
+        # The delete is committed, so the live library agrees with the disk.
         assert "def12345678" not in library.videos
         assert "def12345678" not in self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768).videos
 
@@ -1257,3 +1261,61 @@ class TestPerModelIndexScope:
         )
         assert inspected.index is None
         assert not os.path.exists(index_file)
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_load_time_rebuild_does_not_rewrite_the_shared_manifest(
+        self, mock_api_cls, tmp_data_dir
+    ):
+        self._build_default(tmp_data_dir, mock_api_cls)
+        manifest_path = os.path.join(tmp_data_dir, "library", "library.json")
+        before = os.stat(manifest_path).st_mtime_ns
+        with open(manifest_path) as f:
+            manifest_before = f.read()
+
+        self._open(tmp_data_dir, self.QWEN, 1024)
+        with open(manifest_path) as f:
+            assert f.read() == manifest_before
+        assert os.stat(manifest_path).st_mtime_ns == before
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_interrupted_sidecar_write_forces_a_rebuild(
+        self, mock_api_cls, tmp_data_dir, capsys
+    ):
+        from multilingual.text_processing import embedding_artifact_scope
+        from multilingual.video_library import _atomic_library_path
+
+        self._build_default(tmp_data_dir, mock_api_cls)
+        qwen = self._open(tmp_data_dir, self.QWEN, 1024)
+        sidecar = os.path.join(
+            tmp_data_dir, "index", embedding_artifact_scope(self.QWEN), "embedding.json"
+        )
+        real_atomic = _atomic_library_path
+
+        def failing(path):
+            if path == sidecar:
+                raise OSError("disk full")
+            return real_atomic(path)
+
+        qwen._rebuild_index()
+        with patch("multilingual.video_library._atomic_library_path", side_effect=failing):
+            with pytest.raises(OSError):
+                qwen._write_index_artifacts(qwen.index_embedding_metadata, "x")
+        assert not os.path.exists(sidecar)
+        capsys.readouterr()
+        self._open(tmp_data_dir, self.QWEN, 1024)
+        assert "Index is stale" in capsys.readouterr().out
+
+    def test_linked_active_model_directory_is_refused(self, tmp_data_dir, tmp_path):
+        from multilingual.text_processing import embedding_artifact_scope
+        from multilingual.video_library import VideoLibrary
+
+        outside = tmp_path / "someone_else"
+        outside.mkdir()
+        scoped = os.path.join(tmp_data_dir, "index", embedding_artifact_scope(self.QWEN))
+        os.makedirs(os.path.dirname(scoped), exist_ok=True)
+        os.symlink(str(outside), scoped)
+        library = VideoLibrary.__new__(VideoLibrary)
+        library.data_dir = tmp_data_dir
+        library.processor = self._processor(self.QWEN, 1024)
+        with pytest.raises(ValueError, match="linked"):
+            library._index_dir()

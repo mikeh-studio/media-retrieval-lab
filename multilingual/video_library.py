@@ -74,6 +74,14 @@ LEGACY_EMBEDDING_METADATA = {
 }
 
 
+class LibraryCleanupError(OSError):
+    """A save committed a delete but could not remove a removed source's files.
+
+    The manifest no longer lists the source; every later save retries the
+    cleanup of its leftover record.
+    """
+
+
 class TranscriptRequestPaused(RuntimeError):
     """Pass a subscription transcript throttle to the polling scheduler."""
 
@@ -183,9 +191,16 @@ class VideoLibrary:
     def _index_dir(self):
         """Directory for the active embedding model's FAISS index and router."""
         scope = self._artifact_scope()
-        if scope:
-            return os.path.join(self.data_dir, "index", scope)
-        return os.path.join(self.data_dir, "index")
+        base = os.path.join(self.data_dir, "index")
+        if not scope:
+            return base
+        path = os.path.join(base, scope)
+        models_dir = os.path.dirname(path)
+        # Never read or write another library's files through a link.
+        for candidate in (models_dir, path):
+            if os.path.islink(candidate):
+                raise ValueError(f"Refusing linked embedding index directory: {candidate}")
+        return path
 
     def _scoped_embedding_path(self):
         """Embedding metadata for a non-default model's own index directory."""
@@ -769,6 +784,9 @@ class VideoLibrary:
         try:
             self.remove_video(video_id)
             self.save()
+        except LibraryCleanupError:
+            # The delete is committed on disk; keep the live library in step.
+            raise
         except Exception:
             (
                 self.videos,
@@ -1157,13 +1175,60 @@ class VideoLibrary:
             # interrupted save leaves them listed and the delete retryable.
             self._purge_deleted_source_artifacts()
 
+        self._write_index_artifacts(active_embedding, index_fingerprint)
+
+        with _atomic_library_path(self._manifest_path()) as temporary:
+            with open(temporary, "w", encoding="utf-8") as f:
+                json.dump(manifest, f, ensure_ascii=False, indent=2)
+
+        just_removed = set(self._removed_video_ids)
+        self._removed_video_ids.clear()
+        cleanup_failures = []
+        for stale_video_id in existing_video_dirs:
+            record_path = self._video_record_path(stale_video_id)
+            stale_video_dir = os.path.dirname(record_path)
+            # The manifest is committed; a record that cannot be removed is
+            # retried by every later save and reported for this delete.
+            try:
+                if os.path.exists(record_path):
+                    os.remove(record_path)
+            except OSError as error:
+                print(f"Warning: could not remove {record_path}: {error}")
+                if stale_video_id in just_removed:
+                    cleanup_failures.append(record_path)
+            if os.path.isdir(stale_video_dir):
+                try:
+                    os.rmdir(stale_video_dir)
+                except OSError:
+                    pass
+
+        print(f"Library saved to {self.data_dir}/")
+        if cleanup_failures:
+            raise LibraryCleanupError(
+                "Source deleted, but its transcript record could not be removed: "
+                + ", ".join(cleanup_failures)
+            )
+
+    def _write_index_artifacts(self, active_embedding, index_fingerprint):
+        """Publish the active model's FAISS index and, if scoped, its sidecar.
+
+        The old sidecar is removed before the index is replaced, so an
+        interrupted write leaves a per-model index with no fingerprint,
+        which forces a rebuild instead of vouching for the wrong vectors.
+        """
+        os.makedirs(self._index_dir(), exist_ok=True)
+        scoped = bool(self._artifact_scope())
         index_path = self._index_path()
+        scoped_meta_path = self._scoped_embedding_path()
+        if scoped and os.path.exists(scoped_meta_path) and not (
+            self.index is None and self._preserve_saved_index
+        ):
+            os.remove(scoped_meta_path)
         if self.index is not None:
             with _atomic_library_path(index_path) as temporary:
                 faiss.write_index(self.index, temporary)
         elif os.path.exists(index_path) and not self._preserve_saved_index:
             os.remove(index_path)
-        scoped_meta_path = self._scoped_embedding_path()
         if scoped and self.index is not None:
             with _atomic_library_path(scoped_meta_path) as temporary:
                 with open(temporary, "w", encoding="utf-8") as f:
@@ -1176,31 +1241,24 @@ class VideoLibrary:
                         ensure_ascii=False,
                         indent=2,
                     )
-        elif scoped and not self._preserve_saved_index and os.path.exists(scoped_meta_path):
-            os.remove(scoped_meta_path)
 
-        with _atomic_library_path(self._manifest_path()) as temporary:
-            with open(temporary, "w", encoding="utf-8") as f:
-                json.dump(manifest, f, ensure_ascii=False, indent=2)
+    def _publish_rebuilt_index(self):
+        """Persist an index rebuilt while loading.
 
-        self._removed_video_ids.clear()
-        for stale_video_id in existing_video_dirs:
-            record_path = self._video_record_path(stale_video_id)
-            stale_video_dir = os.path.dirname(record_path)
-            # The manifest is already committed and only lists kept sources,
-            # so a leftover record is harmless; never fail the save here.
-            try:
-                if os.path.exists(record_path):
-                    os.remove(record_path)
-            except OSError as error:
-                print(f"Warning: could not remove {record_path}: {error}")
-            if os.path.isdir(stale_video_dir):
-                try:
-                    os.rmdir(stale_video_dir)
-                except OSError:
-                    pass
-
-        print(f"Library saved to {self.data_dir}/")
+        A per-model index writes only its own files: rewriting the shared
+        manifest here could drop a source another process just ingested.
+        """
+        if self._artifact_scope():
+            metadata = (
+                getattr(self, "index_embedding_metadata", None)
+                or self.processor.embedding_metadata()
+            )
+            fingerprint = (
+                self._chunk_fingerprint(metadata) if self.index is not None else None
+            )
+            self._write_index_artifacts(metadata, fingerprint)
+        else:
+            self.save()
 
     def load(self):
         """Load library from disk."""
@@ -1319,7 +1377,7 @@ class VideoLibrary:
             ):
                 print("No saved index but chunks exist; rebuilding index.")
                 self._rebuild_index()
-                self.save()
+                self._publish_rebuilt_index()
             return
 
         saved = saved_metadata
@@ -1368,7 +1426,7 @@ class VideoLibrary:
                 reason = "chunk text or passage prompt changed since the index was built"
             print(f"Index is stale ({reason}); rebuilding from persisted chunks.")
             self._rebuild_index()
-            self.save()
+            self._publish_rebuilt_index()
             return
 
         if saved.get("backend") == "sentence_transformers":
