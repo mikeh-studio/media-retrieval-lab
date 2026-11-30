@@ -946,3 +946,53 @@ class TestPerModelIndexScope:
         for directory in directories:
             for name in ROUTER_ARTIFACT_FILES:
                 assert not os.path.exists(os.path.join(directory, name))
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_leftover_source_folder_does_not_purge_routers_on_later_saves(
+        self, mock_api_cls, tmp_data_dir
+    ):
+        from multilingual.video_routing import ROUTER_ARTIFACT_FILES
+
+        library = self._build_default(tmp_data_dir, mock_api_cls)
+        leftover = os.path.join(tmp_data_dir, "library", "videos", "gone1234567")
+        os.makedirs(leftover)
+        with open(os.path.join(leftover, "stt_words.json"), "w") as f:
+            f.write("[]")
+        router_file = os.path.join(tmp_data_dir, "index", ROUTER_ARTIFACT_FILES[1])
+        with open(router_file, "w") as f:
+            f.write("{}")
+        library.save()
+        library.save()
+        assert os.path.exists(router_file)
+
+    def test_scope_follows_processor_metadata_without_model_attribute(self, tmp_data_dir):
+        from multilingual.text_processing import embedding_artifact_scope
+        from multilingual.video_library import VideoLibrary
+
+        processor = self._processor(self.QWEN, 1024)
+        del processor.embed_model_name
+        library = VideoLibrary(data_dir=tmp_data_dir, processor=processor)
+        assert library._index_dir() == os.path.join(
+            tmp_data_dir, "index", embedding_artifact_scope(self.QWEN)
+        )
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_router_purge_skips_linked_model_directories(
+        self, mock_api_cls, tmp_data_dir, tmp_path
+    ):
+        from multilingual.video_routing import ROUTER_ARTIFACT_FILES
+
+        library = self._build_default(
+            tmp_data_dir, mock_api_cls, ("abc12345678", "def12345678")
+        )
+        outside = tmp_path / "other_library_index"
+        outside.mkdir()
+        outside_file = outside / ROUTER_ARTIFACT_FILES[2]
+        outside_file.write_text("someone else's excerpts")
+        models_dir = os.path.join(tmp_data_dir, "index", "models")
+        os.makedirs(models_dir, exist_ok=True)
+        os.symlink(str(outside), os.path.join(models_dir, "linked"))
+
+        library.remove_video("def12345678")
+        library.save()
+        assert outside_file.exists()

@@ -42,3 +42,25 @@ def test_delete_survives_restart(tmp_path):
     )
     service._mark_video_router_stale.assert_called_once_with()
     service._delete_ask_history.assert_called_once_with("ABCDEFGHIJK")
+
+
+def test_delete_saves_while_holding_the_router_lock(tmp_path):
+    library = VideoLibrary(data_dir=str(tmp_path), processor=EmptyProcessor())
+    library.videos["ABCDEFGHIJK"] = {
+        "title": "Synthetic empty transcript",
+        "url": "https://www.youtube.com/watch?v=ABCDEFGHIJK",
+        "language": "en",
+        "chunks": [],
+    }
+    library.save()
+    service = LocalRAGService.__new__(LocalRAGService)
+    service.library_write_lock = threading.RLock()
+    service.video_router_lock = threading.Lock()
+    service.engine = SimpleNamespace(library=library)
+    service._mark_video_router_stale = Mock()
+    service._delete_ask_history = Mock()
+    held = []
+    original_save = library.save
+    library.save = lambda: (held.append(service.video_router_lock.locked()), original_save())
+    service.delete_video("ABCDEFGHIJK")
+    assert held == [True]
