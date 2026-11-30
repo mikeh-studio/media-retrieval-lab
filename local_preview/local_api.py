@@ -1021,8 +1021,7 @@ class LocalRAGService:
             # build cannot write the deleted source's excerpts back; a build
             # starting after this block already sees the source removed.
             with self.video_router_lock:
-                self.engine.library.remove_video(video_id)
-                self.engine.library.save()
+                self.engine.library.remove_video_and_save(video_id)
             self._mark_video_router_stale()
             self._delete_ask_history(video_id)
 
