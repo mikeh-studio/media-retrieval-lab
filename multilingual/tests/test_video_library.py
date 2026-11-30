@@ -810,14 +810,16 @@ class TestPerModelIndexScope:
             data_dir=tmp_data_dir,
             processor=self._processor("Qwen/Qwen3-Embedding-0.6B", 1024),
         )
+        from multilingual.text_processing import embedding_artifact_scope
+
         scoped_dir = os.path.join(
-            tmp_data_dir, "index", "models", "qwen-qwen3-embedding-0.6b"
+            tmp_data_dir, "index", embedding_artifact_scope("Qwen/Qwen3-Embedding-0.6B")
         )
         assert other._index_dir() == scoped_dir
         assert other.index.d == 1024
         assert os.path.exists(os.path.join(scoped_dir, "library.faiss"))
         with open(os.path.join(scoped_dir, "embedding.json")) as f:
-            assert json.load(f)["model"] == "Qwen/Qwen3-Embedding-0.6B"
+            assert json.load(f)["embedding"]["model"] == "Qwen/Qwen3-Embedding-0.6B"
         with open(default_index, "rb") as f:
             assert f.read() == default_bytes
         with open(manifest_path) as f:
@@ -835,3 +837,112 @@ class TestPerModelIndexScope:
         assert back.index.d == 768
         with open(default_index, "rb") as f:
             assert f.read() == default_bytes
+
+    QWEN = "Qwen/Qwen3-Embedding-0.6B"
+
+    def _open(self, tmp_data_dir, model, dim):
+        from multilingual.video_library import VideoLibrary
+
+        return VideoLibrary(data_dir=tmp_data_dir, processor=self._processor(model, dim))
+
+    @staticmethod
+    def _edit_first_chunk(library, text):
+        """Replace one chunk's text, keeping the chunk count, then persist."""
+        video_id = next(iter(library.videos))
+        library.videos[video_id]["chunks"][0]["embed_text"] = text
+        library._rebuild_index()
+        library.save()
+
+    def _build_default(self, tmp_data_dir, mock_api_cls, video_ids=("abc12345678",)):
+        from multilingual.text_processing import DEFAULT_EMBED_MODEL
+
+        mock_api = MagicMock()
+        mock_api.fetch.return_value = _make_transcript(5)
+        mock_api_cls.return_value = mock_api
+        library = self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768)
+        for video_id in video_ids:
+            library.add_video(f"https://www.youtube.com/watch?v={video_id}")
+        library.save()
+        return library
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_inactive_model_index_rebuilds_after_text_edit(
+        self, mock_api_cls, tmp_data_dir, capsys
+    ):
+        from multilingual.text_processing import DEFAULT_EMBED_MODEL
+
+        self._build_default(tmp_data_dir, mock_api_cls)
+        self._open(tmp_data_dir, self.QWEN, 1024)
+        self._edit_first_chunk(self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768), "new text")
+        capsys.readouterr()
+
+        self._open(tmp_data_dir, self.QWEN, 1024)
+        assert "chunk text or passage prompt changed" in capsys.readouterr().out
+        # Once rebuilt, the same model reopens without another rebuild.
+        self._open(tmp_data_dir, self.QWEN, 1024)
+        assert "Index is stale" not in capsys.readouterr().out
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_default_index_rebuilds_after_edit_under_other_model(
+        self, mock_api_cls, tmp_data_dir, capsys
+    ):
+        from multilingual.text_processing import DEFAULT_EMBED_MODEL
+
+        self._build_default(tmp_data_dir, mock_api_cls)
+        self._edit_first_chunk(self._open(tmp_data_dir, self.QWEN, 1024), "edited elsewhere")
+        capsys.readouterr()
+
+        self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768)
+        assert "chunk text or passage prompt changed" in capsys.readouterr().out
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_unfingerprinted_default_index_still_detects_later_edits(
+        self, mock_api_cls, tmp_data_dir, capsys
+    ):
+        from multilingual.text_processing import DEFAULT_EMBED_MODEL
+
+        self._build_default(tmp_data_dir, mock_api_cls)
+        manifest_path = os.path.join(tmp_data_dir, "library", "library.json")
+        with open(manifest_path) as f:
+            manifest = json.load(f)
+        manifest["library_metadata"].pop("index_fingerprint")
+        with open(manifest_path, "w") as f:
+            json.dump(manifest, f)
+
+        self._edit_first_chunk(self._open(tmp_data_dir, self.QWEN, 1024), "edited elsewhere")
+        capsys.readouterr()
+        self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768)
+        assert "chunk text or passage prompt changed" in capsys.readouterr().out
+
+    def test_hash_embeddings_keep_default_directory(self, tmp_data_dir):
+        from multilingual.video_library import VideoLibrary
+
+        processor = FakeProcessor()
+        processor.embed_model_name = "BAAI/bge-m3"
+        library = VideoLibrary(data_dir=tmp_data_dir, processor=processor)
+        assert library._index_dir() == os.path.join(tmp_data_dir, "index")
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_removing_a_source_purges_every_model_router(
+        self, mock_api_cls, tmp_data_dir
+    ):
+        from multilingual.text_processing import DEFAULT_EMBED_MODEL, embedding_artifact_scope
+        from multilingual.video_routing import ROUTER_ARTIFACT_FILES
+
+        self._build_default(tmp_data_dir, mock_api_cls, ("abc12345678", "def12345678"))
+        self._open(tmp_data_dir, self.QWEN, 1024)
+        directories = [
+            os.path.join(tmp_data_dir, "index"),
+            os.path.join(tmp_data_dir, "index", embedding_artifact_scope(self.QWEN)),
+        ]
+        for directory in directories:
+            for name in ROUTER_ARTIFACT_FILES:
+                with open(os.path.join(directory, name), "w") as f:
+                    f.write("transcript excerpt")
+
+        library = self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768)
+        library.remove_video("def12345678")
+        library.save()
+        for directory in directories:
+            for name in ROUTER_ARTIFACT_FILES:
+                assert not os.path.exists(os.path.join(directory, name))

@@ -29,6 +29,13 @@ from multilingual.source_model import canonical_url, is_youtube, normalize_sourc
 
 
 ROUTING_PROFILE_VERSION = 2
+# Router files, all quoting transcript text except the FAISS index.
+ROUTER_ARTIFACT_FILES = (
+    "video_router.faiss",
+    "video_router_map.json",
+    "video_router_profiles.json",
+    "video_router_manifest.json",
+)
 DEFAULT_MAX_SECTIONS = 5
 RRF_K = 60
 
@@ -441,19 +448,19 @@ class MultiVectorVideoRouter:
 
     @property
     def index_path(self):
-        return os.path.join(self.artifact_dir, "video_router.faiss")
+        return os.path.join(self.artifact_dir, ROUTER_ARTIFACT_FILES[0])
 
     @property
     def map_path(self):
-        return os.path.join(self.artifact_dir, "video_router_map.json")
+        return os.path.join(self.artifact_dir, ROUTER_ARTIFACT_FILES[1])
 
     @property
     def profiles_path(self):
-        return os.path.join(self.artifact_dir, "video_router_profiles.json")
+        return os.path.join(self.artifact_dir, ROUTER_ARTIFACT_FILES[2])
 
     @property
     def manifest_path(self):
-        return os.path.join(self.artifact_dir, "video_router_manifest.json")
+        return os.path.join(self.artifact_dir, ROUTER_ARTIFACT_FILES[3])
 
     def _expected_manifest(self, profiles: dict, vector_count: int) -> dict:
         embedding = dict(self.processor.embedding_metadata())

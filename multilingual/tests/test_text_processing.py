@@ -92,8 +92,16 @@ class TestEmbeddingModelConfig:
 
         assert embedding_artifact_scope(DEFAULT_EMBED_MODEL) == ""
         assert embedding_artifact_scope("") == ""
-        assert embedding_artifact_scope("google/embeddinggemma-300m") == (
-            "models/google-embeddinggemma-300m"
+        scope = embedding_artifact_scope("google/embeddinggemma-300m")
+        assert scope.startswith("models/google-embeddinggemma-300m-")
+        assert scope == embedding_artifact_scope("google/embeddinggemma-300m")
+
+    def test_artifact_scope_keeps_colliding_slugs_apart(self):
+        from multilingual.text_processing import embedding_artifact_scope
+
+        # Both IDs slug to "acme-model-v2"; the digest keeps them apart.
+        assert embedding_artifact_scope("acme/model-v2") != embedding_artifact_scope(
+            "acme-model/v2"
         )
 
     def test_non_e5_models_use_no_prefixes(self):

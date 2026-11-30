@@ -6,6 +6,7 @@ semantic search. Each record has a language code that determines tokenization
 and, for YouTube, transcript fetching.
 """
 
+import hashlib
 import json
 import os
 import sys
@@ -48,7 +49,9 @@ from multilingual.text_processing import (
     LANGUAGE_CONFIG,
     TextProcessor,
     embedding_artifact_scope,
+    embedding_prefixes,
 )
+from multilingual.video_routing import ROUTER_ARTIFACT_FILES
 from multilingual.youtube_metadata import (
     YouTubeMetadataClient,
     canonical_youtube_url,
@@ -158,7 +161,13 @@ class VideoLibrary:
         return os.path.join(self._library_dir(), "library.json")
 
     def _artifact_scope(self):
-        """Sub-directory for the active model's dense artifacts ("" = default)."""
+        """Sub-directory for the active model's dense artifacts ("" = default).
+
+        Hash embeddings do not depend on the configured model name, so they
+        always use the default directory and survive a model switch.
+        """
+        if self.processor.embedding_metadata().get("backend") != "sentence_transformers":
+            return ""
         return embedding_artifact_scope(
             getattr(self.processor, "embed_model_name", "")
         )
@@ -176,6 +185,49 @@ class VideoLibrary:
 
     def _index_path(self):
         return os.path.join(self._index_dir(), "library.faiss")
+
+    def _chunk_fingerprint(self, embedding_metadata):
+        """Hash the passage text behind each index vector, in index order.
+
+        The passage prompt comes from the model named in the metadata, so a
+        changed prompt or any changed, added or removed chunk text changes
+        the fingerprint and marks a saved index stale.
+        """
+        prefix = embedding_prefixes((embedding_metadata or {}).get("model"))[1]
+        digest = hashlib.sha256()
+        digest.update(prefix.encode("utf-8"))
+        for video_id, chunk_idx in self.chunk_map:
+            text = str(self.videos[video_id]["chunks"][chunk_idx].get("embed_text") or "")
+            for part in (video_id, text):
+                encoded = part.encode("utf-8")
+                digest.update(len(encoded).to_bytes(8, "big"))
+                digest.update(encoded)
+        return digest.hexdigest()
+
+    def _router_artifact_dirs(self):
+        """Every directory that may hold a model's video-router files."""
+        base = os.path.join(self.data_dir, "index")
+        directories = [base]
+        models_dir = os.path.join(base, "models")
+        if os.path.isdir(models_dir):
+            directories.extend(
+                os.path.join(models_dir, name)
+                for name in sorted(os.listdir(models_dir))
+                if os.path.isdir(os.path.join(models_dir, name))
+            )
+        return directories
+
+    def _purge_router_artifacts(self):
+        """Delete every model's router files, which quote transcript text.
+
+        The active router rebuilds on its next use; other models rebuild
+        theirs when they are next selected.
+        """
+        for directory in self._router_artifact_dirs():
+            for name in ROUTER_ARTIFACT_FILES:
+                path = os.path.join(directory, name)
+                if os.path.exists(path):
+                    os.remove(path)
 
     def _legacy_meta_path(self):
         return os.path.join(self.data_dir, "library_meta.json")
@@ -982,12 +1034,25 @@ class VideoLibrary:
         active_embedding = (
             self.index_embedding_metadata or self.processor.embedding_metadata()
         )
-        manifest_embedding = active_embedding
-        if self._artifact_scope():
+        index_fingerprint = (
+            self._chunk_fingerprint(active_embedding) if self.index is not None else None
+        )
+        scoped = bool(self._artifact_scope())
+        if scoped:
             manifest_embedding = self._read_manifest_embedding()
+            manifest_fingerprint = self._read_manifest_fingerprint() or getattr(
+                self, "_default_fingerprint_at_load", None
+            )
+        else:
+            manifest_embedding = active_embedding
+            manifest_fingerprint = index_fingerprint
+            if self.index is None and self._preserve_saved_index:
+                manifest_fingerprint = getattr(self, "_loaded_index_fingerprint", None)
         library_metadata = {"chunking": self.current_chunking_metadata()}
         if manifest_embedding:
             library_metadata["embedding"] = manifest_embedding
+            if manifest_fingerprint:
+                library_metadata["index_fingerprint"] = manifest_fingerprint
         manifest = {
             "format_version": LIBRARY_FORMAT_VERSION,
             "library_metadata": library_metadata,
@@ -1028,15 +1093,30 @@ class VideoLibrary:
                 faiss.write_index(self.index, temporary)
         elif os.path.exists(index_path) and not self._preserve_saved_index:
             os.remove(index_path)
-        if self._artifact_scope() and self.index is not None:
-            with _atomic_library_path(self._scoped_embedding_path()) as temporary:
+        scoped_meta_path = self._scoped_embedding_path()
+        if scoped and self.index is not None:
+            with _atomic_library_path(scoped_meta_path) as temporary:
                 with open(temporary, "w", encoding="utf-8") as f:
-                    json.dump(active_embedding, f, ensure_ascii=False, indent=2)
+                    json.dump(
+                        {
+                            "embedding": active_embedding,
+                            "chunk_fingerprint": index_fingerprint,
+                        },
+                        f,
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+        elif scoped and not self._preserve_saved_index and os.path.exists(scoped_meta_path):
+            os.remove(scoped_meta_path)
 
         with _atomic_library_path(self._manifest_path()) as temporary:
             with open(temporary, "w", encoding="utf-8") as f:
                 json.dump(manifest, f, ensure_ascii=False, indent=2)
 
+        if existing_video_dirs:
+            # Deleted sources must not survive as router excerpts in any
+            # model's directory, including models that are not active.
+            self._purge_router_artifacts()
         for stale_video_id in existing_video_dirs:
             record_path = self._video_record_path(stale_video_id)
             stale_video_dir = os.path.dirname(record_path)
@@ -1068,8 +1148,23 @@ class VideoLibrary:
 
         self._rebuild_chunk_map()
 
+        self._default_fingerprint_at_load = None
         if self._artifact_scope():
-            self._loaded_embedding_metadata = self._read_scoped_embedding()
+            manifest_embedding = getattr(self, "_loaded_embedding_metadata", None)
+            if (
+                manifest_embedding
+                and not getattr(self, "_loaded_index_fingerprint", None)
+                and os.path.exists(os.path.join(self.data_dir, "index", "library.faiss"))
+            ):
+                # An older default index has no fingerprint. Record the chunks
+                # it was trusted with now, before this model changes them.
+                self._default_fingerprint_at_load = self._chunk_fingerprint(
+                    manifest_embedding
+                )
+            (
+                self._loaded_embedding_metadata,
+                self._loaded_index_fingerprint,
+            ) = self._read_scoped_embedding()
 
         if os.path.exists(index_path):
             self.index = faiss.read_index(index_path)
@@ -1111,8 +1206,13 @@ class VideoLibrary:
         )
         count_ok = int(self.index.ntotal) == len(self.chunk_map)
         index_dim_ok = int(self.index.d) == int(current.get("dim") or 0)
+        saved_fingerprint = getattr(self, "_loaded_index_fingerprint", None)
+        # Indexes saved before fingerprints existed are trusted as before.
+        fingerprint_ok = not saved_fingerprint or (
+            count_ok and saved_fingerprint == self._chunk_fingerprint(saved)
+        )
 
-        if matches and count_ok and index_dim_ok:
+        if matches and count_ok and index_dim_ok and fingerprint_ok:
             self.index_embedding_metadata = saved
             return
 
@@ -1128,11 +1228,13 @@ class VideoLibrary:
                     f"index dimension is {int(self.index.d)} but the active "
                     f"embedding space expects {current.get('dim')}"
                 )
-            else:
+            elif not count_ok:
                 reason = (
                     f"index has {int(self.index.ntotal)} vectors "
                     f"but library has {len(self.chunk_map)} chunks"
                 )
+            else:
+                reason = "chunk text or passage prompt changed since the index was built"
             print(f"Index is stale ({reason}); rebuilding from persisted chunks.")
             self._rebuild_index()
             self.save()
@@ -1165,14 +1267,34 @@ class VideoLibrary:
         embedding = (manifest.get("library_metadata") or {}).get("embedding")
         return embedding if isinstance(embedding, dict) and embedding else None
 
-    def _read_scoped_embedding(self):
-        """Return a non-default model's saved index metadata, if any."""
+    def _read_manifest_fingerprint(self):
+        """Return the default index's chunk fingerprint from library.json."""
         try:
-            with open(self._scoped_embedding_path(), "r", encoding="utf-8") as f:
-                embedding = json.load(f)
+            with open(self._manifest_path(), "r", encoding="utf-8") as f:
+                manifest = json.load(f)
         except (OSError, ValueError):
             return None
-        return embedding if isinstance(embedding, dict) and embedding else None
+        fingerprint = (manifest.get("library_metadata") or {}).get("index_fingerprint")
+        return fingerprint if isinstance(fingerprint, str) and fingerprint else None
+
+    def _read_scoped_embedding(self):
+        """Return ``(embedding, chunk_fingerprint)`` for a non-default model."""
+        try:
+            with open(self._scoped_embedding_path(), "r", encoding="utf-8") as f:
+                saved = json.load(f)
+        except (OSError, ValueError):
+            return None, None
+        if not isinstance(saved, dict):
+            return None, None
+        if "embedding" not in saved:
+            # Bare metadata written before fingerprints were recorded.
+            return (saved or None), None
+        embedding = saved.get("embedding")
+        fingerprint = saved.get("chunk_fingerprint")
+        return (
+            embedding if isinstance(embedding, dict) and embedding else None,
+            fingerprint if isinstance(fingerprint, str) and fingerprint else None,
+        )
 
     def _load_split_layout(self, manifest_path):
         with open(manifest_path, "r", encoding="utf-8") as f:
@@ -1181,7 +1303,11 @@ class VideoLibrary:
         library_metadata = manifest.get("library_metadata")
         library_chunking = None
         self._loaded_embedding_metadata = None
+        self._loaded_index_fingerprint = None
         if isinstance(library_metadata, dict):
+            fingerprint = library_metadata.get("index_fingerprint")
+            if isinstance(fingerprint, str) and fingerprint:
+                self._loaded_index_fingerprint = fingerprint
             library_chunking = self._normalize_chunking_metadata(
                 library_metadata.get("chunking")
             )

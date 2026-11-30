@@ -16,7 +16,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from multilingual.text_processing import TextProcessor
+from multilingual.text_processing import TextProcessor, embedding_prefixes
 from pipelines.video_ocr_common import (
     DEFAULT_DATA_DIR,
     ocr_index_embed_meta_path,
@@ -134,8 +134,11 @@ def embed_ocr(
     index = faiss.IndexFlatIP(embeddings.shape[1])
     index.add(embeddings)
     faiss.write_index(index, str(scoped_index_path))
+    embed_meta = dict(text_processor.embedding_metadata())
+    # Record the passage prompt so a later prompt change marks the index stale.
+    embed_meta["passage_prefix"] = embedding_prefixes(embed_meta.get("model"))[1]
     embed_meta_path.write_text(
-        json.dumps(text_processor.embedding_metadata(), ensure_ascii=False, indent=2),
+        json.dumps(embed_meta, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
     print(f"Wrote {len(records)} OCR vectors to {scoped_index_path}")
