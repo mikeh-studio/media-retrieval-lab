@@ -271,8 +271,12 @@ class VideoLibrary:
                 path = os.path.join(directory, name)
                 if os.path.islink(path):
                     continue
-                if os.path.exists(path):
+                # Only a file that is already gone is fine; an unreadable one
+                # must fail the purge before the manifest drops the source.
+                try:
                     os.remove(path)
+                except FileNotFoundError:
+                    pass
 
     def _legacy_meta_path(self):
         return os.path.join(self.data_dir, "library_meta.json")
@@ -1142,6 +1146,18 @@ class VideoLibrary:
             "videos": list(self.videos.keys()),
         }
 
+        if (
+            scoped
+            and manifest_embedding
+            and manifest_fingerprint
+            and not self._read_manifest_fingerprint()
+            and os.path.exists(self._manifest_path())
+        ):
+            # Record the default index's baseline before any source record
+            # changes, so a save that fails part-way cannot leave edited text
+            # beside that index with nothing to show it is stale.
+            self._write_manifest_embedding_fields(manifest_embedding, manifest_fingerprint)
+
         existing_video_dirs = set()
         if os.path.isdir(self._videos_dir()):
             existing_video_dirs = {
@@ -1190,8 +1206,9 @@ class VideoLibrary:
             # The manifest is committed; a record that cannot be removed is
             # retried by every later save and reported for this delete.
             try:
-                if os.path.exists(record_path):
-                    os.remove(record_path)
+                os.remove(record_path)
+            except FileNotFoundError:
+                pass
             except OSError as error:
                 print(f"Warning: could not remove {record_path}: {error}")
                 if stale_video_id in just_removed:
@@ -1204,9 +1221,9 @@ class VideoLibrary:
 
         print(f"Library saved to {self.data_dir}/")
         if cleanup_failures:
+            # Paths stay in the server log above, not in the client message.
             raise LibraryCleanupError(
-                "Source deleted, but its transcript record could not be removed: "
-                + ", ".join(cleanup_failures)
+                "Source deleted, but its transcript record could not be removed from disk."
             )
 
     def _write_index_artifacts(self, active_embedding, index_fingerprint):
@@ -1267,8 +1284,15 @@ class VideoLibrary:
             self.save()
             return
         self._write_index_artifacts(metadata, fingerprint)
+        self._write_manifest_embedding_fields(metadata, fingerprint, manifest=manifest)
+
+    def _write_manifest_embedding_fields(self, embedding, fingerprint, *, manifest=None):
+        """Update only library.json's embedding fields, keeping its sources."""
+        if manifest is None:
+            with open(self._manifest_path(), "r", encoding="utf-8") as f:
+                manifest = json.load(f)
         library_metadata = dict(manifest.get("library_metadata") or {})
-        library_metadata["embedding"] = metadata
+        library_metadata["embedding"] = embedding
         if fingerprint:
             library_metadata["index_fingerprint"] = fingerprint
         else:
@@ -1366,8 +1390,10 @@ class VideoLibrary:
 
         if not self._reconcile_on_load:
             # Inspection only: report what is on disk, never rebuild or write.
-            self.index_embedding_metadata = getattr(
-                self, "_loaded_embedding_metadata", None
+            self.index_embedding_metadata = (
+                getattr(self, "_loaded_embedding_metadata", None)
+                if self.index is not None
+                else None
             )
             return
         self._reconcile_index_embedding(

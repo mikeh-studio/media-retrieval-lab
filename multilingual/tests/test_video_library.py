@@ -1200,8 +1200,10 @@ class TestPerModelIndexScope:
         from multilingual.video_library import LibraryCleanupError
 
         with patch("multilingual.video_library.os.remove", side_effect=remove):
-            with pytest.raises(LibraryCleanupError):
+            with pytest.raises(LibraryCleanupError) as raised:
                 library.remove_video_and_save("def12345678")
+        # The message reaches the API, so it carries no local paths.
+        assert "record.json" not in str(raised.value)
         # The delete is committed, so the live library agrees with the disk.
         assert "def12345678" not in library.videos
         assert "def12345678" not in self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768).videos
@@ -1347,3 +1349,69 @@ class TestPerModelIndexScope:
         VideoLibrary(data_dir=tmp_data_dir, processor=processor)
         with open(manifest_path) as f:
             assert "new12345678" in json.load(f)["videos"]
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_baseline_fingerprint_is_saved_before_records_change(
+        self, mock_api_cls, tmp_data_dir, capsys
+    ):
+        from multilingual.text_processing import DEFAULT_EMBED_MODEL
+
+        self._build_default(tmp_data_dir, mock_api_cls)
+        self._rewrite_manifest_embedding(
+            tmp_data_dir, self._processor(DEFAULT_EMBED_MODEL, 768).embedding_metadata()
+        )
+        qwen = self._open(tmp_data_dir, self.QWEN, 1024)
+        video_id = next(iter(qwen.videos))
+        qwen.videos[video_id]["chunks"][0]["embed_text"] = "edited elsewhere"
+        qwen._rebuild_index()
+
+        def fail(*args, **kwargs):
+            raise OSError("disk full")
+
+        qwen._write_index_artifacts = fail
+        with pytest.raises(OSError):
+            qwen.save()
+        capsys.readouterr()
+
+        self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768)
+        assert "chunk text or passage prompt changed" in capsys.readouterr().out
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_unremovable_router_file_fails_the_delete_before_commit(
+        self, mock_api_cls, tmp_data_dir
+    ):
+        from multilingual.text_processing import DEFAULT_EMBED_MODEL
+        from multilingual.video_routing import ROUTER_ARTIFACT_FILES
+
+        self._build_default(tmp_data_dir, mock_api_cls, ("abc12345678", "def12345678"))
+        router_file = os.path.join(tmp_data_dir, "index", ROUTER_ARTIFACT_FILES[2])
+        with open(router_file, "w") as f:
+            f.write("excerpts")
+        library = self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768)
+        real_remove = os.remove
+
+        def remove(path, *args, **kwargs):
+            if path == router_file:
+                raise PermissionError("not allowed")
+            return real_remove(path, *args, **kwargs)
+
+        with patch("multilingual.video_library.os.remove", side_effect=remove):
+            with pytest.raises(PermissionError):
+                library.remove_video_and_save("def12345678")
+        assert "def12345678" in self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768).videos
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_inspection_reports_no_index_metadata_without_an_index(
+        self, mock_api_cls, tmp_data_dir
+    ):
+        from multilingual.text_processing import DEFAULT_EMBED_MODEL
+        from multilingual.video_library import VideoLibrary
+
+        self._build_default(tmp_data_dir, mock_api_cls)
+        os.remove(os.path.join(tmp_data_dir, "index", "library.faiss"))
+        inspected = VideoLibrary(
+            data_dir=tmp_data_dir,
+            processor=self._processor(DEFAULT_EMBED_MODEL, 768),
+            reconcile_index=False,
+        )
+        assert inspected.index is None and inspected.index_embedding_metadata is None
