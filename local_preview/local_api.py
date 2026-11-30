@@ -105,7 +105,7 @@ from multilingual.video_routing import (  # noqa: E402
     route_with_chunk_scores,
     source_backgrounds,
 )
-from multilingual.video_library import TranscriptRequestPaused  # noqa: E402
+from multilingual.video_library import LibraryCleanupError, TranscriptRequestPaused  # noqa: E402
 from multilingual.youtube_metadata import (  # noqa: E402
     YOUTUBE_INGEST_PAUSE_SECONDS,
     canonical_youtube_url,
@@ -1020,10 +1020,18 @@ class LocalRAGService:
             # Hold the router lock through the save so an in-flight router
             # build cannot write the deleted source's excerpts back; a build
             # starting after this block already sees the source removed.
+            cleanup_error = None
             with self.video_router_lock:
-                self.engine.library.remove_video_and_save(video_id)
+                try:
+                    self.engine.library.remove_video_and_save(video_id)
+                except LibraryCleanupError as error:
+                    # The delete is committed; finish the rest of it before
+                    # reporting the leftover record.
+                    cleanup_error = error
             self._mark_video_router_stale()
             self._delete_ask_history(video_id)
+            if cleanup_error is not None:
+                raise cleanup_error
 
     def _mark_video_router_stale(self) -> None:
         """Force the video router to re-check persisted artifacts on next use."""

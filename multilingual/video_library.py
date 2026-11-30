@@ -1245,20 +1245,38 @@ class VideoLibrary:
     def _publish_rebuilt_index(self):
         """Persist an index rebuilt while loading.
 
-        A per-model index writes only its own files: rewriting the shared
-        manifest here could drop a source another process just ingested.
+        Only index files and the manifest's embedding fields are written:
+        saving every source record and the source list here could drop a
+        source another process ingested during the rebuild. If that happens,
+        the fingerprint no longer matches the saved chunks and the next load
+        rebuilds again.
         """
+        metadata = (
+            getattr(self, "index_embedding_metadata", None)
+            or self.processor.embedding_metadata()
+        )
+        fingerprint = self._chunk_fingerprint(metadata) if self.index is not None else None
         if self._artifact_scope():
-            metadata = (
-                getattr(self, "index_embedding_metadata", None)
-                or self.processor.embedding_metadata()
-            )
-            fingerprint = (
-                self._chunk_fingerprint(metadata) if self.index is not None else None
-            )
             self._write_index_artifacts(metadata, fingerprint)
-        else:
+            return
+        try:
+            with open(self._manifest_path(), "r", encoding="utf-8") as f:
+                manifest = json.load(f)
+        except (OSError, ValueError):
+            # No split manifest yet (legacy or first save): write everything.
             self.save()
+            return
+        self._write_index_artifacts(metadata, fingerprint)
+        library_metadata = dict(manifest.get("library_metadata") or {})
+        library_metadata["embedding"] = metadata
+        if fingerprint:
+            library_metadata["index_fingerprint"] = fingerprint
+        else:
+            library_metadata.pop("index_fingerprint", None)
+        manifest["library_metadata"] = library_metadata
+        with _atomic_library_path(self._manifest_path()) as temporary:
+            with open(temporary, "w", encoding="utf-8") as f:
+                json.dump(manifest, f, ensure_ascii=False, indent=2)
 
     def load(self):
         """Load library from disk."""
