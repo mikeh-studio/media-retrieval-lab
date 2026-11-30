@@ -94,7 +94,8 @@ def main(argv=None):
     if not Path(args.data_dir).is_dir():
         print(f"No library data directory at {args.data_dir}", file=sys.stderr)
         return 1
-    library = VideoLibrary(data_dir=args.data_dir)
+    # Open for inspection so a dry run or refusal never rebuilds or writes.
+    library = VideoLibrary(data_dir=args.data_dir, reconcile_index=False)
     result = reembed(library, allow_hash=args.allow_hash, dry_run=args.dry_run)
     return 2 if result["status"] == "refused" else 0
 

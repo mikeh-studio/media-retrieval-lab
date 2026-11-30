@@ -117,7 +117,9 @@ def _atomic_library_path(path):
 class VideoLibrary:
     """Manages multiple video transcripts with a unified search index."""
 
-    def __init__(self, data_dir="data", processor=None, metadata_client=None):
+    def __init__(
+        self, data_dir="data", processor=None, metadata_client=None, *, reconcile_index=True
+    ):
         """Initialize the video library.
 
         Args:
@@ -144,6 +146,9 @@ class VideoLibrary:
         # Sources removed since the last save; their router excerpts are
         # purged from every model's directory on the next save.
         self._removed_video_ids = set()
+        # False opens the library for inspection: the saved index is loaded
+        # as it is, and nothing is rebuilt or written.
+        self._reconcile_on_load = reconcile_index
 
         # Try to auto-load saved library
         if self._save_exists():
@@ -1095,7 +1100,11 @@ class VideoLibrary:
         )
         scoped = bool(self._artifact_scope())
         if scoped:
-            manifest_embedding = self._read_manifest_embedding()
+            manifest_embedding = self._read_manifest_embedding() or (
+                getattr(self, "_default_identity_at_load", None)
+                if getattr(self, "_default_fingerprint_at_load", None)
+                else None
+            )
             manifest_fingerprint = self._read_manifest_fingerprint() or getattr(
                 self, "_default_fingerprint_at_load", None
             )
@@ -1178,8 +1187,13 @@ class VideoLibrary:
         for stale_video_id in existing_video_dirs:
             record_path = self._video_record_path(stale_video_id)
             stale_video_dir = os.path.dirname(record_path)
-            if os.path.exists(record_path):
-                os.remove(record_path)
+            # The manifest is already committed and only lists kept sources,
+            # so a leftover record is harmless; never fail the save here.
+            try:
+                if os.path.exists(record_path):
+                    os.remove(record_path)
+            except OSError as error:
+                print(f"Warning: could not remove {record_path}: {error}")
             if os.path.isdir(stale_video_dir):
                 try:
                     os.rmdir(stale_video_dir)
@@ -1206,28 +1220,14 @@ class VideoLibrary:
 
         self._rebuild_chunk_map()
 
+        legacy_layout = index_path == self._legacy_index_path()
+        if legacy_layout:
+            self._loaded_index_fingerprint = None
         self._default_fingerprint_at_load = None
+        self._default_identity_at_load = None
         if self._artifact_scope():
             manifest_embedding = getattr(self, "_loaded_embedding_metadata", None)
-            if (
-                manifest_embedding
-                and not getattr(self, "_loaded_index_fingerprint", None)
-                and os.path.exists(os.path.join(self.data_dir, "index", "library.faiss"))
-                and self._legacy_prompt_still_current(manifest_embedding)
-            ):
-                # An older default index has no fingerprint. Record the chunks
-                # it was trusted with now, before this model changes them.
-                self._default_fingerprint_at_load = self._chunk_fingerprint(
-                    manifest_embedding
-                )
             manifest_fingerprint = getattr(self, "_loaded_index_fingerprint", None)
-            (
-                self._loaded_embedding_metadata,
-                self._loaded_index_fingerprint,
-            ) = self._read_scoped_embedding()
-            self._index_source = "scoped"
-            default_index = os.path.join(self.data_dir, "index", "library.faiss")
-            current = self.processor.embedding_metadata()
             # Manifests that predate embedding metadata describe the legacy
             # model, as everywhere else in this class.
             default_identity = (
@@ -1235,21 +1235,47 @@ class VideoLibrary:
                 if isinstance(manifest_embedding, dict) and manifest_embedding
                 else dict(LEGACY_EMBEDDING_METADATA)
             )
+            default_index = (
+                index_path
+                if legacy_layout
+                else os.path.join(self.data_dir, "index", "library.faiss")
+            )
             if (
-                not os.path.exists(index_path)
+                not legacy_layout
+                and not manifest_fingerprint
+                and os.path.exists(default_index)
+                and self._legacy_prompt_still_current(default_identity)
+            ):
+                # An older default index has no fingerprint. Record the chunks
+                # it was trusted with now, before this model changes them.
+                self._default_identity_at_load = default_identity
+                self._default_fingerprint_at_load = self._chunk_fingerprint(
+                    default_identity
+                )
+            scoped_index = self._index_path()
+            scoped_embedding, scoped_fingerprint = self._read_scoped_embedding()
+            current = self.processor.embedding_metadata()
+            if (
+                not os.path.exists(scoped_index)
                 and os.path.exists(default_index)
                 and all(
                     default_identity.get(key) == current.get(key)
                     for key in ("backend", "model", "dim", "revision")
                 )
             ):
-                # Upgrading from the single-directory layout: this model's
-                # index is still in index/. Use it in memory, without
-                # re-embedding or writing; the next save moves it here.
+                # Upgrading from a shared-directory layout: this model's index
+                # is still in index/ (or the legacy top-level file). Use it in
+                # memory, without re-embedding or writing; the next save moves
+                # it to this model's directory.
                 index_path = default_index
                 self._loaded_embedding_metadata = default_identity
                 self._loaded_index_fingerprint = manifest_fingerprint
                 self._index_source = "adopted"
+            else:
+                index_path = scoped_index
+                self._loaded_embedding_metadata = scoped_embedding
+                self._loaded_index_fingerprint = scoped_fingerprint
+                self._index_source = "scoped"
         else:
             self._index_source = "default"
 
@@ -1262,6 +1288,12 @@ class VideoLibrary:
             self.index = None
             print(f"Loaded library: {len(self.videos)} videos (no index)")
 
+        if not self._reconcile_on_load:
+            # Inspection only: report what is on disk, never rebuild or write.
+            self.index_embedding_metadata = getattr(
+                self, "_loaded_embedding_metadata", None
+            )
+            return
         self._reconcile_index_embedding(
             getattr(self, "_loaded_embedding_metadata", None)
         )

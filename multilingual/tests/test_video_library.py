@@ -1168,3 +1168,92 @@ class TestPerModelIndexScope:
         library._purge_deleted_source_artifacts = working_purge
         library.remove_video_and_save("def12345678")
         assert "def12345678" not in self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768).videos
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_metadata_free_default_index_is_fingerprinted_before_other_edits(
+        self, mock_api_cls, tmp_data_dir, capsys
+    ):
+        self._build_default(tmp_data_dir, mock_api_cls)
+        self._rewrite_manifest_embedding(tmp_data_dir, None)
+        self._edit_first_chunk(self._open(tmp_data_dir, self.QWEN, 1024), "edited elsewhere")
+        capsys.readouterr()
+
+        self._open(tmp_data_dir, "intfloat/multilingual-e5-base", 768)
+        assert "chunk text or passage prompt changed" in capsys.readouterr().out
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_record_cleanup_failure_after_commit_keeps_delete(
+        self, mock_api_cls, tmp_data_dir
+    ):
+        from multilingual.text_processing import DEFAULT_EMBED_MODEL
+
+        self._build_default(tmp_data_dir, mock_api_cls, ("abc12345678", "def12345678"))
+        library = self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768)
+        record = os.path.join(tmp_data_dir, "library", "videos", "def12345678", "record.json")
+        real_remove = os.remove
+
+        def remove(path, *args, **kwargs):
+            if path == record:
+                raise OSError("read-only record")
+            return real_remove(path, *args, **kwargs)
+
+        with patch("multilingual.video_library.os.remove", side_effect=remove):
+            library.remove_video_and_save("def12345678")
+        assert "def12345678" not in library.videos
+        assert "def12345678" not in self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768).videos
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_legacy_layout_index_is_adopted_without_writes(
+        self, mock_api_cls, tmp_data_dir, capsys
+    ):
+        import shutil
+
+        self._build_default(tmp_data_dir, mock_api_cls)
+        library = self._open(tmp_data_dir, "intfloat/multilingual-e5-large", 768)
+        legacy_meta = {
+            "library_metadata": {"chunking": library.current_chunking_metadata()},
+            "videos": {
+                video_id: {
+                    "url": data["url"],
+                    "title": data["title"],
+                    "language": data["language"],
+                    "chunks": data["chunks"],
+                }
+                for video_id, data in library.videos.items()
+            },
+        }
+        shutil.move(
+            os.path.join(tmp_data_dir, "index", "library.faiss"),
+            os.path.join(tmp_data_dir, "library.faiss"),
+        )
+        shutil.rmtree(os.path.join(tmp_data_dir, "index"))
+        shutil.rmtree(os.path.join(tmp_data_dir, "library"))
+        with open(os.path.join(tmp_data_dir, "library_meta.json"), "w") as f:
+            json.dump(legacy_meta, f)
+        capsys.readouterr()
+
+        adopted = self._open(tmp_data_dir, "intfloat/multilingual-e5-base", 768)
+        output = capsys.readouterr().out
+        assert "Generating embeddings" not in output and "Index is stale" not in output
+        assert adopted.index.ntotal == len(adopted.chunk_map)
+        assert not os.path.exists(os.path.join(tmp_data_dir, "library"))
+        assert not os.path.exists(os.path.join(tmp_data_dir, "index"))
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_inspection_load_never_rebuilds_or_writes(self, mock_api_cls, tmp_data_dir):
+        from multilingual.video_library import VideoLibrary
+
+        mock_api = MagicMock()
+        mock_api.fetch.return_value = _make_transcript(5)
+        mock_api_cls.return_value = mock_api
+        hashed = VideoLibrary(data_dir=tmp_data_dir, processor=FakeProcessor())
+        hashed.add_video("https://www.youtube.com/watch?v=abc12345678")
+        hashed.save()
+        index_file = os.path.join(tmp_data_dir, "index", "library.faiss")
+        os.remove(index_file)
+
+        inspected = VideoLibrary(
+            data_dir=tmp_data_dir, processor=FakeProcessor(), reconcile_index=False
+        )
+        assert inspected.index is None
+        assert not os.path.exists(index_file)
