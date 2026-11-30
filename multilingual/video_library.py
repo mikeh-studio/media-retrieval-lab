@@ -50,6 +50,7 @@ from multilingual.text_processing import (
     TextProcessor,
     embedding_artifact_scope,
     embedding_prefixes,
+    legacy_passage_prefix,
 )
 from multilingual.video_routing import ROUTER_ARTIFACT_FILES
 from multilingual.youtube_metadata import (
@@ -205,6 +206,16 @@ class VideoLibrary:
                 digest.update(len(encoded).to_bytes(8, "big"))
                 digest.update(encoded)
         return digest.hexdigest()
+
+    @staticmethod
+    def _legacy_prompt_still_current(embedding_metadata):
+        """Whether an index saved without a fingerprint used today's prompt.
+
+        Such indexes were embedded with the old prompt rule; they are only
+        trustworthy when that rule gives the model's current passage prompt.
+        """
+        model = (embedding_metadata or {}).get("model")
+        return legacy_passage_prefix(model) == embedding_prefixes(model)[1]
 
     def _router_artifact_dirs(self):
         """Every directory that may hold a model's video-router files."""
@@ -734,6 +745,36 @@ class VideoLibrary:
         self._rebuild_index()
         print(f"Removed video: {title} ({video_id})")
 
+    def remove_video_and_save(self, video_id):
+        """Remove a source and persist it, restoring the live state on failure.
+
+        A failed save leaves the source listed on disk, so the in-memory
+        library keeps it too and the delete can simply be retried.
+        """
+        if video_id not in self.videos:
+            raise KeyError(f"Video {video_id} not found in library.")
+        previous = (
+            dict(self.videos),
+            self.index,
+            list(self.chunk_map),
+            self.index_embedding_metadata,
+            self._preserve_saved_index,
+            set(self._removed_video_ids),
+        )
+        try:
+            self.remove_video(video_id)
+            self.save()
+        except Exception:
+            (
+                self.videos,
+                self.index,
+                self.chunk_map,
+                self.index_embedding_metadata,
+                self._preserve_saved_index,
+                self._removed_video_ids,
+            ) = previous
+            raise
+
     def list_videos(self):
         """List all videos in the library.
 
@@ -1172,6 +1213,7 @@ class VideoLibrary:
                 manifest_embedding
                 and not getattr(self, "_loaded_index_fingerprint", None)
                 and os.path.exists(os.path.join(self.data_dir, "index", "library.faiss"))
+                and self._legacy_prompt_still_current(manifest_embedding)
             ):
                 # An older default index has no fingerprint. Record the chunks
                 # it was trusted with now, before this model changes them.
@@ -1186,12 +1228,18 @@ class VideoLibrary:
             self._index_source = "scoped"
             default_index = os.path.join(self.data_dir, "index", "library.faiss")
             current = self.processor.embedding_metadata()
+            # Manifests that predate embedding metadata describe the legacy
+            # model, as everywhere else in this class.
+            default_identity = (
+                manifest_embedding
+                if isinstance(manifest_embedding, dict) and manifest_embedding
+                else dict(LEGACY_EMBEDDING_METADATA)
+            )
             if (
                 not os.path.exists(index_path)
                 and os.path.exists(default_index)
-                and isinstance(manifest_embedding, dict)
                 and all(
-                    manifest_embedding.get(key) == current.get(key)
+                    default_identity.get(key) == current.get(key)
                     for key in ("backend", "model", "dim", "revision")
                 )
             ):
@@ -1199,7 +1247,7 @@ class VideoLibrary:
                 # index is still in index/. Use it in memory, without
                 # re-embedding or writing; the next save moves it here.
                 index_path = default_index
-                self._loaded_embedding_metadata = manifest_embedding
+                self._loaded_embedding_metadata = default_identity
                 self._loaded_index_fingerprint = manifest_fingerprint
                 self._index_source = "adopted"
         else:
@@ -1229,7 +1277,14 @@ class VideoLibrary:
 
         if self.index is None:
             self.index_embedding_metadata = None
-            if self.chunk_map and current.get("backend") == "sentence_transformers":
+            saved_backend = (saved_metadata or {}).get("backend")
+            # A missing hashing index (for example purged while another model
+            # was active) is rebuilt; a missing model-built index is left for
+            # the model to rebuild rather than replaced by hash vectors.
+            if self.chunk_map and (
+                current.get("backend") == "sentence_transformers"
+                or (current.get("backend") == "hashing" and saved_backend == "hashing")
+            ):
                 print("No saved index but chunks exist; rebuilding index.")
                 self._rebuild_index()
                 self.save()
@@ -1247,11 +1302,14 @@ class VideoLibrary:
         index_dim_ok = int(self.index.d) == int(current.get("dim") or 0)
         saved_fingerprint = getattr(self, "_loaded_index_fingerprint", None)
         # Indexes saved in index/ before fingerprints existed are trusted as
-        # before; a per-model index always records one.
+        # before when their passage prompt is unchanged; a per-model index
+        # always records one.
         if saved_fingerprint:
             fingerprint_ok = count_ok and saved_fingerprint == self._chunk_fingerprint(saved)
         else:
-            fingerprint_ok = getattr(self, "_index_source", "default") != "scoped"
+            fingerprint_ok = getattr(
+                self, "_index_source", "default"
+            ) != "scoped" and self._legacy_prompt_still_current(saved)
 
         if matches and count_ok and index_dim_ok and fingerprint_ok:
             self.index_embedding_metadata = saved

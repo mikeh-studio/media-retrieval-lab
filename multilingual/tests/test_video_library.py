@@ -1084,3 +1084,87 @@ class TestPerModelIndexScope:
         assert "Generating embeddings" not in output and "Index is stale" not in output
         assert adopted.index.d == 1024
         assert not os.path.exists(scoped_dir)
+
+    @staticmethod
+    def _rewrite_manifest_embedding(tmp_data_dir, embedding):
+        manifest_path = os.path.join(tmp_data_dir, "library", "library.json")
+        with open(manifest_path) as f:
+            manifest = json.load(f)
+        manifest["library_metadata"].pop("index_fingerprint", None)
+        if embedding is None:
+            manifest["library_metadata"].pop("embedding", None)
+        else:
+            manifest["library_metadata"]["embedding"] = embedding
+        with open(manifest_path, "w") as f:
+            json.dump(manifest, f)
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_adopted_index_rebuilds_when_its_prompt_changed(
+        self, mock_api_cls, tmp_data_dir, capsys
+    ):
+        gemma = "google/embeddinggemma-300m"
+        self._build_default(tmp_data_dir, mock_api_cls)
+        # A pre-prompt EmbeddingGemma index left in index/ by the old layout.
+        self._rewrite_manifest_embedding(
+            tmp_data_dir, self._processor(gemma, 768).embedding_metadata()
+        )
+        capsys.readouterr()
+
+        self._open(tmp_data_dir, gemma, 768)
+        assert "chunk text or passage prompt changed" in capsys.readouterr().out
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_metadata_free_manifest_adopts_legacy_e5_base_index(
+        self, mock_api_cls, tmp_data_dir, capsys
+    ):
+        self._build_default(tmp_data_dir, mock_api_cls)
+        self._rewrite_manifest_embedding(tmp_data_dir, None)
+        capsys.readouterr()
+
+        library = self._open(tmp_data_dir, "intfloat/multilingual-e5-base", 768)
+        output = capsys.readouterr().out
+        assert "Generating embeddings" not in output and "Index is stale" not in output
+        assert library.index.ntotal == len(library.chunk_map)
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_hash_index_returns_after_delete_under_other_model(
+        self, mock_api_cls, tmp_data_dir
+    ):
+        from multilingual.video_library import VideoLibrary
+
+        mock_api = MagicMock()
+        mock_api.fetch.return_value = _make_transcript(5)
+        mock_api_cls.return_value = mock_api
+        hashed = VideoLibrary(data_dir=tmp_data_dir, processor=FakeProcessor())
+        for video_id in ("abc12345678", "def12345678"):
+            hashed.add_video(f"https://www.youtube.com/watch?v={video_id}")
+        hashed.save()
+
+        qwen = self._open(tmp_data_dir, self.QWEN, 1024)
+        qwen.remove_video_and_save("def12345678")
+
+        reopened = VideoLibrary(data_dir=tmp_data_dir, processor=FakeProcessor())
+        assert reopened.index is not None
+        assert reopened.index.ntotal == len(reopened.chunk_map) > 0
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_failed_delete_restores_the_live_library(self, mock_api_cls, tmp_data_dir):
+        from multilingual.text_processing import DEFAULT_EMBED_MODEL
+
+        self._build_default(tmp_data_dir, mock_api_cls, ("abc12345678", "def12345678"))
+        library = self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768)
+        chunks_before = list(library.chunk_map)
+        working_purge = library._purge_deleted_source_artifacts
+
+        def fail():
+            raise OSError("cannot remove router file")
+
+        library._purge_deleted_source_artifacts = fail
+        with pytest.raises(OSError):
+            library.remove_video_and_save("def12345678")
+        assert "def12345678" in library.videos
+        assert library.chunk_map == chunks_before
+
+        library._purge_deleted_source_artifacts = working_purge
+        library.remove_video_and_save("def12345678")
+        assert "def12345678" not in self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768).videos

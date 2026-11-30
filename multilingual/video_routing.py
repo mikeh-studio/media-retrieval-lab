@@ -593,7 +593,12 @@ class MultiVectorVideoRouter:
         ]
         # Routers saved before these fields existed used no revision pin and
         # the old passage prompt rule.
-        if (self.manifest.get("embedding_revision") or None) != expected["embedding_revision"]:
+        if "embedding_revision" not in self.manifest:
+            # Saved before revisions were recorded: a model-backed router may
+            # have used a pinned revision that can no longer be verified.
+            if expected.get("embedding_backend") == "sentence_transformers":
+                reasons.append("embedding_revision_unknown")
+        elif (self.manifest.get("embedding_revision") or None) != expected["embedding_revision"]:
             reasons.append("embedding_revision_changed")
         saved_prefix = self.manifest.get("passage_prefix")
         if not isinstance(saved_prefix, str):

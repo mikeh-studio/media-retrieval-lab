@@ -429,3 +429,27 @@ def test_router_saved_before_new_fields_stays_fresh_for_unchanged_model(tmp_path
     loaded = MultiVectorVideoRouter(KeywordProcessor(), artifact_dir=str(tmp_path))
     assert loaded.load() is True
     assert loaded.is_stale(videos) is False
+
+
+class _ModelBackedProcessor(KeywordProcessor):
+    def embedding_metadata(self):
+        return {**super().embedding_metadata(), "backend": "sentence_transformers"}
+
+
+def test_model_backed_router_without_recorded_revision_rebuilds(tmp_path):
+    import json
+    import os
+
+    videos = _bread_videos()
+    processor = _ModelBackedProcessor()
+    MultiVectorVideoRouter(processor, artifact_dir=str(tmp_path)).build(videos)
+    manifest_path = os.path.join(str(tmp_path), "video_router_manifest.json")
+    with open(manifest_path) as handle:
+        manifest = json.load(handle)
+    manifest.pop("embedding_revision")
+    with open(manifest_path, "w") as handle:
+        json.dump(manifest, handle)
+
+    loaded = MultiVectorVideoRouter(processor, artifact_dir=str(tmp_path))
+    assert loaded.load() is True
+    assert "embedding_revision_unknown" in loaded.stale_reasons(videos)
