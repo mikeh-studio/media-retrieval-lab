@@ -1415,3 +1415,57 @@ class TestPerModelIndexScope:
             reconcile_index=False,
         )
         assert inspected.index is None and inspected.index_embedding_metadata is None
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_unreadable_manifest_aborts_a_scoped_save(self, mock_api_cls, tmp_data_dir):
+        self._build_default(tmp_data_dir, mock_api_cls)
+        qwen = self._open(tmp_data_dir, self.QWEN, 1024)
+        manifest_path = os.path.join(tmp_data_dir, "library", "library.json")
+        with open(manifest_path) as f:
+            fingerprint = json.load(f)["library_metadata"]["index_fingerprint"]
+        real_open = open
+
+        def flaky_open(path, *args, **kwargs):
+            if path == manifest_path and (not args or args[0] == "r"):
+                raise PermissionError("cannot read manifest")
+            return real_open(path, *args, **kwargs)
+
+        with patch("builtins.open", side_effect=flaky_open):
+            with pytest.raises(PermissionError):
+                qwen.save()
+        with open(manifest_path) as f:
+            assert json.load(f)["library_metadata"]["index_fingerprint"] == fingerprint
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_linked_router_artifact_is_unlinked_not_followed(
+        self, mock_api_cls, tmp_data_dir, tmp_path
+    ):
+        from multilingual.video_routing import ROUTER_ARTIFACT_FILES
+
+        library = self._build_default(
+            tmp_data_dir, mock_api_cls, ("abc12345678", "def12345678")
+        )
+        target = tmp_path / "unrelated.json"
+        target.write_text("keep me")
+        link = os.path.join(tmp_data_dir, "index", ROUTER_ARTIFACT_FILES[1])
+        os.symlink(str(target), link)
+
+        library.remove_video_and_save("def12345678")
+        assert not os.path.lexists(link)
+        assert target.read_text() == "keep me"
+
+    @patch("multilingual.video_library.YouTubeTranscriptApi")
+    def test_uninspectable_model_folders_fail_the_delete(self, mock_api_cls, tmp_data_dir):
+        from multilingual.text_processing import DEFAULT_EMBED_MODEL
+
+        self._build_default(tmp_data_dir, mock_api_cls, ("abc12345678", "def12345678"))
+        self._open(tmp_data_dir, self.QWEN, 1024)
+        library = self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768)
+        models_dir = os.path.join(tmp_data_dir, "index", "models")
+        os.chmod(models_dir, 0o600)  # listable names, but no search permission
+        try:
+            with pytest.raises(PermissionError):
+                library.remove_video_and_save("def12345678")
+        finally:
+            os.chmod(models_dir, 0o700)
+        assert "def12345678" in self._open(tmp_data_dir, DEFAULT_EMBED_MODEL, 768).videos
