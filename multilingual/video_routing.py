@@ -26,7 +26,6 @@ except Exception:
 import faiss
 
 from multilingual.source_model import canonical_url, is_youtube, normalize_source
-from multilingual.text_processing import embedding_prefixes, legacy_passage_prefix
 
 
 ROUTING_PROFILE_VERSION = 2
@@ -449,19 +448,19 @@ class MultiVectorVideoRouter:
 
     @property
     def index_path(self):
-        return os.path.join(self.artifact_dir, ROUTER_ARTIFACT_FILES[0])
+        return os.path.join(self.artifact_dir, "video_router.faiss")
 
     @property
     def map_path(self):
-        return os.path.join(self.artifact_dir, ROUTER_ARTIFACT_FILES[1])
+        return os.path.join(self.artifact_dir, "video_router_map.json")
 
     @property
     def profiles_path(self):
-        return os.path.join(self.artifact_dir, ROUTER_ARTIFACT_FILES[2])
+        return os.path.join(self.artifact_dir, "video_router_profiles.json")
 
     @property
     def manifest_path(self):
-        return os.path.join(self.artifact_dir, ROUTER_ARTIFACT_FILES[3])
+        return os.path.join(self.artifact_dir, "video_router_manifest.json")
 
     def _expected_manifest(self, profiles: dict, vector_count: int) -> dict:
         embedding = dict(self.processor.embedding_metadata())
@@ -479,8 +478,6 @@ class MultiVectorVideoRouter:
             "embedding_backend": embedding.get("backend"),
             "embedding_model": embedding.get("model"),
             "embedding_dim": int(embedding.get("dim") or 0),
-            "embedding_revision": embedding.get("revision") or None,
-            "passage_prefix": embedding_prefixes(embedding.get("model"))[1],
             "source_fingerprint": _stable_hash(profile_fingerprints),
             "profile_fingerprints": profile_fingerprints,
             "chunking_version": (
@@ -586,26 +583,11 @@ class MultiVectorVideoRouter:
             "vector_count",
             "video_count",
         )
-        reasons = [
+        return [
             f"{key}_changed"
             for key in keys
             if self.manifest.get(key) != expected.get(key)
-        ]
-        # Routers saved before these fields existed used no revision pin and
-        # the old passage prompt rule.
-        if "embedding_revision" not in self.manifest:
-            # Saved before revisions were recorded: a model-backed router may
-            # have used a pinned revision that can no longer be verified.
-            if expected.get("embedding_backend") == "sentence_transformers":
-                reasons.append("embedding_revision_unknown")
-        elif (self.manifest.get("embedding_revision") or None) != expected["embedding_revision"]:
-            reasons.append("embedding_revision_changed")
-        saved_prefix = self.manifest.get("passage_prefix")
-        if not isinstance(saved_prefix, str):
-            saved_prefix = legacy_passage_prefix(self.manifest.get("embedding_model"))
-        if saved_prefix != expected["passage_prefix"]:
-            reasons.append("passage_prefix_changed")
-        return reasons + self._artifact_stale_reasons()
+        ] + self._artifact_stale_reasons()
 
     def _artifact_stale_reasons(self) -> List[str]:
         reasons = []

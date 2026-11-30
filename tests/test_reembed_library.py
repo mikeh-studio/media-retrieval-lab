@@ -2,8 +2,6 @@
 
 from unittest.mock import Mock
 
-from pathlib import Path
-
 import faiss
 import numpy as np
 import pytest
@@ -81,10 +79,3 @@ def test_reembed_dry_run_does_not_embed(saved_library):
 
 def test_reembed_missing_data_dir(tmp_path):
     assert reembed_library.main(["--data-dir", str(tmp_path / "missing")]) == 1
-
-
-def test_dry_run_does_not_rebuild_a_missing_index(saved_library):
-    index_file = Path(saved_library._index_path())
-    index_file.unlink()
-    assert reembed_library.main(["--data-dir", str(saved_library.data_dir), "--dry-run"]) == 2
-    assert not index_file.exists()

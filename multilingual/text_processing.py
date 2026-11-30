@@ -115,22 +115,12 @@ def embedding_prefixes(model_name):
     return ("", "")
 
 
-def legacy_passage_prefix(model_name):
-    """Return the passage prefix used before model-specific prompts existed.
-
-    Indexes saved without a recorded prompt were built with this rule, so it
-    tells whether such an index still matches the current passage prompt.
-    """
-    return "passage: " if "e5" in str(model_name or "").lower() else ""
-
-
 def embedding_artifact_scope(model_name):
     """Return the index sub-directory for a model's dense artifacts.
 
     The default model keeps the original ``data/index`` layout; any other
-    model gets its own ``models/<slug>-<digest>`` directory so switching
-    models never rebuilds or overwrites the default index and router. The
-    digest of the full model ID keeps IDs that share a slug apart.
+    model gets its own ``models/<slug>-<digest>`` cache directory, so trying
+    a model never rebuilds or overwrites the default index and router.
     """
     name = str(model_name or "").strip()
     if not name or name == DEFAULT_EMBED_MODEL:

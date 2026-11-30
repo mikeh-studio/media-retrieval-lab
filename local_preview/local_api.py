@@ -105,7 +105,7 @@ from multilingual.video_routing import (  # noqa: E402
     route_with_chunk_scores,
     source_backgrounds,
 )
-from multilingual.video_library import LibraryCleanupError, TranscriptRequestPaused  # noqa: E402
+from multilingual.video_library import TranscriptRequestPaused  # noqa: E402
 from multilingual.youtube_metadata import (  # noqa: E402
     YOUTUBE_INGEST_PAUSE_SECONDS,
     canonical_youtube_url,
@@ -1018,20 +1018,12 @@ class LocalRAGService:
             self.video_router_lock = threading.Lock()
         with self.library_write_lock:
             # Hold the router lock through the save so an in-flight router
-            # build cannot write the deleted source's excerpts back; a build
-            # starting after this block already sees the source removed.
-            cleanup_error = None
+            # build cannot write the deleted source's excerpts back.
             with self.video_router_lock:
-                try:
-                    self.engine.library.remove_video_and_save(video_id)
-                except LibraryCleanupError as error:
-                    # The delete is committed; finish the rest of it before
-                    # reporting the leftover record.
-                    cleanup_error = error
+                self.engine.library.remove_video(video_id)
+                self.engine.library.save()
             self._mark_video_router_stale()
             self._delete_ask_history(video_id)
-            if cleanup_error is not None:
-                raise cleanup_error
 
     def _mark_video_router_stale(self) -> None:
         """Force the video router to re-check persisted artifacts on next use."""
@@ -9380,18 +9372,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
 
             if path.startswith("/v1/videos/"):
                 video_id = unquote(path.rsplit("/", 1)[-1])
-                try:
-                    SERVICE.delete_video(video_id)
-                except LibraryCleanupError as exc:
-                    # The source is deleted; only a leftover record remains.
-                    self._json(
-                        {
-                            "ok": True,
-                            "deleted": {"video_id": video_id},
-                            "warning": {"code": "RECORD_CLEANUP_FAILED", "message": str(exc)},
-                        }
-                    )
-                    return
+                SERVICE.delete_video(video_id)
                 self._json({"ok": True, "deleted": {"video_id": video_id}})
                 return
 
