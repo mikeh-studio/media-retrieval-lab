@@ -223,11 +223,18 @@ export function LibraryPage({ onSuccess, onSummarizeSelection }) {
     }
     setDeletingVideoId(videoId);
     try {
-      await apiRequest(`/v1/videos/${encodeURIComponent(videoId)}`, { method: "DELETE" });
+      const result = await apiRequest(`/v1/videos/${encodeURIComponent(videoId)}`, {
+        method: "DELETE",
+      });
       if (localStorage.getItem(LAST_VIDEO_KEY) === videoId) {
         localStorage.removeItem(LAST_VIDEO_KEY);
       }
-      setStatus(`Deleted ${videoId} from the library.`);
+      const warning = result?.warning?.message;
+      setStatus(
+        warning
+          ? `Deleted ${videoId} from the library. ${warning}`
+          : `Deleted ${videoId} from the library.`
+      );
       await loadVideos();
     } catch (error) {
       setStatus(`Delete failed. ${errorInfo(error, "Delete failed.").userMessage}`);
