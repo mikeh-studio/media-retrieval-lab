@@ -672,3 +672,15 @@ def test_ocr_retriever_keeps_legacy_index_whose_prompt_is_unchanged(tmp_path):
     retriever = OCREvidenceRetriever(data_dir=data_dir, processor=_PromptedProcessor(model))
     results = retriever.search("inflation slide", video_id=video_id, top_k=1)
     assert len(results) == 1
+
+
+def test_ocr_retriever_skips_sidecarless_index_when_prompt_changed(tmp_path, capsys):
+    data_dir = tmp_path / "data"
+    video_id = "demo_001"
+    _write_ocr_index_fixture(data_dir, video_id)
+
+    retriever = OCREvidenceRetriever(
+        data_dir=data_dir, processor=_PromptedProcessor("google/embeddinggemma-300m")
+    )
+    assert retriever.search("inflation slide", video_id=video_id, top_k=1) == []
+    assert "predates passage prompts" in capsys.readouterr().out

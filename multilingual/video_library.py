@@ -223,14 +223,20 @@ class VideoLibrary:
                 directories.append(path)
         return directories
 
-    def _purge_router_artifacts(self):
-        """Delete every model's router files, which quote transcript text.
+    def _purge_deleted_source_artifacts(self):
+        """Delete artifacts that still hold removed sources.
 
-        The active router rebuilds on its next use; other models rebuild
-        theirs when they are next selected.
+        Every model's router files quote transcript text, so all of them go;
+        the active router rebuilds on its next use. Inactive models' chunk
+        indexes are stale once a source is gone and are removed too; each
+        rebuilds when its model is next selected.
         """
+        active = os.path.realpath(self._index_dir())
         for directory in self._router_artifact_dirs():
-            for name in ROUTER_ARTIFACT_FILES:
+            names = list(ROUTER_ARTIFACT_FILES)
+            if os.path.realpath(directory) != active:
+                names += ["library.faiss", "embedding.json"]
+            for name in names:
                 path = os.path.join(directory, name)
                 if os.path.islink(path):
                     continue
@@ -1096,6 +1102,11 @@ class VideoLibrary:
                     json.dump(record, f, ensure_ascii=False, indent=2)
             existing_video_dirs.discard(vid)
 
+        if self._removed_video_ids:
+            # Purge before the manifest drops the sources, so a failed or
+            # interrupted save leaves them listed and the delete retryable.
+            self._purge_deleted_source_artifacts()
+
         index_path = self._index_path()
         if self.index is not None:
             with _atomic_library_path(index_path) as temporary:
@@ -1122,11 +1133,7 @@ class VideoLibrary:
             with open(temporary, "w", encoding="utf-8") as f:
                 json.dump(manifest, f, ensure_ascii=False, indent=2)
 
-        if self._removed_video_ids:
-            # Deleted sources must not survive as router excerpts in any
-            # model's directory, including models that are not active.
-            self._purge_router_artifacts()
-            self._removed_video_ids.clear()
+        self._removed_video_ids.clear()
         for stale_video_id in existing_video_dirs:
             record_path = self._video_record_path(stale_video_id)
             stale_video_dir = os.path.dirname(record_path)
@@ -1171,10 +1178,32 @@ class VideoLibrary:
                 self._default_fingerprint_at_load = self._chunk_fingerprint(
                     manifest_embedding
                 )
+            manifest_fingerprint = getattr(self, "_loaded_index_fingerprint", None)
             (
                 self._loaded_embedding_metadata,
                 self._loaded_index_fingerprint,
             ) = self._read_scoped_embedding()
+            self._index_source = "scoped"
+            default_index = os.path.join(self.data_dir, "index", "library.faiss")
+            current = self.processor.embedding_metadata()
+            if (
+                not os.path.exists(index_path)
+                and os.path.exists(default_index)
+                and isinstance(manifest_embedding, dict)
+                and all(
+                    manifest_embedding.get(key) == current.get(key)
+                    for key in ("backend", "model", "dim", "revision")
+                )
+            ):
+                # Upgrading from the single-directory layout: this model's
+                # index is still in index/. Use it in memory, without
+                # re-embedding or writing; the next save moves it here.
+                index_path = default_index
+                self._loaded_embedding_metadata = manifest_embedding
+                self._loaded_index_fingerprint = manifest_fingerprint
+                self._index_source = "adopted"
+        else:
+            self._index_source = "default"
 
         if os.path.exists(index_path):
             self.index = faiss.read_index(index_path)
@@ -1217,10 +1246,12 @@ class VideoLibrary:
         count_ok = int(self.index.ntotal) == len(self.chunk_map)
         index_dim_ok = int(self.index.d) == int(current.get("dim") or 0)
         saved_fingerprint = getattr(self, "_loaded_index_fingerprint", None)
-        # Indexes saved before fingerprints existed are trusted as before.
-        fingerprint_ok = not saved_fingerprint or (
-            count_ok and saved_fingerprint == self._chunk_fingerprint(saved)
-        )
+        # Indexes saved in index/ before fingerprints existed are trusted as
+        # before; a per-model index always records one.
+        if saved_fingerprint:
+            fingerprint_ok = count_ok and saved_fingerprint == self._chunk_fingerprint(saved)
+        else:
+            fingerprint_ok = getattr(self, "_index_source", "default") != "scoped"
 
         if matches and count_ok and index_dim_ok and fingerprint_ok:
             self.index_embedding_metadata = saved
