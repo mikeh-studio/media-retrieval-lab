@@ -73,6 +73,39 @@ class TestEmbeddingModelConfig:
             "passage: ",
         )
 
+    def test_qwen3_and_embeddinggemma_use_model_card_prompts(self):
+        from multilingual.text_processing import embedding_prefixes
+
+        query, passage = embedding_prefixes("Qwen/Qwen3-Embedding-0.6B")
+        assert query.startswith("Instruct: ") and query.endswith("\nQuery:")
+        assert passage == ""
+        assert embedding_prefixes("google/embeddinggemma-300m") == (
+            "task: search result | query: ",
+            "title: none | text: ",
+        )
+
+    def test_artifact_scope_keeps_default_layout(self):
+        import os
+
+        from multilingual.text_processing import (
+            DEFAULT_EMBED_MODEL,
+            embedding_artifact_scope,
+        )
+
+        assert embedding_artifact_scope(DEFAULT_EMBED_MODEL) == ""
+        assert embedding_artifact_scope("") == ""
+        scope = embedding_artifact_scope("google/embeddinggemma-300m")
+        assert os.path.dirname(scope) == "models"
+        assert os.path.basename(scope).startswith("google-embeddinggemma-300m-")
+
+    def test_artifact_scope_keeps_colliding_slugs_apart(self):
+        from multilingual.text_processing import embedding_artifact_scope
+
+        # Both IDs slug to "acme-model-v2"; the digest keeps them apart.
+        assert embedding_artifact_scope("acme/model-v2") != embedding_artifact_scope(
+            "acme-model/v2"
+        )
+
     def test_non_e5_models_use_no_prefixes(self):
         from multilingual.text_processing import embedding_prefixes
 
