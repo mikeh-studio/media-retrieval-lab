@@ -9,6 +9,7 @@ and, for YouTube, transcript fetching.
 import hashlib
 import json
 import os
+import stat
 import sys
 import numpy as np
 
@@ -242,16 +243,23 @@ class VideoLibrary:
         base = os.path.join(self.data_dir, "index")
         directories = [base]
         models_dir = os.path.join(base, "models")
-        if os.path.isdir(models_dir) and not os.path.islink(models_dir):
-            root = os.path.realpath(models_dir)
-            for name in sorted(os.listdir(models_dir)):
-                path = os.path.join(models_dir, name)
-                # Never follow links out of this library's index directory.
-                if os.path.islink(path) or not os.path.isdir(path):
-                    continue
-                if os.path.dirname(os.path.realpath(path)) != root:
-                    continue
-                directories.append(path)
+        try:
+            models_stat = os.lstat(models_dir)
+        except FileNotFoundError:
+            return directories
+        if not stat.S_ISDIR(models_stat.st_mode):
+            return directories
+        root = os.path.realpath(models_dir)
+        for name in sorted(os.listdir(models_dir)):
+            path = os.path.join(models_dir, name)
+            # lstat never follows links and raises on a directory it cannot
+            # inspect, so an unreadable model folder fails the purge instead
+            # of being skipped.
+            if not stat.S_ISDIR(os.lstat(path).st_mode):
+                continue
+            if os.path.dirname(os.path.realpath(path)) != root:
+                continue
+            directories.append(path)
         return directories
 
     def _purge_deleted_source_artifacts(self):
@@ -269,8 +277,8 @@ class VideoLibrary:
                 names += ["library.faiss", "embedding.json"]
             for name in names:
                 path = os.path.join(directory, name)
-                if os.path.islink(path):
-                    continue
+                # A linked artifact is unlinked itself (its target is kept),
+                # so a later router build cannot write through it.
                 # Only a file that is already gone is fine; an unreadable one
                 # must fail the purge before the manifest drops the source.
                 try:
@@ -1121,13 +1129,17 @@ class VideoLibrary:
             self._chunk_fingerprint(active_embedding) if self.index is not None else None
         )
         scoped = bool(self._artifact_scope())
+        stored_fingerprint = None
         if scoped:
-            manifest_embedding = self._read_manifest_embedding() or (
+            # One snapshot of the default index's fields; a read error aborts
+            # the save rather than dropping its fingerprint.
+            stored_embedding, stored_fingerprint = self._read_manifest_index_fields()
+            manifest_embedding = stored_embedding or (
                 getattr(self, "_default_identity_at_load", None)
                 if getattr(self, "_default_fingerprint_at_load", None)
                 else None
             )
-            manifest_fingerprint = self._read_manifest_fingerprint() or getattr(
+            manifest_fingerprint = stored_fingerprint or getattr(
                 self, "_default_fingerprint_at_load", None
             )
         else:
@@ -1150,7 +1162,7 @@ class VideoLibrary:
             scoped
             and manifest_embedding
             and manifest_fingerprint
-            and not self._read_manifest_fingerprint()
+            and not stored_fingerprint
             and os.path.exists(self._manifest_path())
         ):
             # Record the default index's baseline before any source record
@@ -1490,25 +1502,24 @@ class VideoLibrary:
         self._rebuild_index()
         self.save()
 
-    def _read_manifest_embedding(self):
-        """Return the embedding metadata currently stored in library.json."""
-        try:
-            with open(self._manifest_path(), "r", encoding="utf-8") as f:
-                manifest = json.load(f)
-        except (OSError, ValueError):
-            return None
-        embedding = (manifest.get("library_metadata") or {}).get("embedding")
-        return embedding if isinstance(embedding, dict) and embedding else None
+    def _read_manifest_index_fields(self):
+        """Return ``(embedding, index_fingerprint)`` from one read of library.json.
 
-    def _read_manifest_fingerprint(self):
-        """Return the default index's chunk fingerprint from library.json."""
+        A missing manifest gives ``(None, None)``; any other read or parse
+        error is raised, so callers never mistake it for missing fields.
+        """
         try:
             with open(self._manifest_path(), "r", encoding="utf-8") as f:
                 manifest = json.load(f)
-        except (OSError, ValueError):
-            return None
-        fingerprint = (manifest.get("library_metadata") or {}).get("index_fingerprint")
-        return fingerprint if isinstance(fingerprint, str) and fingerprint else None
+        except FileNotFoundError:
+            return None, None
+        library_metadata = manifest.get("library_metadata") or {}
+        embedding = library_metadata.get("embedding")
+        fingerprint = library_metadata.get("index_fingerprint")
+        return (
+            embedding if isinstance(embedding, dict) and embedding else None,
+            fingerprint if isinstance(fingerprint, str) and fingerprint else None,
+        )
 
     def _read_scoped_embedding(self):
         """Return ``(embedding, chunk_fingerprint)`` for a non-default model."""
