@@ -9380,7 +9380,18 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
 
             if path.startswith("/v1/videos/"):
                 video_id = unquote(path.rsplit("/", 1)[-1])
-                SERVICE.delete_video(video_id)
+                try:
+                    SERVICE.delete_video(video_id)
+                except LibraryCleanupError as exc:
+                    # The source is deleted; only a leftover record remains.
+                    self._json(
+                        {
+                            "ok": True,
+                            "deleted": {"video_id": video_id},
+                            "warning": {"code": "RECORD_CLEANUP_FAILED", "message": str(exc)},
+                        }
+                    )
+                    return
                 self._json({"ok": True, "deleted": {"video_id": video_id}})
                 return
 
