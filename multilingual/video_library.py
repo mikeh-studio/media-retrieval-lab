@@ -140,6 +140,9 @@ class VideoLibrary:
         # disk, _preserve_saved_index keeps save() from clobbering it.
         self.index_embedding_metadata = None
         self._preserve_saved_index = False
+        # Sources removed since the last save; their router excerpts are
+        # purged from every model's directory on the next save.
+        self._removed_video_ids = set()
 
         # Try to auto-load saved library
         if self._save_exists():
@@ -166,11 +169,10 @@ class VideoLibrary:
         Hash embeddings do not depend on the configured model name, so they
         always use the default directory and survive a model switch.
         """
-        if self.processor.embedding_metadata().get("backend") != "sentence_transformers":
+        metadata = self.processor.embedding_metadata()
+        if metadata.get("backend") != "sentence_transformers":
             return ""
-        return embedding_artifact_scope(
-            getattr(self.processor, "embed_model_name", "")
-        )
+        return embedding_artifact_scope(metadata.get("model"))
 
     def _index_dir(self):
         """Directory for the active embedding model's FAISS index and router."""
@@ -209,12 +211,16 @@ class VideoLibrary:
         base = os.path.join(self.data_dir, "index")
         directories = [base]
         models_dir = os.path.join(base, "models")
-        if os.path.isdir(models_dir):
-            directories.extend(
-                os.path.join(models_dir, name)
-                for name in sorted(os.listdir(models_dir))
-                if os.path.isdir(os.path.join(models_dir, name))
-            )
+        if os.path.isdir(models_dir) and not os.path.islink(models_dir):
+            root = os.path.realpath(models_dir)
+            for name in sorted(os.listdir(models_dir)):
+                path = os.path.join(models_dir, name)
+                # Never follow links out of this library's index directory.
+                if os.path.islink(path) or not os.path.isdir(path):
+                    continue
+                if os.path.dirname(os.path.realpath(path)) != root:
+                    continue
+                directories.append(path)
         return directories
 
     def _purge_router_artifacts(self):
@@ -226,6 +232,8 @@ class VideoLibrary:
         for directory in self._router_artifact_dirs():
             for name in ROUTER_ARTIFACT_FILES:
                 path = os.path.join(directory, name)
+                if os.path.islink(path):
+                    continue
                 if os.path.exists(path):
                     os.remove(path)
 
@@ -716,6 +724,7 @@ class VideoLibrary:
 
         title = self.videos[video_id]["title"]
         del self.videos[video_id]
+        self._removed_video_ids.add(video_id)
         self._rebuild_index()
         print(f"Removed video: {title} ({video_id})")
 
@@ -1113,10 +1122,11 @@ class VideoLibrary:
             with open(temporary, "w", encoding="utf-8") as f:
                 json.dump(manifest, f, ensure_ascii=False, indent=2)
 
-        if existing_video_dirs:
+        if self._removed_video_ids:
             # Deleted sources must not survive as router excerpts in any
             # model's directory, including models that are not active.
             self._purge_router_artifacts()
+            self._removed_video_ids.clear()
         for stale_video_id in existing_video_dirs:
             record_path = self._video_record_path(stale_video_id)
             stale_video_dir = os.path.dirname(record_path)

@@ -1014,9 +1014,15 @@ class LocalRAGService:
             return service
 
     def delete_video(self, video_id: str):
+        if not hasattr(self, "video_router_lock"):
+            self.video_router_lock = threading.Lock()
         with self.library_write_lock:
-            self.engine.library.remove_video(video_id)
-            self.engine.library.save()
+            # Hold the router lock through the save so an in-flight router
+            # build cannot write the deleted source's excerpts back; a build
+            # starting after this block already sees the source removed.
+            with self.video_router_lock:
+                self.engine.library.remove_video(video_id)
+                self.engine.library.save()
             self._mark_video_router_stale()
             self._delete_ask_history(video_id)
 

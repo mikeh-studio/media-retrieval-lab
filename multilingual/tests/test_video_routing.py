@@ -357,3 +357,75 @@ def test_source_backgrounds_use_query_language_questions_on_the_pool_language():
 
     assert source_backgrounds(route, "ja", ["j"], query_language="en") == {"j": 0.5}
     assert calls == [(query, "ja") for query in BACKGROUND_QUERIES["en"]]
+
+
+class _RevisionedProcessor(KeywordProcessor):
+    def __init__(self, model="keyword-v1", revision=None):
+        super().__init__(model)
+        self.revision = revision
+
+    def embedding_metadata(self):
+        metadata = super().embedding_metadata()
+        if self.revision:
+            metadata["revision"] = self.revision
+        return metadata
+
+
+def _bread_videos():
+    return {
+        "bread123456": make_video(
+            "bread123456", "Bread", "Bakers", "UCbread", ["sourdough starter"]
+        )
+    }
+
+
+def test_router_goes_stale_when_model_revision_changes(tmp_path):
+    videos = _bread_videos()
+    MultiVectorVideoRouter(
+        _RevisionedProcessor(revision="r1"), artifact_dir=str(tmp_path)
+    ).build(videos)
+    loaded = MultiVectorVideoRouter(
+        _RevisionedProcessor(revision="r2"), artifact_dir=str(tmp_path)
+    )
+    assert loaded.load() is True
+    assert "embedding_revision_changed" in loaded.stale_reasons(videos)
+
+
+def test_router_goes_stale_when_passage_prompt_changes(tmp_path):
+    import json
+    import os
+
+    videos = _bread_videos()
+    model = "google/embeddinggemma-300m"
+    MultiVectorVideoRouter(KeywordProcessor(model), artifact_dir=str(tmp_path)).build(videos)
+    manifest_path = os.path.join(str(tmp_path), "video_router_manifest.json")
+    with open(manifest_path) as handle:
+        manifest = json.load(handle)
+    # A router saved before prompts were recorded embedded Gemma passages raw.
+    manifest.pop("passage_prefix")
+    manifest.pop("embedding_revision")
+    with open(manifest_path, "w") as handle:
+        json.dump(manifest, handle)
+
+    loaded = MultiVectorVideoRouter(KeywordProcessor(model), artifact_dir=str(tmp_path))
+    assert loaded.load() is True
+    assert loaded.stale_reasons(videos) == ["passage_prefix_changed"]
+
+
+def test_router_saved_before_new_fields_stays_fresh_for_unchanged_model(tmp_path):
+    import json
+    import os
+
+    videos = _bread_videos()
+    MultiVectorVideoRouter(KeywordProcessor(), artifact_dir=str(tmp_path)).build(videos)
+    manifest_path = os.path.join(str(tmp_path), "video_router_manifest.json")
+    with open(manifest_path) as handle:
+        manifest = json.load(handle)
+    manifest.pop("passage_prefix")
+    manifest.pop("embedding_revision")
+    with open(manifest_path, "w") as handle:
+        json.dump(manifest, handle)
+
+    loaded = MultiVectorVideoRouter(KeywordProcessor(), artifact_dir=str(tmp_path))
+    assert loaded.load() is True
+    assert loaded.is_stale(videos) is False

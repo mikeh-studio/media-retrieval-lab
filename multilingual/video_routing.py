@@ -26,6 +26,7 @@ except Exception:
 import faiss
 
 from multilingual.source_model import canonical_url, is_youtube, normalize_source
+from multilingual.text_processing import embedding_prefixes, legacy_passage_prefix
 
 
 ROUTING_PROFILE_VERSION = 2
@@ -478,6 +479,8 @@ class MultiVectorVideoRouter:
             "embedding_backend": embedding.get("backend"),
             "embedding_model": embedding.get("model"),
             "embedding_dim": int(embedding.get("dim") or 0),
+            "embedding_revision": embedding.get("revision") or None,
+            "passage_prefix": embedding_prefixes(embedding.get("model"))[1],
             "source_fingerprint": _stable_hash(profile_fingerprints),
             "profile_fingerprints": profile_fingerprints,
             "chunking_version": (
@@ -583,11 +586,21 @@ class MultiVectorVideoRouter:
             "vector_count",
             "video_count",
         )
-        return [
+        reasons = [
             f"{key}_changed"
             for key in keys
             if self.manifest.get(key) != expected.get(key)
-        ] + self._artifact_stale_reasons()
+        ]
+        # Routers saved before these fields existed used no revision pin and
+        # the old passage prompt rule.
+        if (self.manifest.get("embedding_revision") or None) != expected["embedding_revision"]:
+            reasons.append("embedding_revision_changed")
+        saved_prefix = self.manifest.get("passage_prefix")
+        if not isinstance(saved_prefix, str):
+            saved_prefix = legacy_passage_prefix(self.manifest.get("embedding_model"))
+        if saved_prefix != expected["passage_prefix"]:
+            reasons.append("passage_prefix_changed")
+        return reasons + self._artifact_stale_reasons()
 
     def _artifact_stale_reasons(self) -> List[str]:
         reasons = []
