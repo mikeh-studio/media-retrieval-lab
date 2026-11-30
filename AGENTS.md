@@ -53,6 +53,16 @@ Public guidance for contributors and AI coding assistants working in this repo.
 - Keep the README a short landing page; put operator detail in `docs/` or `local_preview/README.md`; the history lives in pull requests. Avoid repeating the same feature details across files.
 - Link related issues/tasks and list any required environment variables (for example `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`).
 
+## Code Review
+Review loops that fix every finding and then review again tend to snowball: each fix adds code for the next round to probe. Keep reviews bounded.
+- **Brief the reviewer.** State the change's purpose and the supported setup: a local, single-user app with one writer process and a trusted filesystem. List what is out of scope, such as concurrent writer processes, hand-edited data layouts and unusual file permissions, and say what P1 and P2 mean for this app.
+- **Triage before fixing.** Sort each finding as a bug on the change's main path, an edge of a supported setup, outside the supported setup, or pre-existing. Fix the first two. Record the rest in the PR as known limitations, and file pre-existing bugs separately.
+- **Question severity.** Rate by what a user of this app would hit, not by what can be constructed. Push back on inflated ratings in the PR, with the reason.
+- **Fix the design, not the instance.** If findings cluster around one design choice, stop and look for a simpler design that rules out the whole class before patching each case.
+- **Cap the rounds.** Run at most two or three. After the first, review only the fix commits, and pass the reviewer a log of findings already declined so they are not raised again. Stop early when new findings land mostly in code added by earlier fixes.
+- **Watch the size.** If review fixes grow past about twice the original change, stop and ask whether the feature is worth that much code.
+- **Match rigour to stakes.** Experiment tooling and opt-in settings need a lighter review than ingestion, retrieval defaults or anything that deletes user data.
+
 ## Security & Configuration Tips
 - Never commit secrets or local runtime artifacts.
 - Use environment variables for provider keys and keep `.gitignore` entries for generated data/logs up to date.
