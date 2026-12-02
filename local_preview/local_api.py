@@ -1001,10 +1001,12 @@ class LocalRAGService:
         with self.lock:
             service = getattr(self, "label_drafts", None)
             if service is None:
+                workspace = os.environ.get("YT_RAG_LABEL_WORKSPACE")
+                label_workspace = Path(workspace) if workspace else ROOT_DIR / "data"
                 service = LabelDraftService(
                     root_dir=ROOT_DIR,
-                    runtime_dir=self.runtime_data_dir,
-                    eval_dir=ROOT_DIR / "data" / "evaluation",
+                    runtime_dir=label_workspace / "runtime" if workspace else self.runtime_data_dir,
+                    eval_dir=label_workspace / "evaluation",
                     source_getter=lambda source_id: self.engine.library.videos.get(source_id),
                     drafter=CLI_LLM.text_response,
                     clock=now_iso,
@@ -8795,9 +8797,9 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
             json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
         )
 
-    def _label_json(self, key, action, *args, status=200):
+    def _label_json(self, key, action, *args, status=200, **kwargs):
         try:
-            result = action(*args)
+            result = action(*args, **kwargs)
         except LabelDraftError as exc:
             self._json({"ok": False, "error": {"code": exc.code, "message": str(exc)}}, exc.status)
         else:
@@ -9517,6 +9519,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                     "job", SERVICE._label_draft_service().start_job,
                     body.get("task"), body.get("source_ids"), body.get("language"),
                     body.get("seed"),
+                    **{key: body[key] for key in ("question_mix", "drafter", "model") if key in body},
                     status=202,
                 )
                 return

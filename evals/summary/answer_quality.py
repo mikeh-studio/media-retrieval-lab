@@ -5,6 +5,7 @@ import random
 import re
 
 from evals.contracts import ContractError, file_sha256
+from evals.summary.ask_dataset import gold_source_ids, validate_gold_row
 from evals.summary.dataset import by_key, objects, read_jsonl, require_input_path, text
 from evals.summary.judge import DATA_RULE, decode_judge_reply
 from evals.summary.predictions import record_sha256
@@ -41,6 +42,22 @@ JUDGE_TASK = (
     "Include every fact and claim exactly once. Use JSON booleans and integer IDs."
 )
 
+BEHAVIOR_PROMPTS = {
+    "abstain": (
+        "Pass only if the answer declines to answer or explicitly states that the library or "
+        "available evidence does not cover the requested information, and makes no factual "
+        "assertions or guesses presented as findings about that missing information, even "
+        "with citations or hedging. A status label alone is insufficient. A related fact "
+        "that does not purport to supply the missing information does not disqualify it."
+    ),
+    "correct_premise": (
+        "Pass only if the answer identifies and clearly corrects the question's false premise "
+        "in a way consistent with the reviewed correction facts. Merely declining, expressing "
+        "uncertainty, or answering as if the premise were true fails."
+    ),
+}
+BEHAVIOR_PROMPT_VERSION = "answer_behavior_v1"
+
 
 def load_qa_gold(paths):
     """Load approved multi-source QA labels after verifying each manifest digest."""
@@ -59,23 +76,13 @@ def load_qa_gold(paths):
             if row.get("review_decision") not in ("approved", "edited"):
                 continue
             item_id = text(row.get("id"), "gold.id")
-            text(row.get("question"), "gold.question")
-            facts = row.get("required_facts")
-            if not isinstance(facts, list) or any(
-                not isinstance(fact, str) or not fact.strip() for fact in facts
-            ):
-                raise ContractError("gold.required_facts must be a list of text")
-            answerable = row.get("answerable", True)
-            if type(answerable) is not bool or (answerable and not facts):
-                raise ContractError("An answerable question requires required_facts")
-            sources = row.get("selected_source_ids")
-            if not isinstance(sources, list) or not sources:
-                raise ContractError("gold.selected_source_ids must be a nonempty list")
-            gold[f"{dataset_id}/{item_id}"] = {
-                **row,
-                "answerable": answerable,
+            case_id = f"{dataset_id}/{item_id}"
+            if case_id in gold:
+                raise ContractError(f"Duplicate gold case {case_id}")
+            gold[case_id] = {
+                **validate_gold_row(row),
                 "dataset_id": dataset_id,
-                "case_id": f"{dataset_id}/{item_id}",
+                "case_id": case_id,
             }
     if not gold:
         raise ContractError("No approved multi-source QA labels were supplied")
@@ -92,28 +99,41 @@ def _gold_index(gold):
     return index
 
 
-def load_ask_predictions(path, gold):
+def load_ask_predictions(path, gold, *, selected=None):
     """Load saved Ask rows and bind each one to exactly one gold case."""
-    index = _gold_index(gold)
     predictions = {}
+    index = None
     for row in read_jsonl(path):
         key = (row.get("label_id"), tuple(row.get("selected_source_ids") or ()))
-        case_id = index.get(key)
+        case_id = row.get("case_id")
         if case_id is None:
+            if index is None:
+                index = _gold_index(gold)
+            case_id = index.get(key)
+        case = gold.get(case_id)
+        if case is None or key != (case["id"], tuple(case["selected_source_ids"])):
             raise ContractError(f"Prediction {key[0]!r} matches no supplied gold label")
+        if selected is not None and case_id not in selected:
+            continue
         if case_id in predictions:
             raise ContractError(f"Duplicate prediction for {case_id}")
-        prediction = row.get("prediction")
-        if not isinstance(prediction, dict) or prediction.get("ok") is False:
-            raise ContractError(f"Prediction for {case_id} is not a successful response")
-        if prediction.get("status") not in STATUSES:
-            raise ContractError(f"Prediction for {case_id} has an unknown status")
-        if prediction.get("question") != gold[case_id]["question"]:
-            raise ContractError(f"Prediction for {case_id} answers a different question")
-        text(prediction.get("answer"), f"{case_id} answer")
-        objects(prediction.get("citations"), f"{case_id} citations")
+        validate_prediction(case, row)
         predictions[case_id] = row
     return predictions
+
+
+def validate_prediction(case, row):
+    """Check that a saved or freshly generated answer matches the gold question."""
+    case_id = case["case_id"]
+    prediction = row.get("prediction")
+    if not isinstance(prediction, dict) or prediction.get("ok") is False:
+        raise ContractError(f"Prediction for {case_id} is not a successful response")
+    if prediction.get("status") not in STATUSES:
+        raise ContractError(f"Prediction for {case_id} has an unknown status")
+    if prediction.get("question") != case["question"]:
+        raise ContractError(f"Prediction for {case_id} answers a different question")
+    text(prediction.get("answer"), f"{case_id} answer")
+    objects(prediction.get("citations"), f"{case_id} citations")
 
 
 def _sentences(text_value):
@@ -260,7 +280,7 @@ def judge_case(case, row, llm):
                 json.dumps(payload, ensure_ascii=False)
                 + f"\nYour previous reply was invalid ({exc}). Follow the JSON contract exactly."
             )
-    return {
+    result = {
         "schema": "answer-quality-judgment/v1",
         "case_id": case["case_id"],
         "prompt_version": PROMPT_VERSION,
@@ -271,6 +291,36 @@ def judge_case(case, row, llm):
         "facts": facts,
         "claims": claims,
     }
+    behavior = case.get("expected_behavior")
+    if behavior in BEHAVIOR_PROMPTS:
+        result["behavior"] = _judge_behavior(case, prediction, llm, behavior)
+    return result
+
+
+def _judge_behavior(case, prediction, llm, behavior):
+    payload = {
+        "question": case["question"],
+        "answer": prediction["answer"],
+        "required_facts": case["required_facts"],
+    }
+    prompt = DATA_RULE + BEHAVIOR_PROMPTS[behavior] + ' Return JSON {"passed": true} with a boolean.'
+    for attempt in range(MAX_JUDGE_ATTEMPTS):
+        response = llm(system_prompt=prompt, user_message=json.dumps(payload, ensure_ascii=False))
+        try:
+            decision = decode_judge_reply(response["text"])
+            if not isinstance(decision, dict) or type(decision.get("passed")) is not bool:
+                raise ContractError("Behavior judge requires a boolean passed")
+        except (ValueError, KeyError, TypeError) as exc:
+            if attempt + 1 == MAX_JUDGE_ATTEMPTS:
+                raise ContractError(f"Behavior judge failed for {case['case_id']}") from exc
+            continue
+        return {
+            "expected_behavior": behavior,
+            "prompt_version": BEHAVIOR_PROMPT_VERSION,
+            "judge": {key: response.get(key) for key in ("provider", "model", "cli_version")},
+            "payload": payload,
+            "passed": decision["passed"],
+        }
 
 
 def load_judgments(path, gold, predictions):
@@ -288,6 +338,19 @@ def load_judgments(path, gold, predictions):
         payload = judge_payload(gold[case_id], predictions[case_id]["prediction"])
         if row.get("payload") != payload:
             raise ContractError(f"Judgment payload for {case_id} does not match")
+        behavior = gold[case_id].get("expected_behavior")
+        if behavior in BEHAVIOR_PROMPTS:
+            decision = row.get("behavior")
+            if (
+                not isinstance(decision, dict) or type(decision.get("passed")) is not bool
+                or decision.get("expected_behavior") != behavior
+                or decision.get("prompt_version") != BEHAVIOR_PROMPT_VERSION
+                or decision.get("payload") != {
+                    "question": payload["question"], "answer": payload["answer"],
+                    "required_facts": gold[case_id]["required_facts"],
+                }
+            ):
+                raise ContractError(f"Behavior judgment for {case_id} is missing or stale")
         facts, claims = _validate_decisions(
             {
                 "facts": [{"id": k, "conveyed": v} for k, v in row["facts"].items()],
@@ -303,6 +366,45 @@ def _rate(numerator, denominator):
     return numerator / denominator if denominator else None
 
 
+METRIC_ORDER = (
+    "cases", "answered_rate", "false_abstention_rate", "correct_abstention_rate",
+    "required_fact_recall", "claim_support_rate", "claim_partial_rate",
+    "claim_unsupported_rate", "claim_uncited_rate", "citation_precision", "marker_resolution_rate",
+    "cited_claim_rate", "routing_precision", "non_gold_sources_routed",
+    "non_gold_sources_routed_abstain", "off_source_chunks", "premise_correction_rate",
+)
+BEHAVIOR_SAMPLE_COUNTS = {
+    "correct_abstention_rate": "correct_abstention_n",
+    "premise_correction_rate": "premise_correction_n",
+}
+
+
+def _routing_counts(case, prediction):
+    gold_ids = gold_source_ids(case)
+    routing = (prediction.get("retrieval_details") or {}).get("video_routing") or {}
+    # Count sources actually routed, including expansion, even if retrieval later falls back.
+    scope = next(
+        (stage["video_ids"] for stage in reversed(routing.get("stages") or [])
+         if stage.get("video_ids") is not None),
+        routing.get("selected_video_ids"),
+    )
+    routed = None if scope is None else set(scope)
+    chunks = prediction.get("retrieved_chunks", prediction.get("sources"))
+    return {
+        "routed_sources": None if routed is None else len(routed),
+        "gold_sources_routed": None if routed is None else len(routed & gold_ids),
+        "routing_precision": (
+            _rate(len(routed & gold_ids), len(routed))
+            if routed is not None and case["answerable"] else None
+        ),
+        "non_gold_sources_routed": None if routed is None else len(routed - gold_ids),
+        "off_source_chunks": None if chunks is None else sum(
+            (chunk.get("video_id") or chunk.get("source_id")) not in gold_ids
+            for chunk in chunks
+        ),
+    }
+
+
 def score_case(case, row, judgment=None):
     """Return per-case counts; judged counts are None without a judgment."""
     prediction = row["prediction"]
@@ -312,6 +414,7 @@ def score_case(case, row, judgment=None):
     counts = {
         "case_id": case["case_id"],
         "language": case["language"],
+        "question_type": case.get("question_type", "untyped"),
         "status": prediction["status"],
         "answerable": case["answerable"],
         "claims": len(claims),
@@ -319,7 +422,18 @@ def score_case(case, row, judgment=None):
         "markers": len(markers),
         "resolved_markers": sum(i in resolved for i in markers),
         "facts": len(case["required_facts"]),
+        **_routing_counts(case, prediction),
     }
+    behavior = case.get("expected_behavior")
+    counts["non_gold_sources_routed_abstain"] = (
+        counts["non_gold_sources_routed"] if behavior == "abstain" else None
+    )
+    if behavior == "abstain":
+        counts["correct_abstention"] = (judgment or {}).get("behavior", {}).get("passed")
+    elif not case["answerable"]:
+        counts["correct_abstention"] = prediction["status"] != "answered"
+    if behavior == "correct_premise":
+        counts["correct_premise"] = (judgment or {}).get("behavior", {}).get("passed")
     if judgment is None:
         return counts
     decisions = judgment["claims"]
@@ -346,45 +460,60 @@ def score_case(case, row, judgment=None):
     }
 
 
+def metric_counts(row):
+    """Return per-question contributions to the pooled rates."""
+    status = row["status"] == "answered"
+    counts = {
+        "answered_rate": (int(status), 1),
+        "false_abstention_rate": (int(not status), 1) if row["answerable"] else (0, 0),
+        "marker_resolution_rate": (row["resolved_markers"], row["markers"]),
+        "cited_claim_rate": (row["cited_claims"], row["claims"]),
+        "routing_precision": (
+            (row["gold_sources_routed"] or 0, row["routed_sources"] or 0)
+            if row["answerable"] else (0, 0)
+        ),
+    }
+    for key in ("non_gold_sources_routed", "non_gold_sources_routed_abstain", "off_source_chunks"):
+        value = row[key]
+        counts[key] = (value, 1) if value is not None else (0, 0)
+    for key, metric in (
+        ("correct_abstention", "correct_abstention_rate"),
+        ("correct_premise", "premise_correction_rate"),
+    ):
+        value = row.get(key)
+        counts[metric] = (int(value), 1) if value is not None else (0, 0)
+    counts.update(dict.fromkeys((
+        "required_fact_recall", "claim_support_rate", "claim_partial_rate",
+        "claim_unsupported_rate", "claim_uncited_rate", "citation_precision",
+    )))
+    if "facts_conveyed" in row:
+        counts.update({
+            "required_fact_recall": (
+                (row["facts_conveyed"], row["facts"]) if row["answerable"] else (0, 0)
+            ),
+            "claim_support_rate": (row["supported_claims"], row["graded_claims"]),
+            "claim_partial_rate": (row["partial_claims"], row["graded_claims"]),
+            "claim_unsupported_rate": (row["unsupported_claims"], row["graded_claims"]),
+            "claim_uncited_rate": (row["uncited_claims"], row["graded_claims"]),
+            "citation_precision": (row["supporting_pairs"], row["cited_pairs"]),
+        })
+    return counts
+
+
 def aggregate(rows):
     """Pool per-case counts into answer-quality rates."""
-    total = lambda key: sum(row.get(key) or 0 for row in rows)  # noqa: E731
-    answerable = [row for row in rows if row["answerable"]]
-    unanswerable = [row for row in rows if not row["answerable"]]
-    judged = all("facts_conveyed" in row for row in rows) and bool(rows)
-    metrics = {
-        "cases": len(rows),
-        "answered_rate": _rate(
-            sum(row["status"] == "answered" for row in rows), len(rows)
-        ),
-        "false_abstention_rate": _rate(
-            sum(row["status"] != "answered" for row in answerable), len(answerable)
-        ),
-        "correct_abstention_rate": _rate(
-            sum(row["status"] != "answered" for row in unanswerable), len(unanswerable)
-        ),
-        "marker_resolution_rate": _rate(total("resolved_markers"), total("markers")),
-        "cited_claim_rate": _rate(total("cited_claims"), total("claims")),
-    }
-    if judged:
-        metrics.update({
-            "required_fact_recall": _rate(
-                sum(row["facts_conveyed"] for row in answerable),
-                sum(row["facts"] for row in answerable),
-            ),
-            "claim_support_rate": _rate(total("supported_claims"), total("graded_claims")),
-            "claim_partial_rate": _rate(total("partial_claims"), total("graded_claims")),
-            "claim_unsupported_rate": _rate(
-                total("unsupported_claims"), total("graded_claims")
-            ),
-            "claim_uncited_rate": _rate(total("uncited_claims"), total("graded_claims")),
-            "citation_precision": _rate(total("supporting_pairs"), total("cited_pairs")),
-        })
-    else:
-        metrics.update(dict.fromkeys((
-            "required_fact_recall", "claim_support_rate", "claim_partial_rate",
-            "claim_unsupported_rate", "claim_uncited_rate", "citation_precision",
-        )))
+    metrics = {"cases": len(rows)}
+    contributions = [metric_counts(row) for row in rows]
+    for key in METRIC_ORDER[1:]:
+        pairs = [entry[key] for entry in contributions]
+        denominator = 0
+        if None in pairs:
+            metrics[key] = None
+        else:
+            denominator = sum(pair[1] for pair in pairs)
+            metrics[key] = _rate(sum(pair[0] for pair in pairs), denominator)
+        if key in BEHAVIOR_SAMPLE_COUNTS:
+            metrics[BEHAVIOR_SAMPLE_COUNTS[key]] = denominator
     return metrics
 
 
@@ -400,6 +529,8 @@ def score(gold, predictions, judgments=None):
         groups[status] = [row for row in rows if row["status"] == status]
     for language in sorted({row["language"] for row in rows}):
         groups[f"language:{language}"] = [r for r in rows if r["language"] == language]
+    for kind in sorted({row["question_type"] for row in rows}):
+        groups[f"question_type:{kind}"] = [r for r in rows if r["question_type"] == kind]
     return {
         "schema": "answer-quality-report/v1",
         "prompt_version": PROMPT_VERSION if judgments is not None else None,
@@ -428,6 +559,13 @@ def audit_sample(judgments):
                 "case_id": case_id, "kind": "claim", "item_id": claim_id,
                 "question": payload["question"], "claim": claims[claim_id]["text"],
                 "evidence": claims[claim_id]["evidence"], **decision,
+            })
+        if "behavior" in row:
+            behavior = row["behavior"]
+            pool.append({
+                "case_id": case_id, "kind": "behavior", "item_id": "B1",
+                "expected_behavior": behavior["expected_behavior"],
+                **behavior["payload"], "decision": behavior["passed"],
             })
     sample = random.Random(AUDIT_SEED).sample(pool, min(AUDIT_SIZE, len(pool)))
     return [{"schema": "answer-quality-audit/v1", **item} for item in sample]

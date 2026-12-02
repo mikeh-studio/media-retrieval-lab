@@ -1,0 +1,96 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "cases",
+    "notes"
+  ],
+  "properties": {
+    "cases": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "question",
+          "required_facts",
+          "gold_spans",
+          "question_type",
+          "expected_behavior",
+          "checked_source_ids"
+        ],
+        "properties": {
+          "question": {
+            "type": "string"
+          },
+          "required_facts": {
+            "type": "array",
+            "maxItems": 12,
+            "items": {
+              "type": "string"
+            }
+          },
+          "gold_spans": {
+            "type": "array",
+            "maxItems": 24,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "source_id",
+                "start_line",
+                "end_line"
+              ],
+              "properties": {
+                "source_id": {
+                  "type": "string"
+                },
+                "start_line": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "end_line": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            }
+          },
+          "question_type": {
+            "type": "string",
+            "enum": [
+              "single_source",
+              "cross_source",
+              "comparison",
+              "speaker",
+              "temporal",
+              "vague_referent",
+              "cross_language",
+              "unanswerable",
+              "false_premise"
+            ]
+          },
+          "expected_behavior": {
+            "type": "string",
+            "enum": [
+              "answer",
+              "abstain",
+              "correct_premise"
+            ]
+          },
+          "checked_source_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    },
+    "notes": {
+      "type": "string"
+    }
+  }
+}

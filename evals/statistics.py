@@ -144,3 +144,34 @@ def bootstrap_paired_delta_ci(baseline, candidate, *, seed=0, samples=10000):
     return bootstrap_mean_ci(
         [right[key] - left[key] for key in sorted(left)], seed=seed, samples=samples
     )
+
+
+def bootstrap_question_delta_ci(question_ids, statistic, *, seed=0, samples=10000):
+    """Resample the same questions on both sides of a paired statistic.
+
+    The statistic takes a sequence of question IDs, with duplicates counting
+    multiple times, and returns a delta or None if its denominator is undefined.
+    """
+    ids = tuple(sorted(question_ids))
+    if not ids or len(set(ids)) != len(ids):
+        raise ValueError("question IDs must be nonempty and unique")
+    if type(seed) is not int or type(samples) is not int or samples < 1:
+        raise ValueError("seed must be an integer and samples a positive integer")
+    point = statistic(ids)
+    if point is None:
+        return {"mean": None, "lower": None, "upper": None, "n": 0, "valid_samples": 0}
+    rng = random.Random(seed)
+    estimates = []
+    for _ in range(samples):
+        sample = rng.choices(ids, k=len(ids))
+        value = statistic(sample)
+        if value is not None:
+            estimates.append(value)
+    estimates.sort()
+    return {
+        "mean": point,
+        "lower": _percentile(estimates, 0.025) if estimates else None,
+        "upper": _percentile(estimates, 0.975) if estimates else None,
+        "n": len(ids),
+        "valid_samples": len(estimates),
+    }
