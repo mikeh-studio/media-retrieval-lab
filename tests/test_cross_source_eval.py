@@ -66,6 +66,20 @@ def test_ask_scores_citations_with_p1_overlap_and_abstention(fixture):
     ]) == 0
 
 
+def test_ask_generation_forwards_evidence_options(fixture):
+    request = generate_ask_prediction(
+        fixture["qa"], lambda **kwargs: kwargs,
+        evidence_options={
+            "evidence_selection": "cross_encoder", "rerank_query_mode": "strip_names",
+            "rerank_max_per_source": 3,
+        },
+    )
+    assert request["video_routing"] == "multi_vector"
+    assert request["evidence_selection"] == "cross_encoder"
+    assert request["rerank_query_mode"] == "strip_names"
+    assert request["rerank_max_per_source"] == 3
+
+
 def _judge_decisions():
     return {
         "theme_matches": [{"id": "T1", "gold_id": "item_1"}],

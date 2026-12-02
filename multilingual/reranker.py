@@ -17,6 +17,7 @@ import time
 from typing import Callable, List, Optional, Sequence, Tuple
 
 DEFAULT_RERANKER_MODEL = "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1"
+DEFAULT_RERANKER_REVISION = "1427fd652930e4ba29e8149678df786c240d8825"
 RERANKER_MODEL_ENV = "YT_RAG_RERANKER_MODEL"
 DEFAULT_RERANK_CANDIDATES = 50
 LOAD_RETRY_COOLDOWN_SECONDS = 300.0
@@ -54,6 +55,8 @@ class CrossEncoderReranker:
         self,
         model_name: Optional[str] = None,
         score_fn: Optional[Callable[[Sequence[Tuple[str, str]]], List[float]]] = None,
+        *,
+        revision: Optional[str] = None,
     ):
         """Initialize the reranker.
 
@@ -63,12 +66,14 @@ class CrossEncoderReranker:
                 DEFAULT_RERANKER_MODEL.
             score_fn: Optional scorer taking (query, text) pairs and returning
                 one float per pair. Used by tests and offline fixtures.
+            revision: Optional pinned Hugging Face model commit.
         """
         self.model_name = (
             str(model_name or "").strip()
             or str(os.environ.get(RERANKER_MODEL_ENV) or "").strip()
             or DEFAULT_RERANKER_MODEL
         )
+        self.revision = revision
         self._score_fn = score_fn
         self._load_error: Optional[str] = None
         self._load_error_at: Optional[float] = None
@@ -100,7 +105,12 @@ class CrossEncoderReranker:
             try:
                 from sentence_transformers import CrossEncoder
 
-                model = CrossEncoder(self.model_name)
+                options = {}
+                if self.revision:
+                    options["revision"] = self.revision
+                if os.environ.get("HF_HUB_OFFLINE") == "1":
+                    options["local_files_only"] = True
+                model = CrossEncoder(self.model_name, **options)
                 self._score_fn = lambda pairs: [
                     float(score) for score in model.predict(list(pairs))
                 ]
@@ -141,6 +151,16 @@ class CrossEncoderReranker:
             reranking was skipped), 'applied', 'model', 'scored_count',
             and 'error'.
         """
+        limit = max(1, int(top_n))
+        return self._rerank([query] * min(limit, len(rows)), rows, replace_score=True)
+
+    def rerank_queries(self, queries: Sequence[str], rows: List[dict]) -> dict:
+        """Score each row against its own query, preserving retrieval scores."""
+        if len(queries) != len(rows):
+            raise ValueError("reranking requires one query per row")
+        return self._rerank(queries, rows, replace_score=False)
+
+    def _rerank(self, queries: Sequence[str], rows: List[dict], *, replace_score: bool) -> dict:
         outcome = {
             "rows": rows,
             "applied": False,
@@ -148,7 +168,7 @@ class CrossEncoderReranker:
             "scored_count": 0,
             "error": None,
         }
-        if not rows or not str(query or "").strip():
+        if not queries or any(not str(query or "").strip() for query in queries):
             return outcome
 
         score_fn = self._ensure_score_fn()
@@ -156,10 +176,12 @@ class CrossEncoderReranker:
             outcome["error"] = self._load_error
             return outcome
 
-        limit = max(1, int(top_n))
+        limit = len(queries)
         head = rows[:limit]
         tail = rows[limit:]
-        pairs = [(str(query), str(row.get("text") or "")) for row in head]
+        pairs = [
+            (str(query), str(row.get("text") or "")) for query, row in zip(queries, head)
+        ]
         try:
             raw_scores = [float(score) for score in score_fn(pairs)]
         except Exception as exc:
@@ -167,6 +189,9 @@ class CrossEncoderReranker:
             return outcome
         if len(raw_scores) != len(head):
             outcome["error"] = "reranker returned a mismatched score count"
+            return outcome
+        if not all(math.isfinite(score) for score in raw_scores):
+            outcome["error"] = "reranker returned a non-finite score"
             return outcome
 
         normalized_scores = self._normalize_scores(raw_scores)
@@ -176,7 +201,8 @@ class CrossEncoderReranker:
             item["pre_rerank_rank"] = int(row.get("rank") or 0) or None
             item["pre_rerank_score"] = row.get("score")
             item["rerank_score"] = float(rerank_score)
-            item["score"] = float(rerank_score)
+            if replace_score:
+                item["score"] = float(rerank_score)
             reranked.append(item)
 
         reranked.sort(

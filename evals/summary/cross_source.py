@@ -7,6 +7,7 @@ from evals.contracts import ContractError
 from evals.evidence_spans import normalize_gold_evidence, span_matches, validate_overlap_ratio
 from evals.summary.dataset import by_key, objects
 from evals.summary.judge import DATA_RULE, decode_judge_reply
+from local_preview.evidence_selection import EVIDENCE_OPTIONS
 
 
 JUDGE_TASK = """Match each predicted theme to the gold theme with the same substantive
@@ -20,7 +21,7 @@ absence. Return JSON with theme_matches (an array of {id, gold_id}) and stances
 exactly once. Use a JSON boolean for supported."""
 
 
-def generate_ask_prediction(case, answer_fn, *, provider=None, model=None):
+def generate_ask_prediction(case, answer_fn, *, provider=None, model=None, evidence_options=None):
     """Call an injected /v1/ask adapter with library-wide multi-vector routing."""
     request = {
         "question": case["question"],
@@ -31,6 +32,8 @@ def generate_ask_prediction(case, answer_fn, *, provider=None, model=None):
         request["provider"] = provider
     if model is not None:
         request["model"] = model
+    if evidence_options:
+        request.update({key: evidence_options[key] for key in EVIDENCE_OPTIONS if key in evidence_options})
     return answer_fn(**request)
 
 

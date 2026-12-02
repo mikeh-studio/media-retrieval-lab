@@ -1,4 +1,4 @@
-"""Run Ask against a local preview or saved predictions, then compare repeats."""
+"""Run Ask evaluations from generated or saved predictions, then compare repeats."""
 
 from datetime import datetime, timezone
 from http.client import HTTPConnection, HTTPException
@@ -137,7 +137,7 @@ def run_repeats(*, all_gold, gold, dataset_hash, config, out, paths, ask, llm):
                 row = saved[case_id] if saved is not None else {
                     "case_id": case_id, "label_id": case["id"],
                     "selected_source_ids": case["selected_source_ids"],
-                    "prediction": ask(case["question"]),
+                    "prediction": ask(case["question"], case["language"]),
                 }
                 validate_prediction(case, row)
                 predictions[case_id] = row
@@ -178,6 +178,14 @@ def _pooled_repeat_mean(runs, ids):
             if denominator:
                 rates.append(numerator / denominator)
     return mean(rates) if rates else None
+
+
+def _config_changes(baseline, candidate):
+    return {
+        key: {"baseline": baseline.get(key), "candidate": candidate.get(key)}
+        for key in sorted(baseline.keys() | candidate.keys())
+        if baseline.get(key) != candidate.get(key)
+    }
 
 
 def compare(baseline_path, candidate_path, *, seed, samples):
@@ -225,8 +233,13 @@ def compare(baseline_path, candidate_path, *, seed, samples):
                 status="skipped",
                 reason=f"No eligible observations in {' and '.join(unavailable)}",
             )
+    changes = _config_changes(baseline["config"], candidate["config"])
+    ask_change = changes.get("ask")
+    if ask_change and all(isinstance(settings, dict) for settings in ask_change.values()):
+        changes["ask"] = _config_changes(ask_change["baseline"], ask_change["candidate"])
     return {
         "schema": "ask-paired-comparison/v1", "dataset_sha256": baseline["dataset_sha256"],
         "split": split, "bootstrap_seed": seed, "bootstrap_samples": samples,
+        "config_differences": changes,
         "metrics": metrics,
     }
