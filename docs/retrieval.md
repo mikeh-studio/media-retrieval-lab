@@ -165,6 +165,47 @@ Routing details, selected video IDs, fallbacks, and latency are returned under
 `retrieval_details.video_routing`. Router quality is measured separately by the
 [video-routing evaluator](../evals/video_routing/README.md).
 
+### Cross-encoder evidence selection
+
+Set `"evidence_selection": "cross_encoder"` on a library-wide `/v1/ask` or
+`/v1/answer` request with `"video_routing": "multi_vector"`. Each language search
+contributes to one bounded pool. Each source gets a quota of the candidate budget
+divided by the number of routed sources, rounded up, with a minimum of three.
+The pool fills round-robin by each source's retrieval rank. Shortages leave
+slots for other sources, and the total stays within the candidate budget. The cross-encoder
+scores each chunk against the original or translated query for its language in a
+single batch. Ask keeps the highest-scoring chunks up to `k` (10 by default).
+Increasing `rerank_min_per_source` reserves slots in rounds across available sources.
+Use `rerank_max_per_source` to cap the selected chunks per source. The usual
+per-video diversity cap is bypassed, and feedback-tuning adjustments have no
+effect on the rerank order. A strict cap can return fewer than `k` chunks.
+
+`rerank_query_mode=strip_names` removes stored episode titles, show names and
+channel names from the scoring query only. Matching normalizes punctuation and
+Unicode. The original text is used if no name matches or if the remaining
+content has fewer than four characters or falls below 30% of the original.
+`raw` uses the language variant as written. The
+[development study](evaluation-development-study.md) measured sensitivity to
+source framing and the latency of cross-encoder scoring.
+
+`retrieval_details.evidence_selection` records the effective method, checkpoint,
+candidate counts per source, rerank scores, selected source IDs and latency.
+`untranslated_variant` marks when chunks were scored with the original query
+because a translation was missing. The evidence gate uses retrieval scores.
+Each `video_routing.stages[].evidence_selection` has its own trace. If scoring fails,
+Ask uses the language merge and records the error. The default `merge` path
+keeps its existing response format.
+
+Use `python -m evals.video_routing.replay --help` to measure top-ten labeled
+passage hits, off-source chunks and rerank p50/p95 for reviewed Ask questions
+and summary key points, using the labeled statement as the key-point query.
+It accepts saved translations from Ask prediction traces
+or JSONL rows with `query`, `language` and a `translations` language-to-text map.
+The report counts missing translations that use the original-query fallback.
+`python -m evals.summary.answer_runner predict --help` accepts the same selection
+options and generates predictions for the existing `judge` and `report` commands.
+Both runners copy the saved library to temporary storage before loading it.
+
 ## Grounded answers
 
 `/v1/ask` sends the retrieved evidence to the selected provider and requires

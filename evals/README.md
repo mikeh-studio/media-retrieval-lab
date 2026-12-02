@@ -189,6 +189,12 @@ or source hints. Use a fresh output directory for each configuration.
   --judge claude_cli --model sonnet --out evals/reports/ask-baseline
 ```
 
+Pass `--library data` to run Ask in-process against a temporary copy of the
+library. This mode requires explicit `--ask-provider`, `--ask-model` and
+`--top-k`. It accepts the same evidence-selection flags and cached
+`--translations` as `predict`. Every repeat and the aggregate record the
+effective Ask configuration, and `compare` lists the settings that differ.
+
 The draft command and live Ask runs use the specified providers. For offline
 scoring, pass `--predictions RUN1.jsonl RUN2.jsonl RUN3.jsonl` and omit
 `--judge` to score three independent exports without provider calls.

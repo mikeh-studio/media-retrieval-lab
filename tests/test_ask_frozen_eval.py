@@ -1,7 +1,9 @@
 """Exercise the frozen Ask workflow with synthetic data and mocked providers."""
 
+from contextlib import contextmanager
 from pathlib import Path
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -361,6 +363,100 @@ def test_repeats_keep_raw_outputs_and_pooled_routing_metrics(frozen, tmp_path, m
         assert result["repeat"] == number
         assert result["cases"][0]["routing_precision"] == (0 if number == 2 else 0.5)
         assert result["cases"][0]["non_gold_sources_routed"] == (1 if number == 2 else 2)
+
+
+def test_in_process_repeats_record_selection_and_compare_settings(frozen, tmp_path, monkeypatch):
+    manifest = frozen[0]
+    library_root = tmp_path / "source-data"
+    translations = tmp_path / "translations.jsonl"
+    translations.write_bytes(encode_rows([{
+        "query": "Question 1?", "language": "en", "translations": {"ja": "質問ですか？"},
+    }]))
+    calls = []
+    service = SimpleNamespace(
+        _canonical_video_language=lambda language, *, fallback: language or fallback,
+        _infer_query_language=lambda question: "en",
+        _video_ids_by_language=lambda language: {"en": ["a"], "ja": ["b"]},
+        query_translation_cache={},
+    )
+
+    def retrieve(question, *, k, language, provider, model, evidence_options, **settings):
+        assert (k, provider, model) == (10, "codex_cli", "gpt-6-luna")
+        assert settings["video_top_k"] == 5
+        calls.append((question, language, evidence_options))
+        if question == "Question 1?":
+            key = (question, "en", ("ja",), provider, model)
+            assert service.query_translation_cache[key] == {"ja": "質問ですか？"}
+        return {"retrieval": {
+            "retrieval_mode": "hybrid", "results": [],
+            "details": {"video_routing": {"stages": []}},
+        }}
+
+    service.retrieve_video_first = retrieve
+
+    def answer(question, rows, *, provider, model, retrieval_mode):
+        assert (provider, model, retrieval_mode) == ("codex_cli", "gpt-6-luna", "hybrid")
+        return mock_prediction(question)
+
+    def judge(*, provider, model, max_tokens, temperature, **prompts):
+        assert (provider, model) == ("claude_cli", "sonnet")
+        return mock_judge(**prompts)
+
+    service.ask_with_sources = answer
+    service._llm_text_response = judge
+
+    @contextmanager
+    def snapshot(args, options, *, offline):
+        assert args.library == library_root and offline is False
+        yield service, {"model": "cached-embedding"}
+
+    monkeypatch.setattr(answer_runner, "snapshot_service", snapshot)
+    monkeypatch.setattr(answer_runner, "local_ask", lambda *_: pytest.fail("Loopback called"))
+    common = (
+        "run", "--manifest", manifest, "--split", "dev", "--repeats", 2,
+        "--library", library_root, "--translations", translations, "--chunk-merge", "rrf",
+        "--ask-provider", "codex_cli", "--ask-model", "gpt-6-luna", "--top-k", 10,
+        "--video-top-k", 5, "--judge", "claude_cli", "--model", "sonnet",
+    )
+    candidate = tmp_path / "candidate"
+    invoke(
+        *common, "--out", candidate, "--evidence-selection", "cross_encoder",
+        "--rerank-query-mode", "strip_names", "--rerank-candidates", 42,
+        "--rerank-min-per-source", 1, "--rerank-max-per-source", 3,
+        "--reranker-model", "BAAI/bge-reranker-v2-m3", "--reranker-revision", "a" * 40,
+    )
+    assert [(question, language) for question, language, _ in calls] == [
+        ("Question 1?", "en"), ("Question 2?", "ja"), ("Question 3?", "en"),
+    ] * 2
+    config = read_json(candidate / "aggregate.json")["config"]
+    expected = {
+        "evidence_selection": "cross_encoder", "chunk_merge": "rrf",
+        "rerank_query_mode": "strip_names", "rerank_candidates": 42,
+        "rerank_min_per_source": 1, "rerank_max_per_source": 3,
+        "reranker_model": "BAAI/bge-reranker-v2-m3", "reranker_revision": "a" * 40,
+        "library": str(library_root), "translations_sha256": {
+            str(translations): file_sha256(translations),
+        },
+        "provider": "codex_cli", "model": "gpt-6-luna", "top_k": 10,
+    }
+    assert {key: config["ask"][key] for key in expected} == expected
+    assert config["judge"] == "claude_cli" and config["judge_model"] == "sonnet"
+    for number in (1, 2):
+        assert read_json(candidate / f"run-{number:03}" / "results.json")["config"] == config
+    assert all(options.rerank_candidates == 42 for _, _, options in calls)
+
+    baseline = tmp_path / "baseline"
+    invoke(*common, "--out", baseline, "--evidence-selection", "merge")
+    comparison = ask_repeats.compare(
+        baseline / "aggregate.json", candidate / "aggregate.json", seed=42, samples=10,
+    )
+    assert comparison["config_differences"]["ask"]["evidence_selection"] == {
+        "baseline": "merge", "candidate": "cross_encoder",
+    }
+    assert comparison["config_differences"]["ask"]["rerank_query_mode"] == {
+        "baseline": "raw", "candidate": "strip_names",
+    }
+    assert "top_k" not in comparison["config_differences"]["ask"]
 
 
 def test_unjudged_report_and_run_keep_legacy_abstention_and_answerable_routing(tmp_path):

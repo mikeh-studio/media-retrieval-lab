@@ -1,6 +1,7 @@
-"""Draft, freeze, run and compare reviewed Ask evaluations."""
+"""Draft, freeze, generate, judge and compare reviewed Ask evaluations."""
 
 import argparse
+from dataclasses import asdict
 from datetime import datetime, timezone
 from functools import partial
 import json
@@ -14,6 +15,7 @@ from evals.summary.answer_quality import (
     AUDIT_SEED,
     BEHAVIOR_SAMPLE_COUNTS,
     METRIC_ORDER,
+    STATUSES,
     audit_sample,
     judge_case,
     load_ask_predictions,
@@ -23,9 +25,19 @@ from evals.summary.answer_quality import (
 )
 from evals.summary.predictions import encode_rows, record_sha256
 from evals.summary.runner import JUDGES, PROVIDERS, _output_lock, _service
+from evals.video_routing.replay import (
+    add_retrieval_arguments,
+    check_output,
+    chunk_merge_mode,
+    load_translations,
+    retrieve_case,
+    selection_options,
+    snapshot_service,
+)
 from local_preview.cli_llm import CLI_LLM
 from local_preview.codex_runner import CodexRunnerError
 from local_preview.cross_source_labels import QUESTION_TYPES, SPLITS
+from local_preview.evidence_selection import EVIDENCE_OPTIONS
 from local_preview.label_drafts import LabelDraftError, LabelDraftService
 from local_preview.local_files import json_bytes, write_atomic
 
@@ -104,16 +116,27 @@ def _parser():
             command.add_argument("--judge", choices=JUDGES, default="none")
             command.add_argument("--model", help="Judge model override")
             command.add_argument("--port", type=int, default=8000)
-            command.add_argument("--ask-provider", choices=PROVIDERS, default="codex_cli")
+            command.add_argument("--ask-provider", choices=PROVIDERS,
+                                 help="Answer provider (required with --library, loopback default codex_cli)")
             command.add_argument("--ask-model")
             command.add_argument("--retrieval-mode", choices=("hybrid", "lexical", "dense"),
                                  default="hybrid")
             command.add_argument("--retrieval-profile", choices=("baseline_rrf", "optimized_v1"))
             command.add_argument("--video-routing", choices=("multi_vector", "none"),
                                  default="multi_vector")
-            command.add_argument("--top-k", type=int, default=8)
+            command.add_argument("--top-k", type=int,
+                                 help="Answer chunk limit (required with --library, loopback default 8)")
             command.add_argument("--video-top-k", type=int, default=3)
             command.add_argument("--agentic", action="store_true")
+            add_retrieval_arguments(command, require_library=False)
+
+    predict = commands.add_parser("predict")
+    predict.add_argument("--gold", type=Path, nargs="+", required=True,
+                         help="Finalized multi_source_qa JSONL files with sibling manifests")
+    predict.add_argument("--out", type=Path, required=True, help="Output JSONL file")
+    predict.add_argument("--provider", required=True)
+    predict.add_argument("--model")
+    add_retrieval_arguments(predict)
 
     frozen = commands.add_parser("freeze")
     frozen.add_argument("--gold", type=Path, nargs="+", required=True)
@@ -182,8 +205,9 @@ def _select_gold(args):
     return full_gold, gold, digest, split
 
 
-def _llm(args):
-    service = _service({})
+def _llm(args, *, service=None):
+    if service is None:
+        service = _service({})
 
     def llm(**prompts):
         return service._llm_text_response(
@@ -193,18 +217,100 @@ def _llm(args):
     return llm
 
 
+def _in_process_ask(
+    service, options, translations, question, language, *,
+    provider, model, top_k=10, video_routing="multi_vector", video_top_k=None,
+    agentic=False, **retrieval_settings,
+):
+    """Run the production retrieval and grounding methods without HTTP."""
+    from local_preview.local_api import answer_grounding_kwargs
+
+    if video_routing == "multi_vector":
+        if video_top_k is not None:
+            retrieval_settings["video_top_k"] = video_top_k
+        retrieval = retrieve_case(
+            service, {"question": question, "language": language}, options, translations,
+            offline=False, provider=provider, model=model, k=top_k, agentic=agentic,
+            **retrieval_settings,
+        )
+    elif agentic:
+        retrieval = service.retrieve_agentic(
+            question, k=top_k, language=language, **retrieval_settings,
+        )["retrieval"]
+    else:
+        retrieval = service.retrieve(question, k=top_k, language=language, **retrieval_settings)
+    answer = service.ask_with_sources(
+        question, retrieval["results"], retrieval_mode=retrieval["retrieval_mode"],
+        provider=provider, model=model, **answer_grounding_kwargs(retrieval),
+    )
+    return {
+        "ok": True, "question": question, "k": top_k,
+        "retrieval_mode": retrieval["retrieval_mode"],
+        "retrieval_details": retrieval["details"],
+        "result_count": len(retrieval["results"]),
+        **answer,
+    }
+
+
+def generate_predictions(service, gold, options, translations, *, provider, model):
+    """Produce saved Ask responses using the production grounding decision."""
+    for _, case in sorted(gold.items()):
+        prediction = _in_process_ask(
+            service, options, translations, case["question"], case["language"],
+            provider=provider, model=model,
+        )
+        if prediction.get("status") not in STATUSES:
+            raise ContractError(f"Ask generation failed for {case['id']}")
+        yield {
+            "label_id": case["id"],
+            "selected_source_ids": case["selected_source_ids"],
+            "selection": asdict(options),
+            "prediction": prediction,
+        }
+
+
+def _predict(args):
+    gold = load_qa_gold(args.gold)
+    check_output(args.out, args.library)
+    options = selection_options(args)
+    translations = load_translations(args.translations)
+    with snapshot_service(args, options, offline=False) as (service, embedding):
+        rows = list(generate_predictions(
+            service, gold, options, translations,
+            provider=args.provider.strip().lower(), model=args.model,
+        ))
+        for row in rows:
+            row["embedding"] = embedding
+    with _output_lock(args.out.parent):
+        check_output(args.out, args.library)
+        write_atomic(args.out, encode_rows(rows))
+
+
 def _run(args, all_gold, gold, digest, split):
     paths = args.predictions
     if args.repeats < 1 or (paths and len(paths) != args.repeats):
         raise ContractError("Provide one saved prediction file per repeat and a positive repeat count")
     if paths and len({path.resolve() for path in paths}) != len(paths):
         raise ContractError("Prediction files must be distinct for each repeat")
-    if not 1 <= args.port <= 65535 or not 1 <= args.top_k <= 12 or not 1 <= args.video_top_k <= 10:
+    if args.library and paths:
+        raise ContractError("--library and --predictions are mutually exclusive")
+    if not args.library and (
+        args.translations or args.chunk_merge or
+        any(getattr(args, key) is not None for key in EVIDENCE_OPTIONS)
+    ):
+        raise ContractError("Evidence selection and translation options on run require --library")
+    if args.library and (
+        args.ask_provider is None or not (args.ask_model or "").strip() or args.top_k is None
+    ):
+        raise ContractError("In-process Ask requires explicit --ask-provider, --ask-model and --top-k")
+    top_k = 8 if args.top_k is None else args.top_k
+    if not 1 <= args.port <= 65535 or not 1 <= top_k <= 12 or not 1 <= args.video_top_k <= 10:
         raise ContractError("Invalid port, top-k or video-top-k")
     ask_settings = {
-        "provider": args.ask_provider, "model": args.ask_model,
+        "provider": args.ask_provider or "codex_cli",
+        "model": args.ask_model.strip() if args.library else args.ask_model,
         "retrieval_mode": args.retrieval_mode, "retrieval_profile": args.retrieval_profile,
-        "video_routing": args.video_routing, "top_k": args.top_k, "video_top_k": args.video_top_k,
+        "video_routing": args.video_routing, "top_k": top_k, "video_top_k": args.video_top_k,
         "agentic": args.agentic, "reranker": "none",
     }
     config = {
@@ -213,17 +319,41 @@ def _run(args, all_gold, gold, digest, split):
         "ask": None if paths else {"port": args.port, **ask_settings},
         "saved_prediction_sha256": [file_sha256(path) for path in paths or []],
     }
-    run_repeats(
+    repeat = partial(
+        run_repeats,
         all_gold=all_gold, gold=gold, dataset_hash=digest, config=config, out=args.out, paths=paths,
-        ask=partial(local_ask, args.port, ask_settings),
-        llm=_llm(args) if args.judge != "none" else None,
     )
+    if args.library is None:
+        repeat(
+            ask=lambda question, _language: local_ask(args.port, ask_settings, question),
+            llm=_llm(args) if args.judge != "none" else None,
+        )
+        return
+
+    check_output(args.out / "aggregate.json", args.library)
+    options = selection_options(args)
+    if options.evidence_selection == "cross_encoder" and args.video_routing != "multi_vector":
+        raise ContractError("cross_encoder evidence selection requires --video-routing multi_vector")
+    translations = load_translations(args.translations)
+    with snapshot_service(args, options, offline=False) as (service, embedding):
+        config["ask"] = {
+            **ask_settings, **asdict(options), "chunk_merge": chunk_merge_mode(args),
+            "library": str(args.library.resolve()), "embedding": embedding,
+            "translations_sha256": {str(path): file_sha256(path) for path in args.translations},
+        }
+        repeat(
+            ask=partial(_in_process_ask, service, options, translations, **ask_settings),
+            llm=_llm(args, service=service) if args.judge != "none" else None,
+        )
 
 
 def main(argv=None):
     parser = _parser()
     args = parser.parse_args(argv)
     try:
+        if args.command == "predict":
+            _predict(args)
+            return
         if args.command == "draft":
             _draft(args)
             return

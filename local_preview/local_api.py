@@ -65,6 +65,11 @@ from local_preview.collection_summary import (  # noqa: E402
 from local_preview.feeds import preview_feed  # noqa: E402
 from local_preview.key_areas import KeyAreasGenerationError, cached_key_areas  # noqa: E402
 from local_preview.digest import DigestNotFound, DigestService  # noqa: E402
+from local_preview.evidence_selection import (  # noqa: E402
+    EvidenceSelection,
+    name_pattern,
+    select_evidence,
+)
 from local_preview.novelty import NoveltyError  # noqa: E402
 from local_preview.lexical_index import LexicalIndex  # noqa: E402
 from local_preview.query_variant_routing import route_query_variants  # noqa: E402
@@ -730,7 +735,7 @@ class LocalVideoOCRJob:
 
 
 class LocalRAGService:
-    def __init__(self, *, engine=None):
+    def __init__(self, *, engine=None, data_dir=None):
         self.lock = threading.Lock()
         self.library_write_lock = threading.RLock()
         self._audio_ingest = None
@@ -755,8 +760,9 @@ class LocalRAGService:
         self.feedback_lock = threading.Lock()
         self.video_router_lock = threading.Lock()
         self.video_router = None
-        self.runtime_data_dir = ROOT_DIR / "data" / "runtime"
-        self.cache_data_dir = ROOT_DIR / "data" / "cache"
+        data_dir = ROOT_DIR / "data" if data_dir is None else Path(data_dir)
+        self.runtime_data_dir = data_dir / "runtime"
+        self.cache_data_dir = data_dir / "cache"
         self.summary_cache_dir = self.cache_data_dir / "summaries"
         self.study_section_cache_dir = self.cache_data_dir / "study_sections"
         self.legacy_data_dir = Path(__file__).resolve().parent / "data"
@@ -3010,6 +3016,16 @@ class LocalRAGService:
                     self._reranker = reranker
         return reranker
 
+    def _get_evidence_reranker(self, options: EvidenceSelection) -> CrossEncoderReranker:
+        spec = (options.reranker_model, options.reranker_revision)
+        with _RERANKER_INIT_LOCK:
+            # Keep a single Ask model resident even when requests vary the checkpoint.
+            current = getattr(self, "_evidence_reranker", None)
+            if current is None or current[0] != spec:
+                current = (spec, CrossEncoderReranker(spec[0], revision=spec[1]))
+                self._evidence_reranker = current
+        return current[1]
+
     @staticmethod
     def _default_hybrid_profile() -> str:
         configured = os.getenv(HYBRID_PROFILE_ENV, HYBRID_BASELINE_PROFILE)
@@ -3235,6 +3251,7 @@ class LocalRAGService:
         retrieval_profile: Optional[str] = None,
         reranker: Optional[str] = None,
         feedback_tuning: Optional[bool] = None,
+        evidence_options: Optional[EvidenceSelection] = None,
     ) -> dict:
         """Retrieve ranked chunks with per-stage diagnostics and optional feedback tuning."""
         started = time.perf_counter()
@@ -3313,7 +3330,9 @@ class LocalRAGService:
         )
         candidate_k = max(30, top_k * 8)
         if total_chunks > 0:
-            candidate_k = min(candidate_k, total_chunks)
+            # Inspect the scoped ranking before taking the bounded scoring pool.
+            # Cutting it here could hide every chunk from a lower-ranked source.
+            candidate_k = total_chunks if evidence_options else min(candidate_k, total_chunks)
 
         dense_results: List[dict] = []
         lexical_results: List[dict] = []
@@ -3441,6 +3460,7 @@ class LocalRAGService:
             "retrieval_mode": mode,
             "details": details,
             "results": results,
+            **({"_evidence_candidates": candidate_rows} if evidence_options else {}),
         }
 
     def _rewrite_query_for_retrieval(
@@ -3493,13 +3513,16 @@ class LocalRAGService:
         retrieval_profile: Optional[str] = None,
         reranker: Optional[str] = None,
         feedback_tuning: Optional[bool] = None,
+        evidence_options: Optional[EvidenceSelection] = None,
     ) -> dict:
         """Use semantic, keyword, and transcript-context tools for retrieval."""
         answer_language = self._infer_query_language(question)
         tools = self._get_transcript_retrieval_tools()
-        tuning_options = (
+        retrieve_options = (
             {} if feedback_tuning is None else {"feedback_tuning": feedback_tuning}
         )
+        if evidence_options:
+            retrieve_options["evidence_options"] = evidence_options
 
         def semantic_search_fn(*, query: str, k: int) -> dict:
             return tools.semantic_search(
@@ -3510,7 +3533,7 @@ class LocalRAGService:
                 video_ids=video_ids,
                 retrieval_profile=retrieval_profile,
                 reranker=reranker,
-                **tuning_options,
+                **retrieve_options,
             )
 
         def keyword_search_fn(*, query: str, k: int) -> dict:
@@ -3522,7 +3545,7 @@ class LocalRAGService:
                 video_ids=video_ids,
                 retrieval_profile=retrieval_profile,
                 reranker=reranker,
-                **tuning_options,
+                **retrieve_options,
             )
 
         def assess_fn(*, rows: List[dict], retrieval_mode: str) -> dict:
@@ -3581,6 +3604,7 @@ class LocalRAGService:
         agentic: bool = False,
         provider: str = DEFAULT_ASK_PROVIDER,
         model: Optional[str] = None,
+        evidence_options: Optional[EvidenceSelection] = None,
     ) -> dict:
         """Route across videos first, then retrieve chunks inside the shortlist."""
         video_top_k = max(
@@ -3605,6 +3629,24 @@ class LocalRAGService:
             variant["language"]: variant for variant in expansion["variants"]
         }
         original_variant = expansion["variants"][0]
+        cross_encoder = (
+            evidence_options is not None
+            and evidence_options.evidence_selection == "cross_encoder"
+        )
+        candidate_options = (
+            {"evidence_options": evidence_options, "feedback_tuning": False}
+            if cross_encoder else {}
+        )
+        untranslated_languages = (
+            {variant["language"] for variant in expansion["variants"]
+             if variant["kind"] == "untranslated_fallback"}
+            if cross_encoder else set()
+        )
+        pattern = (
+            name_pattern(self.engine.library.videos)
+            if cross_encoder and evidence_options.rerank_query_mode == "strip_names"
+            else None
+        )
 
         chunk_merge = (
             os.environ.get(MULTILINGUAL_CHUNK_MERGE_ENV, "").strip().lower()
@@ -3835,7 +3877,7 @@ class LocalRAGService:
                 if route and route.get("fusion") in POOL_GAP_FUSIONS
                 else {}
             )
-            if scope_ids is None and len(expansion["variants"]) == 1:
+            if scope_ids is None and len(expansion["variants"]) == 1 and not cross_encoder:
                 grouped_scopes = [
                     (
                         original_variant["language"],
@@ -3876,6 +3918,7 @@ class LocalRAGService:
             scope_checks = []
             scope_terms = []
             scope_strengths = []
+            candidate_scopes = []
             for (
                 retrieval_language,
                 scoped_query,
@@ -3890,7 +3933,8 @@ class LocalRAGService:
                         retrieval_mode=retrieval_mode,
                         retrieval_profile=retrieval_profile,
                         video_ids=grouped_ids,
-                        reranker=reranker,
+                        reranker="none" if cross_encoder else reranker,
+                        **candidate_options,
                     )
                     scoped_retrieval = outcome["retrieval"]
                     agentic_outcomes.append(outcome)
@@ -3918,7 +3962,8 @@ class LocalRAGService:
                         retrieval_mode=retrieval_mode,
                         retrieval_profile=retrieval_profile,
                         video_ids=grouped_ids,
-                        reranker=reranker,
+                        reranker="none" if cross_encoder else reranker,
+                        **candidate_options,
                     )
                     assessment = assess_grounded_answer_evidence(
                         question=scoped_query,
@@ -3951,6 +3996,23 @@ class LocalRAGService:
                         )
 
                 scope_checks.append((scoped_sufficient, reassess))
+                if cross_encoder:
+                    candidates = scoped_retrieval.pop("_evidence_candidates", [])
+                    # Agentic retrieval may expand a candidate with transcript context.
+                    if agentic:
+                        contexts = {
+                            self._chunk_identity(row): row
+                            for row in scoped_retrieval.get("results") or []
+                            if "context_segments" in row
+                        }
+                        candidates = [
+                            {**contexts[key], "rank": row["rank"], "score": row["score"]}
+                            if (key := self._chunk_identity(row)) in contexts else row
+                            for row in candidates
+                        ]
+                    candidate_scopes.append([
+                        (row, scoped_query, retrieval_language) for row in candidates
+                    ])
                 # The terms ``reassess`` judges this scope on, for the pooled check.
                 scope_terms.append(
                     {
@@ -3996,7 +4058,7 @@ class LocalRAGService:
                     }
                 )
 
-            def decide(merged):
+            def decide(merged, *, selected=False):
                 """Decide once on the chunks a merge kept.
 
                 Each scope's kept chunks are rechecked on its own terms, at their
@@ -4006,13 +4068,15 @@ class LocalRAGService:
                 Ask reuses this decision for the same chunks.
                 """
                 kept = {self._chunk_identity(row) for row in merged.get("results") or []}
+                row_sets = (
+                    [sorted((row for row, _, _ in scope), key=lambda row: row["rank"])
+                     for scope in candidate_scopes]
+                    if selected
+                    else [scoped.get("results") or [] for scoped in retrievals]
+                )
                 kept_by_scope = [
-                    [
-                        row
-                        for row in scoped.get("results") or []
-                        if self._chunk_identity(row) in kept
-                    ]
-                    for scoped in retrievals
+                    [row for row in rows if self._chunk_identity(row) in kept]
+                    for rows in row_sets
                 ]
                 candidates = [
                     (stage["language"], check(rows))
@@ -4053,12 +4117,35 @@ class LocalRAGService:
                 strengths=scope_strengths,
             )
             retrieval.pop("_query_language", None)
+            selection_trace = None
+            rerank_applied = False
+            if cross_encoder:
+                selected_rows, selection_trace = select_evidence(
+                    candidate_scopes,
+                    source_ids=all_video_ids if scope_ids is None else scope_ids,
+                    options=evidence_options,
+                    k=k,
+                    reranker=self._get_evidence_reranker(evidence_options),
+                    chunk_identity=self._chunk_identity,
+                    pattern=pattern,
+                    untranslated_languages=untranslated_languages,
+                )
+                rerank_applied = selection_trace["effective_mode"] == "cross_encoder"
+                if rerank_applied:
+                    retrieval = {**retrieval, "results": selected_rows}
+                    fusion = retrieval.get("details", {}).get("multilingual_retrieval")
+                    if fusion is not None:
+                        fusion.update(fusion="cross_encoder", trailing_languages=[])
             sufficient_before_merge = any(passed for passed, _ in scope_checks)
             sufficient = sufficient_before_merge
             sufficient_by_pooling = False
             retained_evidence = None
             gate_lifted = False
-            if len(retrievals) == 1:
+            if rerank_applied:
+                sufficient, sufficient_by_pooling, retained_evidence = decide(
+                    retrieval, selected=True
+                )
+            elif len(retrievals) == 1:
                 # One scope: its own check is the decision, in its effective
                 # mode; Ask reuses it for the same chunks.
                 retained_evidence = (
@@ -4066,7 +4153,7 @@ class LocalRAGService:
                     if agentic
                     else deterministic_assessments[0]
                 )
-            if len(retrievals) > 1:
+            else:
                 sufficient, sufficient_by_pooling, retained_evidence = decide(retrieval)
                 gated = (
                     (retrieval.get("details") or {}).get("multilingual_retrieval") or {}
@@ -4093,6 +4180,14 @@ class LocalRAGService:
             if agentic:
                 if len(agentic_outcomes) == 1:
                     final_outcome = agentic_outcomes[0]
+                    if rerank_applied:
+                        final_outcome = {
+                            **final_outcome,
+                            "retrieval": retrieval,
+                            "rows": retrieval["results"],
+                            "assessment": retained_evidence,
+                            "sufficient": sufficient,
+                        }
                 else:
                     flattened_attempts = []
                     language_outcomes = []
@@ -4163,6 +4258,16 @@ class LocalRAGService:
                         "sufficient": sufficient,
                         "language_outcomes": agentic_outcomes,
                     }
+            if selection_trace is not None:
+                selection_trace["selected"] = [
+                    {
+                        "chunk_id": self._chunk_identity(row),
+                        "video_id": row["video_id"],
+                        "rank": row["rank"],
+                        "rerank_score": row.get("rerank_score"),
+                    }
+                    for row in retrieval["results"]
+                ]
             routing_stages.append(
                 {
                     "scope": scope_label,
@@ -4173,6 +4278,7 @@ class LocalRAGService:
                     "sufficient_by_pooling": sufficient_by_pooling,
                     "pool_gap_lifted": gate_lifted,
                     "language_stages": language_stages,
+                    **({"evidence_selection": selection_trace} if cross_encoder else {}),
                     **(
                         {
                             "evidence": retained_evidence,
@@ -4283,10 +4389,18 @@ class LocalRAGService:
             routing_details["expanded_latency_ms"] = expanded_route.get("latency_ms")
         retrieval_details = retrieval.setdefault("details", {})
         retrieval_details["video_routing"] = routing_details
+        if cross_encoder:
+            traces = [stage["evidence_selection"] for stage in routing_stages]
+            retrieval_details["evidence_selection"] = {
+                **traces[-1],
+                "total_latency_ms": round(sum(trace["latency_ms"] for trace in traces), 3),
+                "untranslated_variant": any(trace["untranslated_variant"] for trace in traces),
+            }
         final_language_stages = routing_stages[-1].get("language_stages") or []
         grounding_language = None
         grounding_scopes = None
-        if len(final_language_stages) == 1:
+        final_rerank_applied = cross_encoder and traces[-1]["effective_mode"] == "cross_encoder"
+        if len(final_language_stages) == 1 and not final_rerank_applied:
             grounding_language = final_language_stages[0]["language"]
         elif final_language_stages:
             # The merge can keep chunks from one language only, for example when
@@ -10062,6 +10176,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                     default=_env_flag(AGENTIC_RETRIEVAL_ENV),
                 )
                 if use_video_routing:
+                    evidence_options = EvidenceSelection.resolve(body)
                     video_top_k = max(
                         1,
                         min(
@@ -10085,6 +10200,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                         agentic=agentic,
                         provider=provider,
                         model=model_override,
+                        evidence_options=evidence_options,
                     )
                     retrieval = routed_outcome["retrieval"]
                 elif agentic:
