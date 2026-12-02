@@ -360,7 +360,7 @@ class LabelDraftService:
             "min_sources": 0, "max_sources": 0,
         }]
 
-    def _source(self, source_id, *, audio_language=None):
+    def _source(self, source_id, *, audio_language=None, include_language=False):
         source = self.source_getter(source_id)
         if not isinstance(source, dict):
             raise LabelDraftError("SOURCE_NOT_FOUND", "Source was not found.", 404)
@@ -385,6 +385,10 @@ class LabelDraftService:
             "duration": duration,
             "source_fingerprint": fingerprint_lines(lines),
         }
+        if include_language:
+            language = source.get("language")
+            if isinstance(language, str) and language.strip():
+                metadata["language"] = language.strip().lower().split("-")[0]
         if audio_language is not None:
             try:
                 audio = audio_labels.source_details(source_id, source, audio_language)
@@ -397,14 +401,36 @@ class LabelDraftService:
                 metadata["duration"] = max(metadata["duration"], episode_duration)
         return metadata, lines
 
-    def start_job(self, task, source_ids, language, seed=None):
+    def start_job(self, task, source_ids, language, seed=None, *, question_mix=None,
+                  drafter=None, model=None):
         """Reserve the single worker slot and start a background draft job."""
         spec = TASKS.get(task) if isinstance(task, str) else None
         if spec is None or task == "digest_novelty":
             raise LabelDraftError("INVALID_TASK", "Choose a supported label task.")
+        min_sources = spec.min_sources
+        options = {}
+        if question_mix is not None:
+            try:
+                if task != "multi_source_qa":
+                    raise ValueError("Question types are only supported for multi_source_qa.")
+                question_mix = cross_source_labels.validate_question_mix(question_mix)
+            except ValueError as exc:
+                raise LabelDraftError("INVALID_QUESTION_MIX", str(exc)) from exc
+            if not {"cross_source", "cross_language"}.intersection(question_mix):
+                min_sources = 1
+            options["question_mix"] = question_mix
+        if drafter is not None or model is not None:
+            if spec.schema is None or drafter not in ("codex_cli", "claude_cli"):
+                raise LabelDraftError("INVALID_DRAFTER", "Choose codex_cli or claude_cli.")
+            if model is not None and (
+                not isinstance(model, str)
+                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", model)
+            ):
+                raise LabelDraftError("INVALID_DRAFTER", "Provide a valid CLI model ID.")
+            options.update(drafter=drafter, model=model)
         if (
             not isinstance(source_ids, list)
-            or not spec.min_sources <= len(source_ids) <= spec.max_sources
+            or not min_sources <= len(source_ids) <= spec.max_sources
             or not all(isinstance(value, str) and value.strip() for value in source_ids)
             or len(set(source_ids)) != len(source_ids)
         ):
@@ -422,7 +448,7 @@ class LabelDraftService:
                 seed = audio_labels.DEFAULT_SEED
             if type(seed) is not int or not 0 <= seed < 2**32:
                 raise LabelDraftError("INVALID_SEED", "Seed must be an unsigned 32-bit integer.")
-        return self._start_job(task, spec, source_ids, language, seed)
+        return self._start_job(task, spec, source_ids, language, seed, options=options)
 
     def start_digest_job(self, digest_id):
         """Draft judgments from a saved digest without generating new predictions."""
@@ -442,7 +468,7 @@ class LabelDraftService:
             "digest_novelty", TASKS["digest_novelty"], source_ids, digest["language"], digest=digest,
         )
 
-    def _start_job(self, task, spec, source_ids, language, seed=None, digest=None):
+    def _start_job(self, task, spec, source_ids, language, seed=None, digest=None, options=None):
         with self._lock:
             if self._active_job is not None:
                 raise LabelDraftError(
@@ -468,6 +494,7 @@ class LabelDraftService:
                 "completed_at": None,
                 **({"seed": seed} if task in audio_labels.TASK_NAMES else {}),
                 **({"digest_id": digest["digest_id"]} if digest is not None else {}),
+                **(options or {}),
             }
             self._jobs[job_id] = job
             self._active_job = job_id
@@ -502,6 +529,7 @@ class LabelDraftService:
             for source_id in job["source_ids"]:
                 metadata, lines = self._source(
                     source_id, audio_language=job["language"] if audio_task else None,
+                    include_language=bool(job.get("question_mix")),
                 )
                 if not audio_task and digest is None:
                     metadata["sample"] = _sample_lines(lines, budget)
@@ -584,23 +612,41 @@ class LabelDraftService:
     def _model_labels(self, job, spec, sources):
         configured_provider = (os.environ.get("YT_RAG_LABEL_DRAFTER") or "").strip()
         # Sections and cross-source tasks default to Codex; an explicit setting applies to every task.
-        provider = configured_provider or (
+        provider = job.get("drafter") or configured_provider or (
             "codex_cli"
             if job["task"] == "sections" or spec.min_sources > 1
             else "claude_cli"
         )
         if provider not in ("codex_cli", "claude_cli"):
             raise LabelDraftError("INVALID_DRAFTER", "Choose codex_cli or claude_cli.")
-        model = (
+        model = job.get("model") or (
             os.environ.get("YT_RAG_LABEL_DRAFTER_MODEL")
             if configured_provider in ("", provider)
             else None
         ) or ("opus" if provider == "claude_cli" else None)
+        mix = job.get("question_mix")
+        schema = spec.schema
+        if mix is not None:
+            schema = "label_typed_qa.schema.json"
+            if cross_source_labels.TYPE_BEHAVIORS.keys() & mix.keys() and any(
+                source["sample"] != source["lines"] for source in sources
+            ):
+                # Uneven selections can fit even when equal per-source sampling omitted lines.
+                if sum(len(format_lines(source["lines"])) for source in sources) > MAX_CONTEXT_CHARS:
+                    raise LabelDraftError(
+                        "TRANSCRIPT_BUDGET_EXCEEDED",
+                        "Choose fewer or shorter sources so negative cases can check full transcripts.",
+                    )
+                for source in sources:
+                    source["sample"] = source["lines"]
+            prompt = cross_source_labels.qa_prompt(sources, job["language"], mix)
+        else:
+            prompt = spec.prompt(sources, job["language"])
         response = self.drafter(
             provider=provider, model=model,
             system_prompt="Draft evidence labels in the supplied JSON schema.",
-            user_message=spec.prompt(sources, job["language"]),
-            schema_path=self.schema_dir / spec.schema,
+            user_message=prompt,
+            schema_path=self.schema_dir / schema,
         )
         try:
             generated = json.loads(response["text"])
@@ -609,16 +655,20 @@ class LabelDraftService:
                 "INVALID_DRAFTER_OUTPUT", "The drafter returned invalid JSON.", 502
             ) from exc
         try:
-            items, notes = spec.canonicalize(generated, sources)
+            items, notes = (
+                spec.canonicalize(generated, sources) if mix is None
+                else cross_source_labels.canonical_qa(generated, sources, mix)
+            )
         except ValueError as exc:
             raise LabelDraftError("INVALID_DRAFTER_OUTPUT", str(exc), 502) from exc
         return items, notes, {
             "drafter": response["provider"],
-            "model_override": response["model"],
+            "model_override": job.get("model") or response["model"],
             "provider": response["provider"],
             "model": response["model"],
             "cli_version": response.get("cli_version"),
             "system_under_test_used": False,
+            **({"question_mix": mix} if mix is not None else {}),
         }
 
     def import_judge_audit(self, rows):
@@ -764,6 +814,7 @@ class LabelDraftService:
         if TASKS[draft["task"]].min_sources > 1:
             sources = {source["source_id"]: source for source in draft["sources"]}
             spans = effective.get("gold_spans")
+            checked = effective.get("checked_source_ids") or []
             if spans is None:
                 budget = MAX_CONTEXT_CHARS // len(sources)
                 groups = [
@@ -785,6 +836,10 @@ class LabelDraftService:
                     )
                     for span in spans
                 ]
+                groups.extend(
+                    {"source_id": source_id, "lines": self._checked_lines(sources[source_id])}
+                    for source_id in checked
+                )
             return {"item_id": item_id, "groups": groups}
         source = next(
             source
