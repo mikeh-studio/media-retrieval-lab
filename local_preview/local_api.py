@@ -194,12 +194,35 @@ DEFAULT_MULTILINGUAL_CHUNK_MERGE = "rrf"
 # Rank merge gives every language search an equal share of the k chunks, even one
 # whose sources only reached the shortlist as near ties. A language whose best
 # routed source scores more than this below the best language's (on the routing's
-# pool-relative score) is ranked after the others. "off" keeps equal shares.
+# pool-relative score) is ranked after the others. Off by default: at 0.02 the
+# trailing language lost every slot in 18 of 32 bilingual dev questions, and
+# cross-language gold passages retrieved fell from 7 of 10 to 4 of 10.
 MULTILINGUAL_POOL_GAP_ENV = "YT_RAG_MULTILINGUAL_POOL_GAP"
-DEFAULT_MULTILINGUAL_POOL_GAP = 0.02
+DEFAULT_MULTILINGUAL_POOL_GAP: Optional[float] = None
 # The gap is in relevance units, so it only applies to routing scores that shift
 # relevance by a baseline; z-scored pools are left level.
 POOL_GAP_FUSIONS = ("language_pool_percentile", "language_pool_median")
+
+
+def multilingual_pool_gap(environ=None) -> Optional[float]:
+    """Return the configured pool gap, or None when languages stay level."""
+    setting = (os.environ if environ is None else environ).get(
+        MULTILINGUAL_POOL_GAP_ENV, ""
+    ).strip().lower()
+    if setting in ("off", "none"):
+        return None
+    if not setting:
+        return DEFAULT_MULTILINGUAL_POOL_GAP
+    try:
+        pool_gap = float(setting)
+    except ValueError:
+        pool_gap = math.nan
+    if not math.isfinite(pool_gap) or pool_gap < 0:
+        raise ValueError(
+            "Multilingual pool gap must be a finite, non-negative number "
+            f"(or off): {setting!r}"
+        )
+    return pool_gap
 HYBRID_OPTIMIZED_WEIGHTS = {
     "dense": 0.475,
     "lexical": 0.475,
@@ -3654,20 +3677,7 @@ class LocalRAGService:
         )
         if chunk_merge not in MULTILINGUAL_CHUNK_MERGES:
             raise ValueError(f"Unknown multilingual chunk merge: {chunk_merge!r}")
-        pool_gap_setting = (
-            os.environ.get(MULTILINGUAL_POOL_GAP_ENV, "").strip().lower()
-        )
-        if pool_gap_setting in ("off", "none"):
-            pool_gap = None
-        elif pool_gap_setting:
-            pool_gap = float(pool_gap_setting)
-            if not math.isfinite(pool_gap) or pool_gap < 0:
-                raise ValueError(
-                    "Multilingual pool gap must be a finite, non-negative number "
-                    f"(or off): {pool_gap_setting!r}"
-                )
-        else:
-            pool_gap = DEFAULT_MULTILINGUAL_POOL_GAP
+        pool_gap = multilingual_pool_gap()
 
         def weak_scopes(strengths, preferred):
             """Flag language scopes whose routed sources trail the best scope's.

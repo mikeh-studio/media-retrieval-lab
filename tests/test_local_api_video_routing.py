@@ -991,10 +991,14 @@ def _pool_route(en_score, ja_score, fusion="language_pool_percentile"):
     }
 
 
-def _pool_gap_service(monkeypatch, passed=("en", "ja")):
+def _pool_gap_service(monkeypatch, passed=("en", "ja"), gap="0.02"):
+    """A service with the pool gap opted in (it is off by default)."""
     service = _multilingual_service()
     monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
-    monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+    if gap is None:
+        monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+    else:
+        monkeypatch.setenv(local_api.MULTILINGUAL_POOL_GAP_ENV, gap)
     monkeypatch.setattr(
         local_api, "assess_grounded_answer_evidence",
         lambda **kwargs: {
@@ -1035,6 +1039,18 @@ def test_rank_merge_ranks_a_trailing_language_pool_last(monkeypatch):
     assert stage["sufficient"] is True
     assert [part["pool_strength"] for part in stage["language_stages"]] == [
         pytest.approx(0.045), pytest.approx(0.013)]
+
+
+def test_pool_gap_is_off_by_default(monkeypatch):
+    """Without a setting, a trailing language keeps its equal share of the chunks."""
+    service = _pool_gap_service(monkeypatch, gap=None)
+    service._route_query_variants = _pool_route(0.045, 0.013)
+    result = service.retrieve_video_first("starter timing", k=4, video_top_k=2, agentic=False)
+    assert sorted(_languages(result)) == ["en", "en", "ja", "ja"]
+    assert result["retrieval"]["details"]["multilingual_retrieval"]["trailing_languages"] == []
+    assert local_api.multilingual_pool_gap({}) is None
+    assert local_api.multilingual_pool_gap({local_api.MULTILINGUAL_POOL_GAP_ENV: "0.02"}) == 0.02
+    assert local_api.multilingual_pool_gap({local_api.MULTILINGUAL_POOL_GAP_ENV: "OFF"}) is None
 
 
 def test_rank_merge_keeps_close_language_pools_level(monkeypatch):
@@ -1454,7 +1470,7 @@ def test_mixed_merge_checks_each_language_against_its_own_question(monkeypatch):
     check passes on the Japanese chunks with the Japanese question, as routing did."""
     service = _multilingual_service()
     monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
-    monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+    monkeypatch.setenv(local_api.MULTILINGUAL_POOL_GAP_ENV, "0.02")
     checks = []
 
     def assess(**kwargs):
@@ -2007,7 +2023,7 @@ def test_pool_exactly_at_the_gap_stays_level(monkeypatch, strengths, expected):
 
 def _gate_lift_setup(monkeypatch, service):
     monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
-    monkeypatch.delenv(local_api.MULTILINGUAL_POOL_GAP_ENV, raising=False)
+    monkeypatch.setenv(local_api.MULTILINGUAL_POOL_GAP_ENV, "0.02")
     monkeypatch.setattr(
         local_api, "assess_grounded_answer_evidence",
         lambda **kwargs: {"sufficient": False, "reason_code": "fixture", "warnings": [],

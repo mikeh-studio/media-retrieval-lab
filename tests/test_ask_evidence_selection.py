@@ -103,8 +103,10 @@ def _ask(**options):
     ("dense", "b6c3854c8d87ff1d506006239554a420866948bd63987dfc7bcb93bf883a6dcf"),
 ])
 def test_merge_ask_matches_origin_main(service, monkeypatch, chunk_merge, origin_digest):
-    # Full synthetic API payload captured from origin/main at 1546c57.
+    # Full synthetic API payload captured from origin/main at 1546c57, whose
+    # default pool gap was 0.02.
     monkeypatch.setenv("YT_RAG_MULTILINGUAL_CHUNK_MERGE", chunk_merge)
+    monkeypatch.setenv("YT_RAG_MULTILINGUAL_POOL_GAP", "0.02")
     monkeypatch.setattr(service, "_get_evidence_reranker", lambda *args: pytest.fail("scorer loaded"))
     status, default = _ask()
     assert status == 200

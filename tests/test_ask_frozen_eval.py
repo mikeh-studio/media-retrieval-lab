@@ -419,6 +419,7 @@ def test_in_process_repeats_record_selection_and_compare_settings(frozen, tmp_pa
         "--video-top-k", 5, "--judge", "claude_cli", "--model", "sonnet",
     )
     candidate = tmp_path / "candidate"
+    monkeypatch.delenv("YT_RAG_MULTILINGUAL_POOL_GAP", raising=False)
     invoke(
         *common, "--out", candidate, "--evidence-selection", "cross_encoder",
         "--rerank-query-mode", "strip_names", "--rerank-candidates", 42,
@@ -437,7 +438,7 @@ def test_in_process_repeats_record_selection_and_compare_settings(frozen, tmp_pa
         "library": str(library_root), "translations_sha256": {
             str(translations): file_sha256(translations),
         },
-        "provider": "codex_cli", "model": "gpt-6-luna", "top_k": 10,
+        "provider": "codex_cli", "model": "gpt-6-luna", "top_k": 10, "pool_gap": "off",
     }
     assert {key: config["ask"][key] for key in expected} == expected
     assert config["judge"] == "claude_cli" and config["judge_model"] == "sonnet"
@@ -446,6 +447,7 @@ def test_in_process_repeats_record_selection_and_compare_settings(frozen, tmp_pa
     assert all(options.rerank_candidates == 42 for _, _, options in calls)
 
     baseline = tmp_path / "baseline"
+    monkeypatch.setenv("YT_RAG_MULTILINGUAL_POOL_GAP", "0.02")
     invoke(*common, "--out", baseline, "--evidence-selection", "merge")
     comparison = ask_repeats.compare(
         baseline / "aggregate.json", candidate / "aggregate.json", seed=42, samples=10,
@@ -455,6 +457,9 @@ def test_in_process_repeats_record_selection_and_compare_settings(frozen, tmp_pa
     }
     assert comparison["config_differences"]["ask"]["rerank_query_mode"] == {
         "baseline": "raw", "candidate": "strip_names",
+    }
+    assert comparison["config_differences"]["ask"]["pool_gap"] == {
+        "baseline": 0.02, "candidate": "off",
     }
     assert "top_k" not in comparison["config_differences"]["ask"]
 
