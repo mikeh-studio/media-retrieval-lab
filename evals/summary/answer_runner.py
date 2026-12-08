@@ -336,8 +336,12 @@ def _run(args, all_gold, gold, digest, split):
         raise ContractError("cross_encoder evidence selection requires --video-routing multi_vector")
     translations = load_translations(args.translations)
     with snapshot_service(args, options, offline=False) as (service, embedding):
+        from local_preview.local_api import multilingual_pool_gap
+
+        pool_gap = multilingual_pool_gap()
         config["ask"] = {
             **ask_settings, **asdict(options), "chunk_merge": chunk_merge_mode(args),
+            "pool_gap": "off" if pool_gap is None else pool_gap,
             "library": str(args.library.resolve()), "embedding": embedding,
             "translations_sha256": {str(path): file_sha256(path) for path in args.translations},
         }

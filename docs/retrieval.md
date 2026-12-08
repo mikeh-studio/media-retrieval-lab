@@ -123,14 +123,19 @@ When the routed videos span several languages, chunks from each language search
 are merged by rank, alternating between languages. Set
 `YT_RAG_MULTILINGUAL_CHUNK_MERGE=dense` to merge by dense similarity instead.
 Alternating gives a language an equal share of the `k` chunks even when its
-sources only reached the shortlist as near ties. So under rank merge, a language
-whose best routed source scores more than 0.02 below the best language's (on
-the routing's pool-relative score, before any translated-query penalty) is
-ranked after the other languages and only fills the slots they leave. The gap is
-in relevance units, so it applies to the `percentile` and `median` baselines
-only; under `zscore` the languages stay level. The exception is a trailing language whose evidence
-passed when no leading language's did. Set `YT_RAG_MULTILINGUAL_POOL_GAP` to
-change the gap, or to `off` to keep equal shares. When the shortlist already
+sources only reached the shortlist as near ties. That equal share is the
+default. An optional pool gap, `YT_RAG_MULTILINGUAL_POOL_GAP` (for example
+`0.02`), ranks a language after the others under rank merge when its best
+routed source scores more than the gap below the best language's (on the
+routing's pool-relative score, before any translated-query penalty); it then
+only fills the slots they leave. The gap is off by default because the leading
+language always fills every slot: at 0.02, one language got no chunks in 18 of
+32 bilingual dev questions, and cross-language gold passages retrieved fell from
+7 of 10 to 4 of 10. The gap is in relevance units, so it applies to the
+`percentile` and `median` baselines only; under `zscore` the languages stay
+level. The exception is a trailing language whose evidence passed when no
+leading language's did. Eval runs record the setting as `pool_gap` in their
+config. When a gap is set and the shortlist already
 covers the whole library, so no wider scope is left, and the gap cost the
 evidence, the same chunks are merged again with every language level
 (`pool_gap_lifted` on the routing stage).

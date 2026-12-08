@@ -277,12 +277,16 @@ def main(argv=None):
         groups = {"ask": load_qa_gold(args.gold), "key_points": load_key_points(args.key_points)}
         translations = load_translations(args.translations)
         with snapshot_service(args, options, offline=True) as (service, embedding):
+            from local_preview.local_api import multilingual_pool_gap
+
+            pool_gap = multilingual_pool_gap()
             result = {
                 "library": str(args.library.resolve()),
                 "source_count": len(service.engine.library.videos),
                 "embedding": embedding,
                 "selection": asdict(options),
                 "chunk_merge": os.environ["YT_RAG_MULTILINGUAL_CHUNK_MERGE"],
+                "pool_gap": "off" if pool_gap is None else pool_gap,
                 "input_sha256": {
                     name: [file_sha256(path) for path in paths]
                     for name, paths in (("gold", args.gold), ("key_points", args.key_points),
