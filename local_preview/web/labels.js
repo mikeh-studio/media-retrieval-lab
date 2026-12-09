@@ -190,6 +190,12 @@ function renderCrossSourceDetails(label) {
   details.replaceChildren();
   details.hidden = !isMultiSourceQA();
   if (details.hidden) return;
+  if (label.checked_source_ids?.length) {
+    const row = document.createElement("li");
+    const titles = label.checked_source_ids.map((id) => draftSource(id).title);
+    row.textContent = `Checked transcripts: ${titles.join(", ")}`;
+    details.append(row);
+  }
   for (const fact of label.required_facts) {
     const row = document.createElement("li");
     row.textContent = fact;
@@ -284,7 +290,9 @@ function renderItem() {
     : "Pending";
   if (multiQA) {
     $("itemText").textContent = label.question;
-    $("itemTiming").textContent = "Required facts and gold spans";
+    $("itemTiming").textContent = label.question_type
+      ? [label.question_type, label.expected_behavior || "answer"].map((value) => value.replaceAll("_", " ")).join(" · ")
+      : "Required facts and gold spans";
   } else if (collectionThemes) {
     $("itemText").textContent = label.title;
     $("itemTiming").textContent = label.source_ids.map((id) => draftSource(id).title).join(" · ");
@@ -393,6 +401,10 @@ function startEdit() {
   } else if (multiQA) {
     $("editTextLabel").textContent = "Question";
     form.elements.text.value = item.question;
+    // Abstention questions keep valid empty evidence, so both fields are optional.
+    const evidenceRequired = item.expected_behavior !== "abstain";
+    form.elements.required_facts.required = evidenceRequired;
+    form.elements.gold_spans.required = evidenceRequired;
     form.elements.required_facts.value = item.required_facts.join("\n");
     form.elements.gold_spans.value = item.gold_spans.map(
       ({ source_id, start, end }) => `${source_id} ${start} ${end}`,
@@ -613,7 +625,8 @@ $("editForm").addEventListener("submit", (event) => {
     return;
   }
   if (isMultiSourceQA()) {
-    const lines = fields.gold_spans.value.trim().split(/\n/).map((line) => line.trim().split(/\s+/));
+    const lines = fields.gold_spans.value.split(/\n/).map((line) => line.trim())
+      .filter(Boolean).map((line) => line.split(/\s+/));
     if (lines.some((line) => line.length !== 3 || !line.slice(1).every((value) => Number.isFinite(Number(value))))) {
       fields.gold_spans.setCustomValidity("Enter a source ID followed by start and end seconds on each line.");
       fields.gold_spans.reportValidity();

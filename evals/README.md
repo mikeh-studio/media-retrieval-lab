@@ -137,3 +137,98 @@ Fixture calibration note: the hand-authored `dense_scores` in
 (fugashi) lexical tokenizer's BM25 score distribution. If lexical tokenization
 changes, adversarial scenarios (a distractor with the top dense score that
 lexical evidence must overcome, e.g. `jp_core_003`) may need recalibrating.
+
+## Frozen Ask evaluation
+
+Draft a batch of up to eight questions using source IDs from the local library.
+Set `SOURCE_A` and `SOURCE_B` to the IDs you want to use.
+
+```bash
+.venv/bin/python -m evals.summary.answer_runner draft \
+  --sources "$SOURCE_A" "$SOURCE_B" \
+  --types single_source=2 comparison=1 unanswerable=1 false_premise=1 \
+  --language en --drafter codex_cli --model gpt-6.2-sol \
+  --workspace evals/reports/ask-labels
+```
+
+Use the same workspace in local preview by setting
+`YT_RAG_LABEL_WORKSPACE="$PWD/evals/reports/ask-labels"` in the server's
+environment. Open the Labels page on that server to review and finalize the
+draft. The draft command reads the specified library and writes pending drafts
+to the workspace. Negative questions list checked sources and must fit the
+complete selected transcripts in the drafting budget. During review, check
+that an unanswerable question has no answer in the library you plan to
+evaluate and that a false premise has transcript evidence for the correction.
+
+Combine finalized JSONL files with their sibling manifests. Add paths to older
+reviewed batches to `--gold` if they belong in the frozen set.
+
+```bash
+.venv/bin/python -m evals.summary.answer_runner freeze \
+  --gold evals/reports/ask-labels/evaluation/labels/multi_source_qa/*.jsonl \
+  --library data/library --out evals/reports/ask.frozen.json
+```
+
+Freeze writes one private, content-hashed manifest and prints question,
+language, and type counts by split. A question can connect several show or
+channel families, which all travel together. The command uses a stable hash
+to order families and chooses the closest feasible split to 60% dev by
+question count. Abstention questions with checked sources use only the first
+checked source's family. Freeze requires two nonempty splits and warns if dev
+falls outside 50–70% of questions or either split is missing a language.
+Legacy rows with no type appear as `untyped`.
+
+Run Ask against the full library served on local preview. The answer runner
+uses the loopback Ask endpoint and passes each question without gold evidence
+or source hints. Use a fresh output directory for each configuration.
+
+```bash
+.venv/bin/python -m evals.summary.answer_runner run \
+  --manifest evals/reports/ask.frozen.json --split dev --repeats 3 \
+  --ask-provider codex_cli --ask-model gpt-6.2-sol \
+  --judge claude_cli --model sonnet --out evals/reports/ask-baseline
+```
+
+Pass `--library data` to run Ask in-process against a temporary copy of the
+library. This mode requires explicit `--ask-provider`, `--ask-model` and
+`--top-k`. It accepts the same evidence-selection flags and cached
+`--translations` as `predict`. Every repeat and the aggregate record the
+effective Ask configuration, and `compare` lists the settings that differ.
+
+The draft command and live Ask runs use the specified providers. For offline
+scoring, pass `--predictions RUN1.jsonl RUN2.jsonl RUN3.jsonl` and omit
+`--judge` to score three independent exports without provider calls.
+Each file must cover the selected split, and new exports use `case_id` to
+disambiguate question IDs across batches. The older `judge` and `report`
+commands still accept reviewed `--gold` files and legacy prediction IDs.
+Heldout runs require `--split heldout --confirm-heldout` and record each case
+access in the report and in `heldout-access.jsonl` in that run's output
+directory. The standalone `judge` command writes an audit file beside its
+judgments.
+
+Each repeat saves predictions, scores, and any judgments and audit sample in
+its own directory. The aggregate includes the dataset hash, run configuration,
+and mean, min, max, and sample standard deviation of each metric overall, by
+language, and by question type. Standard deviation is zero for a single
+observation. The original fact and claim rates still pool their counts.
+Routing precision pools unique sources from the last routed scope before any
+global fallback and covers answerable questions only. The
+`off_source_chunks` metric uses the returned chunks, so it captures leakage
+from fallback retrieval. Non-gold routed-source counts are averaged over
+questions with routing traces, with a separate average for abstention questions.
+Abstention and premise correction rates include the number of questions
+scored. Typed rows require a behavior judgment to count toward those rates.
+Legacy unanswerable rows still use the response status for abstention.
+
+```bash
+.venv/bin/python -m evals.summary.answer_runner compare \
+  evals/reports/ask-baseline/aggregate.json \
+  evals/reports/ask-candidate/aggregate.json
+```
+
+The comparison requires identical hashes, splits, and question IDs. It
+reports candidate minus baseline with a seeded, paired 95% bootstrap interval.
+Each draw resamples questions with their whole set of repeat observations
+and recomputes the pooled rates. Draws with no defined rate on either side
+are omitted and the valid draw count is reported. Metrics without eligible
+observations on one or both sides are marked skipped with the reason.

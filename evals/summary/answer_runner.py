@@ -1,11 +1,21 @@
-"""Judge and report answer quality for saved cross-source Ask predictions."""
+"""Draft, freeze, generate, judge and compare reviewed Ask evaluations."""
 
 import argparse
+from dataclasses import asdict
+from datetime import datetime, timezone
+from functools import partial
+import json
 from pathlib import Path
+import time
 
-from evals.contracts import ContractError, file_sha256, require_private
+from evals.contracts import ROOT, ContractError, file_sha256, require_private
+from evals.summary.ask_dataset import LibraryRecords, freeze, load_frozen, require_ask_output
+from evals.summary.ask_repeats import HeldoutAudit, compare, local_ask, run_repeats
 from evals.summary.answer_quality import (
     AUDIT_SEED,
+    BEHAVIOR_SAMPLE_COUNTS,
+    METRIC_ORDER,
+    STATUSES,
     audit_sample,
     judge_case,
     load_ask_predictions,
@@ -14,17 +24,22 @@ from evals.summary.answer_quality import (
     score,
 )
 from evals.summary.predictions import encode_rows, record_sha256
-from evals.summary.runner import JUDGES, _output_lock, _service
-from local_preview.codex_runner import CodexRunnerError
-from local_preview.local_files import json_bytes, write_atomic
-
-
-METRIC_ORDER = (
-    "cases", "answered_rate", "false_abstention_rate", "correct_abstention_rate",
-    "required_fact_recall", "claim_support_rate", "claim_partial_rate",
-    "claim_unsupported_rate", "claim_uncited_rate", "citation_precision", "marker_resolution_rate",
-    "cited_claim_rate",
+from evals.summary.runner import JUDGES, PROVIDERS, _output_lock, _service
+from evals.video_routing.replay import (
+    add_retrieval_arguments,
+    check_output,
+    chunk_merge_mode,
+    load_translations,
+    retrieve_case,
+    selection_options,
+    snapshot_service,
 )
+from local_preview.cli_llm import CLI_LLM
+from local_preview.codex_runner import CodexRunnerError
+from local_preview.cross_source_labels import QUESTION_TYPES, SPLITS
+from local_preview.evidence_selection import EVIDENCE_OPTIONS
+from local_preview.label_drafts import LabelDraftError, LabelDraftService
+from local_preview.local_files import json_bytes, write_atomic
 
 
 def _render(result):
@@ -48,6 +63,8 @@ def _render(result):
                 rendered = str(value)
             else:
                 rendered = f"{value:.4f}"
+            if name in BEHAVIOR_SAMPLE_COUNTS:
+                rendered += f" (n={metrics[BEHAVIOR_SAMPLE_COUNTS[name]]})"
             lines.append(f"- `{name}` {rendered}")
     return "\n".join(lines) + "\n"
 
@@ -71,58 +88,341 @@ def _write_report(out, result, sample):
 def _parser():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("judge", "report"):
+    for name in ("judge", "report", "run"):
         command = commands.add_parser(name)
-        command.add_argument(
-            "--gold", type=Path, nargs="+", required=True,
+        inputs = command.add_mutually_exclusive_group(required=True)
+        inputs.add_argument(
+            "--gold", type=Path, nargs="+",
             help="Finalized multi_source_qa JSONL files with sibling manifests",
         )
-        command.add_argument("--predictions", type=Path, required=True)
+        inputs.add_argument("--manifest", type=Path, help="Frozen Ask dataset manifest")
+        command.add_argument("--split", choices=SPLITS)
+        command.add_argument("--confirm-heldout", action="store_true")
         command.add_argument(
             "--out", type=Path, required=True,
             help="Output JSONL file" if name == "judge" else "Output directory",
         )
+        if name != "run":
+            command.add_argument("--predictions", type=Path, required=True)
         if name == "judge":
             command.add_argument("--judge", choices=JUDGES[1:], required=True)
             command.add_argument("--model")
-        else:
+        elif name == "report":
             command.add_argument("--judgments", type=Path)
+        else:
+            command.add_argument("--repeats", type=int, default=1)
+            command.add_argument("--predictions", type=Path, nargs="+",
+                                 help="One independent saved Ask JSONL per repeat")
+            command.add_argument("--judge", choices=JUDGES, default="none")
+            command.add_argument("--model", help="Judge model override")
+            command.add_argument("--port", type=int, default=8000)
+            command.add_argument("--ask-provider", choices=PROVIDERS,
+                                 help="Answer provider (required with --library, loopback default codex_cli)")
+            command.add_argument("--ask-model")
+            command.add_argument("--retrieval-mode", choices=("hybrid", "lexical", "dense"),
+                                 default="hybrid")
+            command.add_argument("--retrieval-profile", choices=("baseline_rrf", "optimized_v1"))
+            command.add_argument("--video-routing", choices=("multi_vector", "none"),
+                                 default="multi_vector")
+            command.add_argument("--top-k", type=int,
+                                 help="Answer chunk limit (required with --library, loopback default 8)")
+            command.add_argument("--video-top-k", type=int, default=3)
+            command.add_argument("--agentic", action="store_true")
+            add_retrieval_arguments(command, require_library=False)
+
+    predict = commands.add_parser("predict")
+    predict.add_argument("--gold", type=Path, nargs="+", required=True,
+                         help="Finalized multi_source_qa JSONL files with sibling manifests")
+    predict.add_argument("--split", choices=SPLITS)
+    predict.add_argument("--confirm-heldout", action="store_true")
+    predict.add_argument("--out", type=Path, required=True, help="Output JSONL file")
+    predict.add_argument("--provider", required=True)
+    predict.add_argument("--model")
+    add_retrieval_arguments(predict)
+
+    frozen = commands.add_parser("freeze")
+    frozen.add_argument("--gold", type=Path, nargs="+", required=True)
+    frozen.add_argument("--library", type=Path, default=ROOT / "data" / "library")
+    frozen.add_argument("--out", type=Path, required=True)
+
+    comparison = commands.add_parser("compare")
+    comparison.add_argument("baseline", type=Path)
+    comparison.add_argument("candidate", type=Path)
+    comparison.add_argument("--seed", type=int, default=42)
+    comparison.add_argument("--samples", type=int, default=10000)
+    comparison.add_argument("--out", type=Path)
+
+    draft = commands.add_parser("draft")
+    draft.add_argument("--sources", nargs="+", required=True)
+    draft.add_argument("--types", nargs="+", required=True, metavar="TYPE=COUNT")
+    draft.add_argument("--language", required=True)
+    draft.add_argument("--drafter", choices=("codex_cli", "claude_cli"), default="codex_cli")
+    draft.add_argument("--model")
+    draft.add_argument("--library", type=Path, default=ROOT / "data" / "library")
+    draft.add_argument("--workspace", type=Path, required=True, help="Private label workspace")
     return parser
+
+
+def _draft(args):
+    mix = {}
+    for entry in args.types:
+        kind, _, count = entry.partition("=")
+        if kind not in QUESTION_TYPES or kind in mix or not count.isdecimal():
+            raise ContractError("--types requires distinct recognized TYPE=COUNT entries")
+        mix[kind] = int(count)
+    require_ask_output(args.workspace / "runtime" / "label_drafts" / "drafts")
+    require_ask_output(args.workspace / "evaluation" / "labels")
+    library = LibraryRecords(args.library)
+    service = LabelDraftService(
+        ROOT, args.workspace / "runtime", args.workspace / "evaluation",
+        library.get, CLI_LLM.text_response, lambda: datetime.now(timezone.utc).isoformat(),
+    )
+    job = service.start_job(
+        "multi_source_qa", args.sources, args.language, question_mix=mix,
+        drafter=args.drafter, model=args.model,
+    )
+    while job["status"] in ("queued", "running"):
+        time.sleep(0.1)
+        job = service.get_job(job["job_id"])
+    if job["status"] != "completed":
+        raise ContractError(job["error_message"])
+    print(json.dumps({"draft_id": job["draft_id"], "workspace": str(args.workspace.resolve())}))
+
+
+def _select_gold(args):
+    if (args.split == "heldout") != args.confirm_heldout:
+        raise ContractError("Heldout access requires --split heldout --confirm-heldout together")
+    split = args.split or "dev"
+    if getattr(args, "manifest", None):
+        full_gold, digest = load_frozen(args.manifest)
+    else:
+        full_gold = load_qa_gold(args.gold)
+        digest = record_sha256([full_gold[key] for key in sorted(full_gold)])
+    gold = {
+        case_id: row for case_id, row in full_gold.items()
+        if row.get("split", "dev") == split
+    }
+    if not gold:
+        raise ContractError(f"No questions in the {split} split")
+    return full_gold, gold, digest, split
+
+
+def _llm(args, *, service=None):
+    if service is None:
+        service = _service({})
+
+    def llm(**prompts):
+        return service._llm_text_response(
+            **prompts, provider=args.judge, model=args.model, max_tokens=2200, temperature=0,
+        )
+
+    return llm
+
+
+def _in_process_ask(
+    service, options, translations, question, language, *,
+    provider, model, top_k=10, video_routing="multi_vector", video_top_k=None,
+    agentic=False, **retrieval_settings,
+):
+    """Run the production retrieval and grounding methods without HTTP."""
+    from local_preview.local_api import answer_grounding_kwargs
+
+    if video_routing == "multi_vector":
+        if video_top_k is not None:
+            retrieval_settings["video_top_k"] = video_top_k
+        retrieval = retrieve_case(
+            service, {"question": question, "language": language}, options, translations,
+            offline=False, provider=provider, model=model, k=top_k, agentic=agentic,
+            **retrieval_settings,
+        )
+    elif agentic:
+        retrieval = service.retrieve_agentic(
+            question, k=top_k, language=language, **retrieval_settings,
+        )["retrieval"]
+    else:
+        retrieval = service.retrieve(question, k=top_k, language=language, **retrieval_settings)
+    answer = service.ask_with_sources(
+        question, retrieval["results"], retrieval_mode=retrieval["retrieval_mode"],
+        provider=provider, model=model, **answer_grounding_kwargs(retrieval),
+    )
+    return {
+        "ok": True, "question": question, "k": top_k,
+        "retrieval_mode": retrieval["retrieval_mode"],
+        "retrieval_details": retrieval["details"],
+        "result_count": len(retrieval["results"]),
+        **answer,
+    }
+
+
+def generate_predictions(service, gold, options, translations, *, provider, model, audit=None):
+    """Produce saved Ask responses using the production grounding decision.
+
+    Each held-out case is recorded in ``audit`` before Ask sees its question.
+    """
+    for case_id, case in sorted(gold.items()):
+        if audit is not None:
+            audit.record(case_id, 1)
+        prediction = _in_process_ask(
+            service, options, translations, case["question"], case["language"],
+            provider=provider, model=model,
+        )
+        if prediction.get("status") not in STATUSES:
+            raise ContractError(f"Ask generation failed for {case['id']}")
+        yield {
+            "case_id": case_id,
+            "label_id": case["id"],
+            "selected_source_ids": case["selected_source_ids"],
+            "selection": asdict(options),
+            "prediction": prediction,
+        }
+
+
+def _predict(args):
+    _, gold, digest, split = _select_gold(args)
+    check_output(args.out, args.library)
+    options = selection_options(args)
+    translations = load_translations(args.translations)
+    audit = HeldoutAudit(
+        args.out.with_suffix(".heldout-access.jsonl"), split, digest, "predict",
+        validate_output=require_private,
+    )
+    with snapshot_service(args, options, offline=False) as (service, embedding):
+        rows = list(generate_predictions(
+            service, gold, options, translations,
+            provider=args.provider.strip().lower(), model=args.model, audit=audit,
+        ))
+        for row in rows:
+            row["embedding"] = embedding
+    with _output_lock(args.out.parent):
+        check_output(args.out, args.library)
+        write_atomic(args.out, encode_rows(rows))
+
+
+def _run(args, all_gold, gold, digest, split):
+    paths = args.predictions
+    if args.repeats < 1 or (paths and len(paths) != args.repeats):
+        raise ContractError("Provide one saved prediction file per repeat and a positive repeat count")
+    if paths and len({path.resolve() for path in paths}) != len(paths):
+        raise ContractError("Prediction files must be distinct for each repeat")
+    if args.library and paths:
+        raise ContractError("--library and --predictions are mutually exclusive")
+    if not args.library and (
+        args.translations or args.chunk_merge or
+        any(getattr(args, key) is not None for key in EVIDENCE_OPTIONS)
+    ):
+        raise ContractError("Evidence selection and translation options on run require --library")
+    if args.library and (
+        args.ask_provider is None or not (args.ask_model or "").strip() or args.top_k is None
+    ):
+        raise ContractError("In-process Ask requires explicit --ask-provider, --ask-model and --top-k")
+    top_k = 8 if args.top_k is None else args.top_k
+    if not 1 <= args.port <= 65535 or not 1 <= top_k <= 12 or not 1 <= args.video_top_k <= 10:
+        raise ContractError("Invalid port, top-k or video-top-k")
+    ask_settings = {
+        "provider": args.ask_provider or "codex_cli",
+        "model": args.ask_model.strip() if args.library else args.ask_model,
+        "retrieval_mode": args.retrieval_mode, "retrieval_profile": args.retrieval_profile,
+        "video_routing": args.video_routing, "top_k": top_k, "video_top_k": args.video_top_k,
+        "agentic": args.agentic, "reranker": "none",
+    }
+    config = {
+        "split": split, "confirm_heldout": args.confirm_heldout, "repeats": args.repeats,
+        "judge": args.judge, "judge_model": args.model,
+        "ask": None if paths else {"port": args.port, **ask_settings},
+        "saved_prediction_sha256": [file_sha256(path) for path in paths or []],
+    }
+    repeat = partial(
+        run_repeats,
+        all_gold=all_gold, gold=gold, dataset_hash=digest, config=config, out=args.out, paths=paths,
+    )
+    if args.library is None:
+        repeat(
+            ask=lambda question, _language: local_ask(args.port, ask_settings, question),
+            llm=_llm(args) if args.judge != "none" else None,
+        )
+        return
+
+    check_output(args.out / "aggregate.json", args.library)
+    options = selection_options(args)
+    if options.evidence_selection == "cross_encoder" and args.video_routing != "multi_vector":
+        raise ContractError("cross_encoder evidence selection requires --video-routing multi_vector")
+    translations = load_translations(args.translations)
+    with snapshot_service(args, options, offline=False) as (service, embedding):
+        from local_preview.local_api import multilingual_pool_gap
+
+        pool_gap = multilingual_pool_gap()
+        config["ask"] = {
+            **ask_settings, **asdict(options), "chunk_merge": chunk_merge_mode(args),
+            "pool_gap": "off" if pool_gap is None else pool_gap,
+            "library": str(args.library.resolve()), "embedding": embedding,
+            "translations_sha256": {str(path): file_sha256(path) for path in args.translations},
+        }
+        repeat(
+            ask=partial(_in_process_ask, service, options, translations, **ask_settings),
+            llm=_llm(args, service=service) if args.judge != "none" else None,
+        )
 
 
 def main(argv=None):
     parser = _parser()
     args = parser.parse_args(argv)
     try:
-        gold = load_qa_gold(args.gold)
-        predictions = load_ask_predictions(args.predictions, gold)
+        if args.command == "predict":
+            _predict(args)
+            return
+        if args.command == "draft":
+            _draft(args)
+            return
+        if args.command == "freeze":
+            manifest = freeze(load_qa_gold(args.gold), args.library, args.out)
+            print(json.dumps({key: manifest[key] for key in ("dataset_sha256", "balance")}, indent=2))
+            return
+        if args.command == "compare":
+            if args.samples < 1:
+                raise ContractError("--samples must be positive")
+            result = compare(args.baseline, args.candidate, seed=args.seed, samples=args.samples)
+            if args.out:
+                require_ask_output(args.out)
+                write_atomic(args.out, json_bytes(result), overwrite=False)
+            else:
+                print(json.dumps(result, indent=2))
+            return
+        all_gold, gold, digest, split = _select_gold(args)
+        if args.command == "run":
+            _run(args, all_gold, gold, digest, split)
+            return
+        predictions = load_ask_predictions(args.predictions, all_gold, selected=gold)
+        if not predictions:
+            raise ContractError(f"No predictions for the {split} split")
+        audit_path = (
+            args.out.with_suffix(".heldout-access.jsonl")
+            if args.command == "judge" else args.out / "heldout-access.jsonl"
+        )
+        audit = HeldoutAudit(audit_path, split, digest, args.command, validate_output=require_private)
         if args.command == "judge":
             require_private(args.out)
             if args.out.exists() or args.out.is_symlink():
                 raise ContractError("Refusing to overwrite existing JSONL output")
-            service = _service({})
-
-            def llm(**prompts):
-                return service._llm_text_response(
-                    **prompts, provider=args.judge, model=args.model,
-                    max_tokens=2200, temperature=0,
-                )
-
-            rows = [
-                judge_case(gold[case_id], predictions[case_id], llm)
-                for case_id in sorted(predictions)
-            ]
+            llm = _llm(args)
+            rows = []
+            for case_id in sorted(predictions):
+                audit.record(case_id, 1)
+                rows.append(judge_case(gold[case_id], predictions[case_id], llm))
             with _output_lock(args.out.parent):
                 if args.out.exists() or args.out.is_symlink():
                     raise ContractError("Refusing to overwrite existing JSONL output")
                 write_atomic(args.out, encode_rows(rows))
             return
+        require_private(args.out / "results.json")
+        for case_id in sorted(predictions):
+            audit.record(case_id, 1)
         judgments = (
             load_judgments(args.judgments, gold, predictions) if args.judgments else None
         )
         result = score(gold, predictions, judgments)
+        result.update(dataset_sha256=digest, split=split, heldout_accesses=audit.events)
         result["inputs"] = {
-            "gold_sha256": {path.name: file_sha256(path) for path in args.gold},
+            "gold_sha256": {path.name: file_sha256(path) for path in args.gold or [args.manifest]},
             "predictions_sha256": file_sha256(args.predictions),
             "judgments_sha256": file_sha256(args.judgments) if args.judgments else None,
         }
@@ -132,7 +432,7 @@ def main(argv=None):
                 "count": len(sample), "seed": AUDIT_SEED, "sha256": record_sha256(sample),
             }
         _write_report(args.out, result, sample)
-    except (ValueError, OSError, CodexRunnerError) as exc:
+    except (ValueError, OSError, CodexRunnerError, LabelDraftError) as exc:
         parser.exit(2, f"answer quality evaluation: {exc}\n")
 
 

@@ -1,0 +1,251 @@
+"""Freeze reviewed Ask questions into reproducible source-family splits."""
+
+from collections import Counter
+import logging
+from pathlib import Path
+import unicodedata
+
+from evals.contracts import ROOT, ContractError, read_json, require_private
+from evals.summary.dataset import objects, span, text
+from evals.summary.predictions import record_sha256
+from local_preview.cross_source_labels import EXPECTED_BEHAVIORS, QUESTION_TYPES, SPLITS
+from local_preview.local_files import json_bytes, write_atomic
+from multilingual.source_model import SOURCE_ID_RE
+
+
+SCHEMA = "ask-frozen-dataset/v1"
+
+
+def require_ask_output(path):
+    """Keep the live library and label store read-only."""
+    if path.resolve().is_relative_to((ROOT / "data").resolve()):
+        raise ContractError("Choose an output path outside the live data directory")
+    require_private(path)
+
+
+def source_ids(value, name, *, nonempty=True):
+    if (
+        not isinstance(value, list) or (nonempty and not value)
+        or any(not isinstance(key, str) or not SOURCE_ID_RE.fullmatch(key) for key in value)
+        or len(set(value)) != len(value)
+    ):
+        raise ContractError(f"{name} must contain distinct source IDs")
+    return value
+
+
+def families(value):
+    values = [value] if isinstance(value, str) else value
+    if not isinstance(values, list) or not values:
+        raise ContractError("source_family must be a name or a nonempty list of names")
+    return sorted({
+        unicodedata.normalize("NFKC", " ".join(text(name, "source_family").split())).casefold()
+        for name in values
+    })
+
+
+def validate_gold_row(row):
+    """Validate new metadata while preserving the content of legacy gold rows."""
+    text(row.get("question"), "gold.question")
+    text(row.get("language"), "gold.language")
+    behavior = row.get("expected_behavior", "answer")
+    if behavior not in EXPECTED_BEHAVIORS:
+        raise ContractError("Unknown gold.expected_behavior")
+    if "question_type" in row and row["question_type"] not in QUESTION_TYPES:
+        raise ContractError("Unknown gold.question_type")
+    if "split" in row and row["split"] not in SPLITS:
+        raise ContractError("Unknown gold.split")
+    if "source_family" in row:
+        families(row["source_family"])
+    answerable = row.get("answerable", behavior != "abstain")
+    if type(answerable) is not bool or (
+        "expected_behavior" in row and answerable != (behavior != "abstain")
+    ):
+        raise ContractError("gold.answerable conflicts with expected_behavior")
+    if behavior == "abstain":
+        row = {"required_facts": [], "gold_spans": [], **row}
+    facts = row.get("required_facts")
+    if not isinstance(facts, list) or any(
+        not isinstance(fact, str) or not fact.strip() for fact in facts
+    ):
+        raise ContractError("gold.required_facts must be a list of text")
+    if answerable and not facts:
+        raise ContractError("An answerable question requires required_facts")
+    selected = source_ids(row.get("selected_source_ids"), "gold.selected_source_ids")
+    for item in objects(row.get("gold_spans", []), "gold.gold_spans", nonempty=(
+        answerable and ("question_type" in row or "expected_behavior" in row)
+    )):
+        text(item.get("source_id"), "gold_span.source_id")
+        span(item, "gold_span", strict=True)
+    if "checked_source_ids" in row:
+        checked = source_ids(row["checked_source_ids"], "gold.checked_source_ids",
+                             nonempty=behavior != "answer")
+        if not set(checked).issubset(selected):
+            raise ContractError("Checked sources must be in the selected sources")
+    return {**row, "answerable": answerable}
+
+
+def gold_source_ids(row):
+    """Use evidence-bearing source IDs, independent of the drafting selection."""
+    return {item["source_id"] for item in row.get("gold_spans", [])}
+
+
+class LibraryRecords:
+    """Load selected records from the existing split-layout library."""
+
+    def __init__(self, library_dir):
+        self.path = library_dir
+        manifest = read_json(self.path / "library.json")
+        self.source_ids = set(manifest["videos"])
+
+    def get(self, source_id):
+        if source_id not in self.source_ids or not SOURCE_ID_RE.fullmatch(source_id):
+            return None
+        return read_json(self.path / "videos" / source_id / "record.json")
+
+
+def _family_lookup(library_dir):
+    library = LibraryRecords(library_dir)
+
+    def lookup(source_id):
+        record = library.get(source_id) or {}
+        source = record.get("source") or {}
+        for kind in ("show", "channel"):
+            metadata = source.get(kind)
+            if isinstance(metadata, dict) and (name := metadata.get("name") or metadata.get("id")):
+                identity = metadata.get("id")
+                return families(name), [(kind, identity)] if identity else []
+        return [], []
+
+    return lookup
+
+
+def _case_families(row, lookup):
+    declared = set(families(row["source_family"])) if "source_family" in row else set()
+    if row.get("expected_behavior") == "abstain":
+        first = (row.get("checked_source_ids") or row["selected_source_ids"])[0]
+        names, identities = lookup(first)
+        if names:
+            return names, identities
+        if len(declared) == 1:
+            return sorted(declared), []
+        raise ContractError(f"No show or channel family for {first}; supply one source_family")
+
+    explicit = bool(declared)
+    identities = []
+    ids = gold_source_ids(row) or set(row.get("checked_source_ids") or row["selected_source_ids"])
+    for key in sorted(ids):
+        derived, aliases = lookup(key)
+        if not derived and not explicit:
+            raise ContractError(f"No show or channel family for {key}; supply source_family")
+        declared.update(derived)
+        identities.extend(aliases)
+    return sorted(declared), identities
+
+
+def _split_rows(gold, lookup):
+    # A multi-family question connects every question in those families.
+    groups, case_keys = {}, {}
+    for case_id, row in sorted(gold.items()):
+        names, identities = _case_families(row, lookup)
+        keys = [("name", name) for name in names] + identities
+        case_keys[case_id] = keys[0]
+        for family in keys:
+            if family not in groups:
+                groups[family] = {family}
+        merged = set().union(*(groups[key] for key in keys))
+        for family in merged:
+            groups[family] = merged
+        gold[case_id] = {**row, "source_family": names[0] if len(names) == 1 else names}
+
+    components = {}
+    for case_id, key in case_keys.items():
+        component = tuple(sorted(groups[key]))
+        components.setdefault(component, []).append(case_id)
+
+    # Subset-sum by question count. The stable hash orders equally good assignments.
+    options = {0: ()}
+    for key in sorted(components, key=record_sha256):
+        size = len(components[key])
+        for count, chosen in list(options.items()):
+            options.setdefault(count + size, (*chosen, key))
+    feasible = [count for count in options if 0 < count < len(gold)]
+    if not feasible:
+        raise ContractError(
+            "Cannot freeze with an empty dev or heldout split. "
+            "Reviewed questions must cover at least two independent source-family groups."
+        )
+    dev_size = min(feasible, key=lambda count: (abs(5 * count - 3 * len(gold)), -count))
+    dev = {case_id for key in options[dev_size] for case_id in components[key]}
+    return [
+        {**row, "split": "dev" if case_id in dev else "heldout"}
+        for case_id, row in sorted(gold.items())
+    ]
+
+
+def _balance(rows):
+    result = {}
+    for split in SPLITS:
+        selected = [row for row in rows if row["split"] == split]
+        result[split] = {
+            "questions": len(selected),
+            "language": dict(Counter(row["language"] for row in selected)),
+            "question_type": dict(Counter(row.get("question_type", "untyped") for row in selected)),
+        }
+    return result
+
+
+def freeze(gold, library_dir, output):
+    """Assign connected families to splits and write one content-addressed manifest."""
+    require_ask_output(output)
+    lookup = _family_lookup(library_dir)
+    cache = {}
+
+    def family_for(source_id):
+        if source_id not in cache:
+            cache[source_id] = lookup(source_id)
+        return cache[source_id]
+
+    rows = _split_rows(dict(gold), family_for)
+    manifest = {
+        "schema": SCHEMA,
+        "dataset_sha256": record_sha256(rows),
+        "balance": _balance(rows),
+        "cases": rows,
+    }
+    write_atomic(output, json_bytes(manifest), overwrite=False)
+    balance = manifest["balance"]
+    dev_share = balance["dev"]["questions"] / len(rows)
+    logger = logging.getLogger(__name__)
+    if not 0.5 <= dev_share <= 0.7:
+        logger.warning("Dev contains %.1f%% of questions, outside the 50–70%% range.", 100 * dev_share)
+    languages = sorted({row["language"] for row in rows})
+    for split in SPLITS:
+        for language in languages:
+            if language not in balance[split]["language"]:
+                logger.warning("The %s split has zero questions in language %s.", split, language)
+    return manifest
+
+
+def load_frozen(path: Path):
+    """Verify the dataset hash and return the frozen, reviewed rows by case ID."""
+    require_private(path)
+    manifest = read_json(path)
+    if not isinstance(manifest, dict) or manifest.get("schema") != SCHEMA:
+        raise ContractError("Expected an Ask frozen dataset manifest")
+    rows = objects(manifest.get("cases"), "frozen.cases", nonempty=True)
+    if manifest.get("dataset_sha256") != record_sha256(rows):
+        raise ContractError("Frozen dataset content hash mismatch")
+    gold, splits = {}, {}
+    for row in rows:
+        case_id = text(row.get("case_id"), "gold.case_id")
+        if (
+            row.get("review_decision") not in ("approved", "edited")
+            or row.get("split") not in SPLITS
+            or case_id in gold
+        ):
+            raise ContractError("Frozen cases must be unique, reviewed and assigned to a split")
+        for family in families(row.get("source_family")):
+            if splits.setdefault(family, row["split"]) != row["split"]:
+                raise ContractError("A source family appears in both frozen splits")
+        gold[case_id] = validate_gold_row(row)
+    return gold, manifest["dataset_sha256"]
