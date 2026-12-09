@@ -13,8 +13,10 @@ from unittest.mock import patch
 from evals.contracts import ROOT, REVISION, ContractError, file_sha256, read_json, require_private
 from evals.real_runner import _latencies, offline_runtime, resolve_snapshot, verify_index
 from evals.summary.answer_quality import load_qa_gold
+from evals.summary.ask_repeats import HeldoutAudit
 from evals.summary.cross_source import _gold_spans, answer_source_coverage, answer_span_recall
 from evals.summary.dataset import read_jsonl, require_input_path, text
+from evals.summary.predictions import record_sha256
 from evals.summary.runner import _output_lock
 from local_preview.evidence_selection import EVIDENCE_OPTIONS, EvidenceSelection
 from local_preview.local_files import json_bytes, write_atomic
@@ -206,9 +208,16 @@ def _replay_row(case_id, case, retrieval):
     trace = details.get("evidence_selection") or {}
     variants = route["query_expansion"]["variants"]
     recall = answer_span_recall(gold, rows)
+    # Count sources from the last routed stage, including expansion, as the
+    # answer-quality scorer does; the initial shortlist misses expanded sources.
+    routed = next(
+        (stage["video_ids"] for stage in reversed(route.get("stages") or [])
+         if stage.get("video_ids") is not None),
+        route["selected_video_ids"],
+    )
     return {
         "case_id": case_id,
-        "routed_gold_source_recall": len(sources.intersection(route["selected_video_ids"])) / len(sources)
+        "routed_gold_source_recall": len(sources.intersection(routed)) / len(sources)
         if sources else None,
         "top10_gold_source_recall": answer_source_coverage(gold, rows),
         "labeled_passage_recall_at_10": recall,
@@ -223,20 +232,24 @@ def _replay_row(case_id, case, retrieval):
     }
 
 
-def run_replay(service, groups, options, translations):
-    """Return case metrics and per-group percentile latencies for frozen queries."""
+def run_replay(service, groups, options, translations, audit=None):
+    """Return case metrics and per-group percentile latencies for frozen queries.
+
+    Held-out Ask cases are recorded in ``audit`` before they are retrieved.
+    """
     result = {}
     for group, cases in groups.items():
-        rows = [
-            _replay_row(
+        rows = []
+        for case_id, case in sorted(cases.items()):
+            if audit is not None and group == "ask":
+                audit.record(case_id, 1)
+            rows.append(_replay_row(
                 case_id, case,
                 retrieve_case(
                     service, case, options, translations, offline=True,
                     provider="chatgpt", model=None,
                 ),
-            )
-            for case_id, case in sorted(cases.items())
-        ]
+            ))
         metrics = {}
         for key in (
             "routed_gold_source_recall", "top10_gold_source_recall",
@@ -269,12 +282,26 @@ def main(argv=None):
     add_retrieval_arguments(parser)
     parser.add_argument("--gold", type=Path, nargs="+", required=True)
     parser.add_argument("--key-points", type=Path, nargs="+", required=True)
+    parser.add_argument("--split", choices=("dev", "heldout"))
+    parser.add_argument("--confirm-heldout", action="store_true")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)
     try:
+        if (args.split == "heldout") != args.confirm_heldout:
+            raise ContractError("Heldout access requires --split heldout --confirm-heldout together")
+        split = args.split or "dev"
         check_output(args.out, args.library)
         options = selection_options(args)
-        groups = {"ask": load_qa_gold(args.gold), "key_points": load_key_points(args.key_points)}
+        all_gold = load_qa_gold(args.gold)
+        ask = {case_id: row for case_id, row in all_gold.items() if row.get("split", "dev") == split}
+        if not ask:
+            raise ContractError(f"No questions in the {split} split")
+        digest = record_sha256([all_gold[key] for key in sorted(all_gold)])
+        audit = HeldoutAudit(
+            args.out.with_suffix(".heldout-access.jsonl"), split, digest, "replay",
+            validate_output=require_private,
+        )
+        groups = {"ask": ask, "key_points": load_key_points(args.key_points)}
         translations = load_translations(args.translations)
         with snapshot_service(args, options, offline=True) as (service, embedding):
             from local_preview.local_api import multilingual_pool_gap
@@ -292,7 +319,9 @@ def main(argv=None):
                     for name, paths in (("gold", args.gold), ("key_points", args.key_points),
                                         ("translations", args.translations))
                 },
-                "groups": run_replay(service, groups, options, translations),
+                "split": split,
+                "groups": run_replay(service, groups, options, translations, audit),
+                "heldout_accesses": audit.events,
             }
         with _output_lock(args.out.parent):
             check_output(args.out, args.library)

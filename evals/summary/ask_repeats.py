@@ -113,6 +113,26 @@ def _repeat_aggregate(reports, dataset_hash, config, access):
     }
 
 
+UNOBSERVED = "unobserved"
+
+
+def served_pool_gap(predictions):
+    """Return the pool gap the Ask server reported, or ``unobserved``.
+
+    Only multilingual retrieval reports it. Mixed values mean the server changed mid-run.
+    """
+    values = set()
+    for row in predictions.values():
+        details = (row["prediction"].get("retrieval_details") or {}).get("video_routing") or {}
+        multilingual = details.get("multilingual_retrieval") or {}
+        if multilingual.get("enabled") and "pool_gap" in multilingual:
+            gap = multilingual["pool_gap"]
+            values.add("off" if gap is None else gap)
+    if len(values) > 1:
+        raise ContractError(f"Ask server reported more than one pool gap: {sorted(map(str, values))}")
+    return values.pop() if values else UNOBSERVED
+
+
 def run_repeats(*, all_gold, gold, dataset_hash, config, out, paths, ask, llm):
     """Evaluate complete, independent runs and retain both raw and scored artifacts."""
     aggregate_path = out / "aggregate.json"
@@ -141,6 +161,14 @@ def run_repeats(*, all_gold, gold, dataset_hash, config, out, paths, ask, llm):
                 }
                 validate_prediction(case, row)
                 predictions[case_id] = row
+            if saved is None and config.get("ask") is not None and "pool_gap" not in config["ask"]:
+                # Loopback runs record the serving process's setting, not the client's.
+                served = served_pool_gap(predictions)
+                recorded = config.setdefault("served_pool_gap", served)
+                if recorded != served:
+                    raise ContractError(
+                        f"Ask server pool gap changed between repeats: {recorded} then {served}"
+                    )
             write_atomic(directory / "predictions.jsonl", encode_rows(predictions.values()), overwrite=False)
             if llm is not None:
                 judgments = {

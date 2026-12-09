@@ -108,10 +108,13 @@ def name_pattern(videos):
     names = set()
     for video in videos.values():
         source = video.get("source") or {}
+        channel = source.get("channel") or {}
+        # Ingestion stores the channel display name as `name`; older records used `title`.
         for name in (
             video.get("title"),
             (source.get("show") or {}).get("name"),
-            (source.get("channel") or {}).get("title"),
+            channel.get("name"),
+            channel.get("title"),
         ):
             if name and re.search(r"\w", name):
                 names.add(_normalize_name_text(name).strip())

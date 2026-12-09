@@ -39,7 +39,7 @@ def service(monkeypatch):
     svc = local_api.LocalRAGService.__new__(local_api.LocalRAGService)
     videos = {
         "en1": {"title": "Episode One", "language": "en",
-                "source": {"channel": {"title": "North Channel"}}},
+                "source": {"channel": {"id": None, "name": "North Channel", "url": None}}},
         "en2": {"title": "Episode Two", "language": "en",
                 "source": {"show": {"name": "Quiet Show"}}},
         "ja1": {"title": "静かな番組", "language": "ja"},
@@ -298,6 +298,17 @@ def test_strip_names_only_changes_reranker_queries(service, monkeypatch):
     assert strip_names("QUIET SHOWmanship", pattern) == "QUIET SHOWmanship"
 
 
+@pytest.mark.parametrize("channel", [
+    {"id": None, "name": "North Channel", "url": None},  # ingestion schema
+    {"title": "North Channel"},  # legacy records
+])
+def test_strip_names_reads_the_channel_display_name(channel):
+    pattern = name_pattern({"video": {"title": "Episode", "source": {"channel": channel}}})
+    assert strip_names("What does North Channel say about motor timing?", pattern) == (
+        "What does say about motor timing?"
+    )
+
+
 @pytest.mark.parametrize(("title", "query"), [
     ("第二期血蝕ラジオ／第2回", "第二期血蝕ラジオ／第2回では何を話していますか"),
     ("2026-27シーズン開幕‼︎", "2026-27シーズン開幕‼︎について"),
@@ -493,7 +504,25 @@ def test_answer_eval_uses_selected_rows_and_production_grounding(service, monkey
         service, {"dataset/qa": case}, options,
         {(QUESTION, "en"): {"ja": TRANSLATION}}, provider="chatgpt", model=None,
     )
-    assert row["label_id"] == "qa"
+    assert row["label_id"] == "qa" and row["case_id"] == "dataset/qa"
     assert row["selection"]["rerank_max_per_source"] == 1
     assert row["prediction"]["result_count"] == 3
     assert row["prediction"]["retrieved_chunks"][0]["rerank_score"] == 0.7
+
+
+def test_replay_routed_recall_counts_sources_added_by_expansion():
+    from evals.video_routing.replay import _replay_row
+
+    case = {"gold_spans": [{"source_id": "late", "start": 1, "end": 2}]}
+    retrieval = {
+        "results": [{"video_id": "late", "start": 1, "end": 2}],
+        "details": {"video_routing": {
+            "selected_video_ids": ["early"],
+            "query_expansion": {"variants": []},
+            "stages": [{"scope": "routed", "video_ids": ["early"]},
+                       {"scope": "expanded", "video_ids": ["early", "late"]},
+                       {"scope": "global", "video_ids": None}],
+        }},
+    }
+    row = _replay_row("qa", case, retrieval)
+    assert row["routed_gold_source_recall"] == row["top10_gold_source_recall"] == 1

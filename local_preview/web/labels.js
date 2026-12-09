@@ -401,6 +401,10 @@ function startEdit() {
   } else if (multiQA) {
     $("editTextLabel").textContent = "Question";
     form.elements.text.value = item.question;
+    // Abstention questions keep valid empty evidence, so both fields are optional.
+    const evidenceRequired = item.expected_behavior !== "abstain";
+    form.elements.required_facts.required = evidenceRequired;
+    form.elements.gold_spans.required = evidenceRequired;
     form.elements.required_facts.value = item.required_facts.join("\n");
     form.elements.gold_spans.value = item.gold_spans.map(
       ({ source_id, start, end }) => `${source_id} ${start} ${end}`,

@@ -133,6 +133,8 @@ def _parser():
     predict = commands.add_parser("predict")
     predict.add_argument("--gold", type=Path, nargs="+", required=True,
                          help="Finalized multi_source_qa JSONL files with sibling manifests")
+    predict.add_argument("--split", choices=SPLITS)
+    predict.add_argument("--confirm-heldout", action="store_true")
     predict.add_argument("--out", type=Path, required=True, help="Output JSONL file")
     predict.add_argument("--provider", required=True)
     predict.add_argument("--model")
@@ -191,7 +193,7 @@ def _select_gold(args):
     if (args.split == "heldout") != args.confirm_heldout:
         raise ContractError("Heldout access requires --split heldout --confirm-heldout together")
     split = args.split or "dev"
-    if args.manifest:
+    if getattr(args, "manifest", None):
         full_gold, digest = load_frozen(args.manifest)
     else:
         full_gold = load_qa_gold(args.gold)
@@ -252,9 +254,14 @@ def _in_process_ask(
     }
 
 
-def generate_predictions(service, gold, options, translations, *, provider, model):
-    """Produce saved Ask responses using the production grounding decision."""
-    for _, case in sorted(gold.items()):
+def generate_predictions(service, gold, options, translations, *, provider, model, audit=None):
+    """Produce saved Ask responses using the production grounding decision.
+
+    Each held-out case is recorded in ``audit`` before Ask sees its question.
+    """
+    for case_id, case in sorted(gold.items()):
+        if audit is not None:
+            audit.record(case_id, 1)
         prediction = _in_process_ask(
             service, options, translations, case["question"], case["language"],
             provider=provider, model=model,
@@ -262,6 +269,7 @@ def generate_predictions(service, gold, options, translations, *, provider, mode
         if prediction.get("status") not in STATUSES:
             raise ContractError(f"Ask generation failed for {case['id']}")
         yield {
+            "case_id": case_id,
             "label_id": case["id"],
             "selected_source_ids": case["selected_source_ids"],
             "selection": asdict(options),
@@ -270,14 +278,18 @@ def generate_predictions(service, gold, options, translations, *, provider, mode
 
 
 def _predict(args):
-    gold = load_qa_gold(args.gold)
+    _, gold, digest, split = _select_gold(args)
     check_output(args.out, args.library)
     options = selection_options(args)
     translations = load_translations(args.translations)
+    audit = HeldoutAudit(
+        args.out.with_suffix(".heldout-access.jsonl"), split, digest, "predict",
+        validate_output=require_private,
+    )
     with snapshot_service(args, options, offline=False) as (service, embedding):
         rows = list(generate_predictions(
             service, gold, options, translations,
-            provider=args.provider.strip().lower(), model=args.model,
+            provider=args.provider.strip().lower(), model=args.model, audit=audit,
         ))
         for row in rows:
             row["embedding"] = embedding
