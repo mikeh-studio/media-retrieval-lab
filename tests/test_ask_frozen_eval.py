@@ -717,3 +717,135 @@ def test_loopback_ask_uses_same_origin_and_sends_only_request_fields(monkeypatch
 
     monkeypatch.setattr(ask_repeats, "HTTPConnection", Connection)
     assert ask_repeats.local_ask(8000, {"video_routing": "multi_vector"}, "How?")["status"] == "answered"
+
+
+@contextmanager
+def _fake_snapshot(*_args, **_kwargs):
+    yield object(), {"model": "fake-embedding"}
+
+
+def _split_gold(tmp_path):
+    return gold_file(tmp_path / "split", [
+        label(1, ["a"], split="dev"), label(2, ["a"], split="heldout"),
+    ], "split")
+
+
+@pytest.mark.parametrize("flags, expected", [
+    ((), {"split/item_1"}),
+    (("--split", "heldout", "--confirm-heldout"), {"split/item_2"}),
+])
+def test_predict_uses_the_split_and_audits_heldout_first(tmp_path, monkeypatch, flags, expected):
+    gold = _split_gold(tmp_path)
+    out = tmp_path / "out" / "predictions.jsonl"
+    audit = out.with_suffix(".heldout-access.jsonl")
+    asked = []
+
+    def ask(_service, _options, _translations, question, _language, **_):
+        if flags:
+            assert len(audit.read_text().splitlines()) == len(asked) + 1
+        asked.append(question)
+        return mock_prediction(question)
+
+    monkeypatch.setattr(answer_runner, "snapshot_service", _fake_snapshot)
+    monkeypatch.setattr(answer_runner, "_in_process_ask", ask)
+    invoke("predict", "--gold", gold, "--library", tmp_path / "lib", "--out", out,
+           "--provider", "codex_cli", *flags)
+    rows = [json.loads(line) for line in out.read_text().splitlines()]
+    assert {row["case_id"] for row in rows} == expected
+    assert audit.exists() == bool(flags)
+    # The export loads back even when another dataset reuses the same item ID.
+    other = gold_file(tmp_path / "other", [label(1, ["a"]), label(2, ["a"], split="heldout")], "other")
+    all_gold = load_qa_gold([gold, other])
+    assert ask_repeats.load_ask_predictions(out, all_gold).keys() == expected
+
+
+def test_predict_rejects_one_heldout_flag_without_the_other(tmp_path, monkeypatch):
+    monkeypatch.setattr(answer_runner, "_in_process_ask", lambda *_a, **_k: pytest.fail("Ask called"))
+    for flag in (("--split", "heldout"), ("--confirm-heldout",)):
+        with pytest.raises(SystemExit) as exc:
+            invoke("predict", "--gold", _split_gold(tmp_path), "--library", tmp_path / "lib",
+                   "--out", tmp_path / "p.jsonl", "--provider", "codex_cli", *flag)
+        assert exc.value.code == 2
+
+
+def _multilingual(gap):
+    return {"video_routing": {"multilingual_retrieval": {"enabled": True, "pool_gap": gap}}}
+
+
+@pytest.mark.parametrize("gaps, expected", [
+    ((None, None, None, None, None, None), "off"),
+    ((0.02,) * 6, 0.02),
+])
+def test_loopback_runs_record_the_servers_pool_gap(frozen, tmp_path, monkeypatch, gaps, expected):
+    replies = iter(gaps)
+
+    def ask(_port, settings, question):
+        assert "pool_gap" not in settings
+        return {**mock_prediction(question), "retrieval_details": _multilingual(next(replies))}
+
+    monkeypatch.setattr(answer_runner, "local_ask", ask)
+    out = tmp_path / "loopback"
+    invoke("run", "--manifest", frozen[0], "--out", out, "--repeats", 2)
+    assert read_json(out / "aggregate.json")["config"]["served_pool_gap"] == expected
+    assert read_json(out / "run-002" / "results.json")["config"]["served_pool_gap"] == expected
+
+
+def test_loopback_run_stops_when_the_server_pool_gap_changes(frozen, tmp_path, monkeypatch):
+    replies = iter([0.02, 0.02, 0.02, None, None, None])
+    monkeypatch.setattr(answer_runner, "local_ask", lambda _p, _s, question: {
+        **mock_prediction(question), "retrieval_details": _multilingual(next(replies)),
+    })
+    out = tmp_path / "changed"
+    with pytest.raises(SystemExit) as exc:
+        invoke("run", "--manifest", frozen[0], "--out", out, "--repeats", 2)
+    assert exc.value.code == 2
+    assert not (out / "aggregate.json").exists()
+
+
+def test_loopback_runs_without_multilingual_retrieval_mark_the_gap_unobserved(
+    frozen, tmp_path, monkeypatch,
+):
+    monkeypatch.setattr(answer_runner, "local_ask", lambda _p, _s, question: mock_prediction(question))
+    out = tmp_path / "mono"
+    invoke("run", "--manifest", frozen[0], "--out", out)
+    assert read_json(out / "aggregate.json")["config"]["served_pool_gap"] == "unobserved"
+
+
+@pytest.mark.parametrize("flags, expected", [
+    ((), ["split/item_1"]),
+    (("--split", "heldout", "--confirm-heldout"), ["split/item_2"]),
+])
+def test_replay_uses_the_split_and_audits_heldout_first(tmp_path, monkeypatch, flags, expected):
+    from evals.video_routing import replay
+
+    gold = _split_gold(tmp_path)
+    out = tmp_path / "out" / "replay.json"
+    audit = out.with_suffix(".heldout-access.jsonl")
+    retrieved = []
+
+    def retrieve(_service, case, *_args, **_kwargs):
+        if flags:
+            assert len(audit.read_text().splitlines()) == len(retrieved) + 1
+        retrieved.append(case["case_id"])
+        return {"results": [], "details": {"video_routing": {
+            "selected_video_ids": [], "query_expansion": {"variants": []},
+            "stages": [{"scope": "routed", "video_ids": []}],
+        }}}
+
+    monkeypatch.setattr(replay, "snapshot_service", lambda *a, **k: _fake_replay_snapshot())
+    monkeypatch.setattr(replay, "retrieve_case", retrieve)
+    monkeypatch.setattr(replay, "load_key_points", lambda _paths: {})
+    monkeypatch.setenv("YT_RAG_MULTILINGUAL_CHUNK_MERGE", "rrf")
+    (tmp_path / "kp.jsonl").write_text("")
+    replay.main([str(arg) for arg in (
+        "--gold", gold, "--key-points", tmp_path / "kp.jsonl", "--library", tmp_path / "lib",
+        "--out", out, *flags,
+    )])
+    assert retrieved == expected
+    result = read_json(out)
+    assert [event["case_id"] for event in result["heldout_accesses"]] == (expected if flags else [])
+
+
+@contextmanager
+def _fake_replay_snapshot():
+    yield SimpleNamespace(engine=SimpleNamespace(library=SimpleNamespace(videos={}))), {}
