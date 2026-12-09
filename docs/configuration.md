@@ -80,6 +80,29 @@ need network access.
 
 Each switch can also be set per request; see the [retrieval guide](retrieval.md).
 
+### Routed Ask evidence selection
+
+Set these variables for library-wide Ask with `video_routing=multi_vector`.
+The corresponding JSON request fields override the environment.
+
+| Environment | Request field | Default |
+| --- | --- | --- |
+| `YT_RAG_EVIDENCE_SELECTION` | `evidence_selection` | `merge`. Use `cross_encoder` to score the pooled candidates. |
+| `YT_RAG_RERANK_CANDIDATES` | `rerank_candidates` | `50` chunks across all sources per routing stage |
+| `YT_RAG_RERANK_MIN_PER_SOURCE` | `rerank_min_per_source` | `0`. Reserve this many slots per source where chunks and slots are available. |
+| `YT_RAG_RERANK_MAX_PER_SOURCE` | `rerank_max_per_source` | `none`. A positive integer caps selected chunks per source. |
+| `YT_RAG_RERANK_QUERY_MODE` | `rerank_query_mode` | `raw`. Use `strip_names` to remove stored source names before scoring. |
+| `YT_RAG_RERANKER_MODEL` | `reranker_model` | `cross-encoder/mmarco-mMiniLMv2-L12-H384-v1` |
+| `YT_RAG_RERANKER_REVISION` | `reranker_revision` | `1427fd652930e4ba29e8149678df786c240d8825` for the default model |
+
+For a custom model such as `BAAI/bge-reranker-v2-m3`, set its 40-character
+Hugging Face commit. With `HF_HUB_OFFLINE=1`, cache the selected revision's
+weights, model config and tokenizer files before running Ask. Replay and Ask
+prediction generation always load models offline. They need the saved
+`intfloat/multilingual-e5-large` revision in the Hugging Face cache. For indexes
+with no recorded revision they use the cached query encoder at
+`3d7cfbdacd47fdda877c5cd8a79fbcc4f2a574f3` and report the missing index revision.
+
 ## Audio ingestion
 
 Install the optional dependencies with `python -m pip install -r requirements-audio.txt`.

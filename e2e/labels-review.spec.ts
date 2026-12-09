@@ -380,3 +380,60 @@ test("reviews and edits a multi-source question with separate transcript context
   await expect(page.getByText("Where does each workshop put its tools?")).toBeVisible();
   await expect(page.getByText("1 of 1 decided")).toBeVisible();
 });
+
+test("saves an edited abstention question with empty facts and spans", async ({ page }) => {
+  const draft = {
+    draft_id: draftId,
+    task: "multi_source_qa",
+    language: "en",
+    status: "pending_review",
+    sources: [source],
+    notes: "",
+    items: [{
+      id: "item_1",
+      question: "What did the cart cost?",
+      question_type: "unanswerable",
+      expected_behavior: "abstain",
+      checked_source_ids: [source.source_id],
+      required_facts: [] as string[],
+      gold_spans: [] as unknown[],
+      review: null as null | { decision: string; edits: Record<string, unknown> },
+    }],
+  };
+  await page.route("**/v1/videos", (route) => route.fulfill({
+    json: { videos: [{ video_id: source.source_id, title: source.title }] },
+  }));
+  await page.route("**/v1/labels/**", (route) => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === "/v1/labels/tasks") return route.fulfill({ json: { tasks: [{
+      task: "multi_source_qa", title: "Multi-source questions", min_sources: 1, max_sources: 12,
+    }] } });
+    if (path === "/v1/labels/drafts") return route.fulfill({
+      json: { drafts: [{ ...draft, item_count: 1, decided_count: 0 }] },
+    });
+    if (path === draftPath) return route.fulfill({ json: { draft } });
+    if (path === `${draftPath}/context`) return route.fulfill({
+      json: { context: { groups: [
+        { source_id: source.source_id, lines: [{ line: 12, start: 25.5, end: 29, text: "Cart lane" }] },
+      ] } },
+    });
+    if (path === `${draftPath}/review`) {
+      const { decisions: [row] } = route.request().postDataJSON();
+      expect(row).toEqual({
+        id: "item_1",
+        decision: "edited",
+        edits: { question: "What did the new cart cost?", required_facts: [], gold_spans: [] },
+      });
+      draft.items[0].review = { decision: row.decision, edits: row.edits };
+      return route.fulfill({ json: { draft } });
+    }
+    return route.fulfill({ status: 404, json: { error: { message: "Unexpected mock request" } } });
+  });
+
+  await page.goto("/labels.html");
+  await page.locator("#drafts").selectOption(draftId);
+  await page.getByRole("button", { name: "Edit" }).click();
+  await page.getByRole("textbox", { name: "Question", exact: true }).fill("What did the new cart cost?");
+  await page.getByRole("button", { name: "Save edit" }).click();
+  await expect(page.getByText("1 of 1 decided")).toBeVisible();
+});
