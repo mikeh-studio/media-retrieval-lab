@@ -59,7 +59,8 @@ def test_model_grade_is_hidden_until_the_owner_grades_that_item(api):
     assert status == 200
     items = payload["draft"]["items"]
     assert items[0]["judgment"]["model_grade"] == rows[0]["model_grade"]
-    assert items[0]["review"] == {"decision": "graded", "grade": 1, "note": "borderline"}
+    assert items[0]["review"] == {"decision": "graded", "grade": 1, "note": "borderline",
+                                  "graded_at": "2026-01-01T00:00:00+00:00", "graded_seq": 1}
     assert all("model_grade" not in item["judgment"] for item in items[1:])
     # Reopening keeps item 1 revealed and the others hidden.
     reopened = request("GET", path)[1]["draft"]["items"]
@@ -153,7 +154,8 @@ def test_same_grade_resubmit_updates_note_without_revision(api):
     request("POST", path, {"decisions": [{"id": "item_1", "grade": 1}]})
     review = request("POST", path, {"decisions": [
         {"id": "item_1", "grade": 1, "note": "added later"}]})[1]["draft"]["items"][0]["review"]
-    assert review == {"decision": "graded", "grade": 1, "note": "added later"}
+    assert review == {"decision": "graded", "grade": 1, "note": "added later",
+                      "graded_at": "2026-01-01T00:00:00+00:00", "graded_seq": 1}
 
 
 def test_reserved_review_fields_in_imported_rows_do_not_leak(api):
@@ -290,13 +292,85 @@ def test_graded_item_with_changed_content_is_refused(api):
     rows = fixture_rows()[:3]
     draft = request("POST", PATH, {"rows": rows})[1]["draft"]
     _review(f"/v1/labels/drafts/{draft['draft_id']}/review", grade=1)
-    for field, value in (("chunk_text", "changed"), ("query", "changed?"), ("model_grade", 0 if rows[0]["model_grade"] else 1)):
-        changed = [{**rows[0], field: value}, *rows[1:2]]
-        status, payload = request("POST", PATH, {"rows": changed})
-        assert status == 409 and field in json.dumps(payload)
+    for field, value in (("chunk_text", "changed"), ("query", "changed?")):
+        status, payload = request("POST", PATH, {"rows": [{**rows[0], field: value}, rows[1]]})
+        assert status == 409 and "different query or passage" in json.dumps(payload)
+        assert "item_id" not in payload["error"]["message"]
+    other_grade = 0 if rows[0]["model_grade"] else 1
+    status, payload = request("POST", PATH, {"rows": [{**rows[0], "model_grade": other_grade}, rows[1]]})
+    assert status == 409 and "model_grade" in json.dumps(payload)
 
 
 def test_rows_path_has_the_same_size_limit(api):
     big = [{**fixture_rows()[0], "chunk_text": "x" * (la.MAX_SAMPLE_BYTES + 1)}]
     with pytest.raises(LabelDraftError, match="10 MB"):
         api.import_retrieval_relevance_audit(rows=big)
+
+
+def test_two_open_drafts_cannot_blind_grade_the_same_item_twice(api):
+    rows = fixture_rows()
+    draft_b = request("POST", PATH, {"rows": rows[:4]})[1]["draft"]
+    draft_a = request("POST", PATH, {"rows": rows[2:6]})[1]["draft"]
+    x = rows[2]["item_id"]
+    path_a = f"/v1/labels/drafts/{draft_a['draft_id']}"
+    path_b = f"/v1/labels/drafts/{draft_b['draft_id']}"
+    # X is item_3 in draft B and item_1 in draft A.
+    request("POST", f"{path_a}/review", {"decisions": [{"id": "item_1", "grade": 0}]})
+    shown = request("GET", path_b)[1]["draft"]["items"][2]
+    assert shown["judgment"]["item_id"] == x
+    assert shown["review"]["grade"] == 0 and shown["review"]["carried_from"] == draft_a["draft_id"]
+    assert shown["judgment"]["model_grade"] == rows[2]["model_grade"]  # revealed
+    review = request("POST", f"{path_b}/review", {"decisions": [{"id": "item_3", "grade": 2}]})[1][
+        "draft"]["items"][2]["review"]
+    assert review["grade"] == 0 and review["post_reveal_grade"] == 2 and review["revised"] is True
+    # Finalized output scores the earliest blind grade.
+    request("POST", f"{path_b}/review", {"decisions": [
+        {"id": f"item_{i}", "grade": 1} for i in (1, 2, 4)]})
+    request("POST", f"{path_b}/finalize", {})
+    data_path, _ = api._dataset_paths(draft_b | {"task": "retrieval_relevance_audit"})
+    saved = {r["item_id"]: r for r in map(json.loads, data_path.read_bytes().splitlines())}
+    assert saved[x]["owner_grade"] == 0 and saved[x]["post_reveal_grade"] == 2
+
+
+def test_earliest_grade_wins_even_if_graded_in_the_other_order(api):
+    rows = fixture_rows()
+    draft_b = request("POST", PATH, {"rows": rows[:2]})[1]["draft"]
+    draft_a = request("POST", PATH, {"rows": rows[1:3]})[1]["draft"]
+    for draft, item_id, grade in ((draft_a, "item_1", 2), (draft_b, "item_2", 0)):
+        # Bypass the overlay to simulate two drafts graded before the ledger existed.
+        path = api._draft_path(draft["draft_id"])
+        stored = json.loads(path.read_bytes())
+        index = int(item_id.split("_")[1]) - 1
+        stored["items"][index]["review"] = {
+            "decision": "graded", "grade": grade, "graded_at": "t", "graded_seq": 1 if grade == 2 else 2}
+        path.write_bytes(json.dumps(stored).encode())
+    shown = request("GET", f"/v1/labels/drafts/{draft_b['draft_id']}")[1]["draft"]["items"][1]
+    assert shown["review"]["grade"] == 2 and shown["review"]["post_reveal_grade"] == 0
+
+
+def test_graded_content_reimported_under_a_new_item_id_carries_over(api):
+    rows = fixture_rows()[:3]
+    first = request("POST", PATH, {"rows": rows})[1]["draft"]
+    request("POST", f"/v1/labels/drafts/{first['draft_id']}/review",
+            {"decisions": [{"id": "item_1", "grade": 1}]})
+    renamed = [{**rows[0], "item_id": "renamed-1"}, rows[1]]
+    second = request("POST", PATH, {"rows": renamed})[1]["draft"]
+    assert second["items"][0]["review"]["grade"] == 1
+    assert second["items"][0]["review"]["carried_from"] == first["draft_id"]
+    assert second["items"][1]["review"] is None
+
+
+def test_concurrent_grades_in_overlapping_drafts_keep_one_blind_grade(api):
+    import threading
+    rows = fixture_rows()
+    drafts = [request("POST", PATH, {"rows": rows[:3]})[1]["draft"],
+              request("POST", PATH, {"rows": rows[1:4]})[1]["draft"]]
+    targets = [("item_2", 0), ("item_1", 2)]  # both are rows[1]
+    def grade(draft, item, value):
+        api.save_review(draft["draft_id"], [{"id": item, "grade": value}])
+    threads = [threading.Thread(target=grade, args=(d, i, g)) for d, (i, g) in zip(drafts, targets)]
+    [t.start() for t in threads]
+    [t.join() for t in threads]
+    views = [api.get_draft(d["draft_id"])["items"] for d in drafts]
+    first = views[0][1]["review"]["grade"]
+    assert views[1][0]["review"]["grade"] == first
