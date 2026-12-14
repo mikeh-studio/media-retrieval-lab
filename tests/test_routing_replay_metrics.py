@@ -35,12 +35,23 @@ def case(*sources, **labels):
 ])
 def test_shortlist_scores_use_initial_rank_and_unique_gold_sources(sources, expected):
     initial = ["x", "y", "a", "z", "b", "sixth"]
-    row = replay._replay_row("qa", case(*sources), retrieval(initial, initial + ["c", "expanded"]))
+    expanded = ["b", "a", "c", "expanded", "sixth", "x", "y", "z"]
+    row = replay._replay_row("qa", case(*sources), retrieval(initial, expanded))
     assert tuple(row[key] for key in (
         "shortlist_recall@1", "shortlist_recall@3", "shortlist_recall@5", "shortlist_mrr",
     )) == expected
     assert row["routed_gold_source_recall"] == (1 if sources else None)
     assert "question_type" not in row and "expected_behavior" not in row
+
+
+def test_empty_shortlist_with_gold_scores_zero_on_global_fallback():
+    result = retrieval([], [])
+    result["details"]["video_routing"]["stages"] = [
+        {"scope": "global_fallback", "video_ids": None},
+    ]
+    row = replay._replay_row("qa", case("a"), result)
+    for key in ("shortlist_recall@1", "shortlist_recall@3", "shortlist_recall@5", "shortlist_mrr"):
+        assert row[key] == 0
 
 
 def test_replay_reports_overall_and_typed_routing_means(monkeypatch):
@@ -79,3 +90,12 @@ def test_compare_routing_pairs_by_case_id_and_skips_unscored_rows():
     }
     with pytest.raises(ValueError, match="IDs must match"):
         replay.compare_routing(baseline, candidate[:-1], "shortlist_mrr")
+
+
+def test_compare_routing_scores_boolean_hits_and_skips_unscored_rows():
+    key = "labeled_passage_hit_at_10"
+    baseline = [{"case_id": "a", key: False}, {"case_id": "b", key: None}]
+    candidate = [{"case_id": "a", key: True}, {"case_id": "b", key: None}]
+    assert replay.compare_routing(baseline, candidate, key, samples=100) == {
+        "delta": 1, "lower": 1, "upper": 1, "n": 1,
+    }

@@ -251,7 +251,7 @@ def compare_routing(baseline_rows, candidate_rows, key, seed=0, samples=10000):
     """Return the paired candidate-minus-baseline delta and its 95% interval."""
 
     def scored(rows):
-        return [(row["case_id"], row[key]) for row in rows if row[key] is not None]
+        return [(row["case_id"], float(row[key])) for row in rows if row[key] is not None]
 
     interval = bootstrap_paired_delta_ci(
         scored(baseline_rows), scored(candidate_rows), seed=seed, samples=samples,
