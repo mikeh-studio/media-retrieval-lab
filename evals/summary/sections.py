@@ -24,29 +24,37 @@ def _matched(gold, predicted, tolerance):
     return len(used_gold)
 
 
-def _window_diff_counts(gold, predicted, duration, section_count):
+def _window_counts(gold, predicted, duration, section_count):
+    """Count WindowDiff and Pk errors over the same one-second windows."""
     bins = ceil(duration)
     k = min(bins - 1, max(1, int(duration / (2 * section_count))))
     window_count = bins - k if bins > 1 else 0
     if not window_count:
-        return 0, 0
+        return 0, 0, 0
 
     # A boundary at b affects windows starting at i where i < b <= i+k.
-    changes = Counter({0: 0, window_count: 0})
-    for boundaries, sign in ((gold, 1), (predicted, -1)):
+    def boundary_changes(boundaries):
+        changes = Counter()
         for boundary in {int(seconds) for seconds in boundaries}:
             start, end = max(0, boundary - k), min(window_count, boundary)
             if start < end:
-                changes[start] += sign
-                changes[end] -= sign
+                changes[start] += 1
+                changes[end] -= 1
+        return changes
 
-    mismatch_count = difference = previous = 0
-    for index, change in sorted(changes.items()):
-        if difference:
-            mismatch_count += index - previous
-        difference += change
+    gold_changes = boundary_changes(gold)
+    predicted_changes = boundary_changes(predicted)
+    gold_count = predicted_count = previous = 0
+    window_diff_errors = pk_errors = 0
+    for index in sorted(gold_changes.keys() | predicted_changes.keys()):
+        if gold_count != predicted_count:
+            window_diff_errors += index - previous
+        if bool(gold_count) != bool(predicted_count):
+            pk_errors += index - previous
+        gold_count += gold_changes[index]
+        predicted_count += predicted_changes[index]
         previous = index
-    return mismatch_count, window_count
+    return window_diff_errors, pk_errors, window_count
 
 
 def _covered_seconds(sections):
@@ -74,7 +82,7 @@ def section_counts(gold, prediction):
     if reference:
         expected = _boundaries(reference, duration)
         actual = _boundaries(sections, duration)
-        errors, windows = _window_diff_counts(
+        window_diff_errors, pk_errors, windows = _window_counts(
             expected, actual, duration, len(reference)
         )
         counts.update(
@@ -83,8 +91,10 @@ def section_counts(gold, prediction):
                 "predicted_internal_boundaries": len(actual),
                 "boundary_hits_15s": _matched(expected, actual, 15),
                 "boundary_hits_30s": _matched(expected, actual, 30),
-                "window_diff_errors": errors,
+                "window_diff_errors": window_diff_errors,
                 "window_diff_windows": windows,
+                "pk_errors": pk_errors,
+                "pk_windows": windows,
                 "gold_sections": len(reference),
                 "predicted_sections": len(sections),
                 "section_count_sources": 1,
@@ -111,10 +121,9 @@ def section_metrics(counts):
         for tolerance in (15, 30):
             hits = counts[f"boundary_hits_{tolerance}s"]
             metrics[f"boundary_f1@{tolerance}s"] = 2 * hits / total if total else 1.0
-        windows = counts["window_diff_windows"]
-        metrics["window_diff"] = (
-            counts["window_diff_errors"] / windows if windows else None
-        )
+        for metric in ("window_diff", "pk"):
+            windows = counts[f"{metric}_windows"]
+            metrics[metric] = counts[f"{metric}_errors"] / windows if windows else None
         metrics["section_count_ratio"] = (
             counts["predicted_sections"] / counts["gold_sections"]
         )
