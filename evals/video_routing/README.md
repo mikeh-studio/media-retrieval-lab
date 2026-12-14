@@ -100,3 +100,26 @@ Each JSONL prediction must include `query_id` and `ranked_video_ids`.
 A distractor error means a labeled distractor ranks ahead of the first relevant
 video. Missing or invalid predictions score as empty rankings for video recall,
 while `status`, count fields, and errors expose incomplete coverage.
+
+## Ask replay
+
+`replay.py` scores the initial shortlist in router rank order from
+`details.video_routing.selected_video_ids`. `shortlist_recall@1`,
+`shortlist_recall@3`, and `shortlist_recall@5` measure the fraction of distinct
+gold-span sources in each prefix. `shortlist_mrr` is the reciprocal rank of
+the first gold source anywhere in the shortlist, or zero for a miss.
+With gold sources present, an empty shortlist scores zero for all recall
+cutoffs and MRR.
+`routed_gold_source_recall` uses the last routed stage, including expansion.
+
+Cases without gold sources receive `null` for these metrics and are excluded
+from their means. Per-case rows carry `question_type` and `expected_behavior`
+when supplied. Each group's `metrics.by_question_type` reports the case count
+and routing means for each supplied type. Untyped cases still contribute to
+the overall means.
+
+`compare_routing(baseline_rows, candidate_rows, key, seed, samples)` requires
+the same nonempty set of scored case IDs on both sides. It skips `null` values
+and scores boolean hits as 1 for true and 0 for false. It returns the mean
+candidate-minus-baseline `delta`, paired bootstrap 95% bounds (`lower`,
+`upper`), and the number of pairs (`n`).
