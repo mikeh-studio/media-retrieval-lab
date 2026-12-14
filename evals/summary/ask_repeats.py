@@ -94,16 +94,7 @@ def _distribution(values):
     }
 
 
-def _repeat_aggregate(reports, dataset_hash, config, access):
-    groups = {
-        name: {
-            metric: _distribution([report["metrics"][name][metric] for report in reports])
-            for metric in metrics
-        }
-        for name, metrics in reports[0]["metrics"].items()
-        if name == "all" or name.startswith(("language:", "question_type:"))
-    }
-    cases = [row for report in reports for row in report["cases"]]
+def _pooled_telemetry(cases):
     timings = {}
     for field in TIMING_FIELDS:
         samples = [(row.get("timings") or {}).get(field) for row in cases]
@@ -124,9 +115,23 @@ def _repeat_aggregate(reports, dataset_hash, config, access):
             "mean": mean(values) if values else None,
             "n": len(values),
         }
+    return {"timings": timings, "usage": usage}
+
+
+def _repeat_aggregate(reports, dataset_hash, config, access, telemetry=None):
+    groups = {
+        name: {
+            metric: _distribution([report["metrics"][name][metric] for report in reports])
+            for metric in metrics
+        }
+        for name, metrics in reports[0]["metrics"].items()
+        if name == "all" or name.startswith(("language:", "question_type:"))
+    }
+    if telemetry is None:
+        telemetry = _pooled_telemetry([row for report in reports for row in report["cases"]])
     return {
         "schema": AGGREGATE_SCHEMA, "dataset_sha256": dataset_hash,
-        "config": config, "metrics": groups, "timings": timings, "usage": usage,
+        "config": config, "metrics": groups, **telemetry,
         "question_counts": [
             {row["case_id"]: metric_counts(row) for row in report["cases"]}
             for report in reports
@@ -168,25 +173,39 @@ def run_repeats(*, all_gold, gold, dataset_hash, config, out, paths, ask, llm):
         audit = HeldoutAudit(out / "heldout-access.jsonl", config["split"], dataset_hash, "run")
         # Validate every saved repeat before judging or writing the first one.
         saved_runs = []
+        telemetry = None
         for number, path in enumerate(paths or (), start=1):
-            saved = load_ask_predictions(path, all_gold, selected=gold)
+            start = len(audit.events)
+            saved = load_ask_predictions(path, all_gold, selected=gold, audit=audit, repeat=number)
             if saved.keys() != gold.keys():
                 raise ContractError(f"Repeat {number} predictions must cover the selected split")
-            saved_runs.append(saved)
+            saved_runs.append((dict(sorted(saved.items())), audit.events[start:]))
+        if saved_runs:
+            try:
+                telemetry = _pooled_telemetry([
+                    row["prediction"] for saved, _ in saved_runs for row in saved.values()
+                ])
+                json_bytes(telemetry)
+            except (ValueError, OverflowError) as exc:
+                raise ContractError("Saved pooled telemetry must serialize to finite JSON numbers") from exc
         for number, directory in enumerate(run_dirs, start=1):
-            saved = saved_runs[number - 1] if paths else None
-            start = len(audit.events)
-            predictions, judgments = {}, {}
-            for case_id, case in sorted(gold.items()):
-                audit.record(case_id, number)
-                row = saved[case_id] if saved is not None else {
-                    "case_id": case_id, "label_id": case["id"],
-                    "selected_source_ids": case["selected_source_ids"],
-                    "prediction": ask(case["question"], case["language"]),
-                }
-                validate_prediction(case, row)
-                predictions[case_id] = row
-            if saved is None and config.get("ask") is not None and "pool_gap" not in config["ask"]:
+            judgments = {}
+            if saved_runs:
+                predictions, accesses = saved_runs[number - 1]
+            else:
+                start = len(audit.events)
+                predictions = {}
+                for case_id, case in sorted(gold.items()):
+                    audit.record(case_id, number)
+                    row = {
+                        "case_id": case_id, "label_id": case["id"],
+                        "selected_source_ids": case["selected_source_ids"],
+                        "prediction": ask(case["question"], case["language"]),
+                    }
+                    validate_prediction(case, row)
+                    predictions[case_id] = row
+                accesses = audit.events[start:]
+            if not saved_runs and config.get("ask") is not None and "pool_gap" not in config["ask"]:
                 # Loopback runs record the serving process's setting, not the client's.
                 served = served_pool_gap(predictions)
                 recorded = config.setdefault("served_pool_gap", served)
@@ -208,12 +227,12 @@ def run_repeats(*, all_gold, gold, dataset_hash, config, out, paths, ask, llm):
                 result["audit_sample"] = {"count": len(sample), "sha256": record_sha256(sample)}
             result.update(
                 dataset_sha256=dataset_hash, config=config, repeat=number,
-                heldout_accesses=audit.events[start:],
+                heldout_accesses=accesses,
                 prediction_sha256=file_sha256(directory / "predictions.jsonl"),
             )
             write_atomic(directory / "results.json", json_bytes(result), overwrite=False)
             reports.append(result)
-        result = _repeat_aggregate(reports, dataset_hash, config, audit.events)
+        result = _repeat_aggregate(reports, dataset_hash, config, audit.events, telemetry)
         write_atomic(aggregate_path, json_bytes(result), overwrite=False)
 
 

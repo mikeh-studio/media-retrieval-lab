@@ -3,7 +3,7 @@
 import hashlib
 import json
 import os
-from itertools import cycle
+from itertools import count
 from types import SimpleNamespace
 
 import pytest
@@ -32,15 +32,21 @@ def service(monkeypatch):
     monkeypatch.delenv("YT_RAG_MULTILINGUAL_POOL_GAP", raising=False)
     elapsed = 0.0
 
+    def timed_pattern(videos):
+        nonlocal elapsed
+        elapsed += 0.010
+        return name_pattern(videos)
+
     def timed_selection(*args, **kwargs):
         nonlocal elapsed
         result = select_evidence(*args, **kwargs)
         elapsed += 0.040  # Pool construction, scoring and final selection.
         return result
 
+    monkeypatch.setattr(local_api, "name_pattern", timed_pattern)
     monkeypatch.setattr(local_api, "select_evidence", timed_selection)
     monkeypatch.setattr(local_api.time, "perf_counter", lambda: elapsed)
-    monkeypatch.setattr(evidence_selection, "perf_counter", cycle((0.0, 0.025)).__next__)
+    monkeypatch.setattr(evidence_selection, "perf_counter", count(0.0, 0.025).__next__)
     monkeypatch.setattr(
         local_api, "assess_grounded_answer_evidence",
         lambda **kwargs: {"sufficient": bool(kwargs["rows"]), "reason_code": "fixture"},
@@ -383,15 +389,34 @@ def test_reranker_failure_has_visible_merge_fallback(service, monkeypatch):
     assert trace["effective_mode"] == "merge"
     assert trace["candidate_count"] == 50
     assert trace["scored_count"] == 0
+    assert result["timings"]["rerank_ms"] == 40
     assert "non-finite" in trace["error"]
     assert len(trace["selected"]) == 10
 
 
-def test_routing_rechecks_selected_chunks_before_expanding(service, monkeypatch):
+@pytest.mark.parametrize("query_mode", ["raw", "strip_names"])
+def test_empty_routed_pools_skip_rerank_timing(service, monkeypatch, query_mode):
+    monkeypatch.setattr(service, "_dense_search", lambda *args, **kwargs: [])
+    scorer = CrossEncoderReranker(score_fn=lambda pairs: pytest.fail("Empty pool scored"))
+    monkeypatch.setattr(service, "_get_evidence_reranker", lambda options: scorer)
+    status, result = _ask(evidence_selection="cross_encoder", rerank_query_mode=query_mode)
+    assert status == 200
+    assert result["retrieval_details"]["evidence_selection"]["candidate_count"] == 0
+    assert result["timings"]["rerank_ms"] is None
+
+
+@pytest.mark.parametrize("query_mode, empty_first, rerank_ms", [
+    ("raw", False, 80), ("strip_names", False, 90), ("strip_names", True, 50),
+])
+def test_routing_rechecks_selected_chunks_before_expanding(
+    service, monkeypatch, query_mode, empty_first, rerank_ms,
+):
     def route(expansion, *, top_k):
         return {"video_ids": ["en1"] if top_k == 1 else ["en1", "en2", "ja1"], "latency_ms": top_k}
 
     monkeypatch.setattr(service, "_route_query_variants", route)
+    if empty_first:
+        service.engine.library.videos["en1"]["chunks"] = []
     monkeypatch.setattr(
         local_api, "assess_grounded_answer_evidence",
         lambda **kw: {"sufficient": any(row["video_id"] == "en2" for row in kw["rows"])},
@@ -400,15 +425,19 @@ def test_routing_rechecks_selected_chunks_before_expanding(service, monkeypatch)
         score_fn=lambda pairs: [0.9 if passage.startswith("en2:") else 0.1 for _, passage in pairs]
     )
     monkeypatch.setattr(service, "_get_evidence_reranker", lambda options: scorer)
-    status, result = _ask(evidence_selection="cross_encoder", video_top_k=1, k=1)
+    status, result = _ask(
+        evidence_selection="cross_encoder", video_top_k=1, k=1, rerank_query_mode=query_mode,
+    )
     assert status == 200
     details = result["retrieval_details"]
     stages = details["video_routing"]["stages"]
     assert [stage["scope"] for stage in stages] == ["routed_top_k", "routed_expanded"]
     assert [stage["sufficient"] for stage in stages] == [False, True]
     assert result["timings"]["route_ms"] == 3
-    assert details["evidence_selection"]["total_latency_ms"] == 50
-    assert result["timings"]["rerank_ms"] == 80
+    assert details["evidence_selection"]["total_latency_ms"] == (25 if empty_first else 50)
+    assert result["timings"]["rerank_ms"] == pytest.approx(rerank_ms)
+    if not empty_first:
+        assert result["timings"]["retrieve_ms"] == 0
     assert result["retrieved_chunks"][0]["video_id"] == "en2"
 
 

@@ -101,7 +101,7 @@ def _gold_index(gold):
     return index
 
 
-def load_ask_predictions(path, gold, *, selected=None):
+def load_ask_predictions(path, gold, *, selected=None, audit=None, repeat=1):
     """Load saved Ask rows and bind each one to exactly one gold case."""
     predictions = {}
     index = None
@@ -119,6 +119,8 @@ def load_ask_predictions(path, gold, *, selected=None):
             continue
         if case_id in predictions:
             raise ContractError(f"Duplicate prediction for {case_id}")
+        if audit is not None:
+            audit.record(case_id, repeat)
         validate_prediction(case, row)
         predictions[case_id] = row
     return predictions

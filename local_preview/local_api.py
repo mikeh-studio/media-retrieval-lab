@@ -3684,11 +3684,8 @@ class LocalRAGService:
              if variant["kind"] == "untranslated_fallback"}
             if cross_encoder else set()
         )
-        pattern = (
-            name_pattern(self.engine.library.videos)
-            if cross_encoder and evidence_options.rerank_query_mode == "strip_names"
-            else None
-        )
+        pattern = None
+        prepare_pattern = cross_encoder and evidence_options.rerank_query_mode == "strip_names"
 
         chunk_merge = (
             os.environ.get(MULTILINGUAL_CHUNK_MERGE_ENV, "").strip().lower()
@@ -3893,7 +3890,7 @@ class LocalRAGService:
 
         def run_scope(scope_ids, scope_label, route=None):
             """Retrieve inside one scope; ``route`` is the routing that chose it."""
-            nonlocal final_outcome
+            nonlocal final_outcome, pattern, prepare_pattern
             # Only shift-based pool scores compare across languages on the gap's
             # scale; z-scores are in standard deviations.
             route_scores = (
@@ -4149,7 +4146,11 @@ class LocalRAGService:
             selection_trace = None
             rerank_applied = False
             if cross_encoder:
-                with time_stage("rerank_ms"):
+                has_candidates = any(candidate_scopes)
+                with time_stage("rerank_ms", enabled=has_candidates):
+                    if has_candidates and prepare_pattern:
+                        pattern = name_pattern(self.engine.library.videos)
+                        prepare_pattern = False
                     selected_rows, selection_trace = select_evidence(
                         candidate_scopes,
                         source_ids=all_video_ids if scope_ids is None else scope_ids,
@@ -10138,6 +10139,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                 return
 
             if path in {"/v1/ask", "/v1/answer"}:
+                ask_started = time.perf_counter()
                 question = (body.get("question") or body.get("query") or "").strip()
                 if not question:
                     self._json(
@@ -10257,18 +10259,18 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                             "retrieval_details": retrieval["details"],
                         }
                     )
-                self._json(
-                    {
-                        "ok": True,
-                        "question": question,
-                        "k": k,
-                        "video_id": video_id,
-                        "retrieval_mode": retrieval["retrieval_mode"],
-                        "retrieval_details": retrieval["details"],
-                        "result_count": len(retrieval["results"]),
-                        **result,
-                    }
-                )
+                response = {
+                    "ok": True,
+                    "question": question,
+                    "k": k,
+                    "video_id": video_id,
+                    "retrieval_mode": retrieval["retrieval_mode"],
+                    "retrieval_details": retrieval["details"],
+                    "result_count": len(retrieval["results"]),
+                    **result,
+                }
+                response["timings"]["total_ms"] = (time.perf_counter() - ask_started) * 1000
+                self._json(response)
                 return
 
             self._json(

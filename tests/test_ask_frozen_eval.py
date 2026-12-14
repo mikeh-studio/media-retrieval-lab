@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from evals.contracts import ContractError, file_sha256
-from evals.summary import answer_runner, ask_dataset, ask_repeats
+from evals.summary import answer_quality, answer_runner, ask_dataset, ask_repeats
 from evals.summary.answer_quality import (
     JUDGE_TASK, aggregate, judge_case, load_judgments, load_qa_gold, score, validate_prediction,
 )
@@ -623,6 +623,64 @@ def test_failed_heldout_ask_leaves_a_durable_event(frozen, tmp_path, monkeypatch
     assert not (out / "aggregate.json").exists()
 
 
+@pytest.mark.parametrize("invalid_second", [True, False])
+def test_saved_heldout_audit_precedes_validation(tmp_path, monkeypatch, invalid_second):
+    gold = _split_gold(tmp_path)
+    out = tmp_path / "saved"
+    audit = out / "heldout-access.jsonl"
+    paths = [tmp_path / "one.jsonl", tmp_path / "two.jsonl"]
+    for number, path in enumerate(paths, 1):
+        prediction = mock_prediction("Question 2?")
+        if invalid_second and number == 2:
+            prediction["usage"] = {"output_tokens": -1}
+        path.write_bytes(encode_rows([
+            {"label_id": "item_1", "selected_source_ids": ["a"], "prediction": mock_prediction("Question 1?")},
+            {"label_id": "item_2", "selected_source_ids": ["a"], "prediction": prediction},
+        ]))
+
+    checked = []
+
+    def check_audit(case, row):
+        checked.append((case["case_id"], len(checked) + 1))
+        events = [json.loads(line) for line in audit.read_text().splitlines()]
+        assert [(event["case_id"], event["repeat"]) for event in events] == checked
+        validate_prediction(case, row)
+
+    monkeypatch.setattr(answer_quality, "validate_prediction", check_audit)
+    args = ("run", "--gold", gold, "--split", "heldout", "--confirm-heldout",
+            "--out", out, "--repeats", 2, "--predictions", *paths)
+    if invalid_second:
+        monkeypatch.setattr(answer_runner, "_llm", lambda _: lambda **kw: pytest.fail("Unexpected judge"))
+        with pytest.raises(SystemExit):
+            invoke(*args, "--judge", "codex_cli", "--model", "fake")
+        assert list(out.iterdir()) == [audit]
+    else:
+        invoke(*args)
+        events = [json.loads(line) for line in audit.read_text().splitlines()]
+        assert len(events) == 2
+        assert read_json(out / "aggregate.json")["heldout_accesses"] == events
+        for number, event in enumerate(events, 1):
+            result = read_json(out / f"run-{number:03}" / "results.json")
+            assert result["heldout_accesses"] == [event]
+    assert checked == [("split/item_2", 1), ("split/item_2", 2)]
+
+
+@pytest.mark.parametrize("command", ["judge", "report"])
+def test_standalone_heldout_audits_question_mismatch(tmp_path, command, capsys):
+    path = tmp_path / "predictions.jsonl"
+    path.write_bytes(encode_rows([{
+        "label_id": "item_2", "selected_source_ids": ["a"], "prediction": mock_prediction("Wrong?"),
+    }]))
+    out = tmp_path / command
+    flags = ("--judge", "codex_cli") if command == "judge" else ()
+    with pytest.raises(SystemExit):
+        invoke(command, "--gold", _split_gold(tmp_path), "--split", "heldout", "--confirm-heldout",
+               "--predictions", path, "--out", out, *flags)
+    assert "different question" in capsys.readouterr().err
+    audit = out.with_suffix(".heldout-access.jsonl") if flags else out / "heldout-access.jsonl"
+    assert json.loads(audit.read_text())["case_id"] == "split/item_2"
+
+
 def test_compare_bootstraps_pooled_rates_and_checks_dataset_hash(tmp_path):
     def make(path, rows, digest="a" * 64, *, judged=False):
         write_json(path, {
@@ -704,6 +762,23 @@ def test_saved_repeats_validate_telemetry_before_judging_or_writing(tmp_path, mo
     aggregate = read_json(out / "aggregate.json")
     assert aggregate["usage"]["input_tokens"] == {"sum": 8, "mean": 8, "n": 1}
     assert aggregate["timings"]["total_ms"]["mean"] == 1.5
+
+
+def test_saved_repeats_reject_pooled_overflow_before_judging_or_writing(tmp_path, monkeypatch, capsys):
+    gold = gold_file(tmp_path, [label(1, ["a"])])
+    paths = [tmp_path / "one.jsonl", tmp_path / "two.jsonl"]
+    for path in paths:
+        path.write_bytes(encode_rows([{
+            "label_id": "item_1", "selected_source_ids": ["a"],
+            "prediction": {**mock_prediction("Question 1?"), "usage": {"output_tokens": 1e308}},
+        }]))
+    out = tmp_path / "saved"
+    monkeypatch.setattr(answer_runner, "_llm", lambda _: lambda **kw: pytest.fail("Unexpected judge"))
+    with pytest.raises(SystemExit):
+        invoke("run", "--gold", gold, "--out", out, "--repeats", 2, "--predictions", *paths,
+               "--judge", "codex_cli", "--model", "fake")
+    assert "pooled telemetry" in capsys.readouterr().err
+    assert not out.exists() or not list(out.iterdir())
 
 
 def test_saved_repeats_use_no_provider_and_require_complete_distinct_exports(

@@ -389,14 +389,14 @@ def main(argv=None):
         if args.command == "run":
             _run(args, all_gold, gold, digest, split)
             return
-        predictions = load_ask_predictions(args.predictions, all_gold, selected=gold)
-        if not predictions:
-            raise ContractError(f"No predictions for the {split} split")
         audit_path = (
             args.out.with_suffix(".heldout-access.jsonl")
             if args.command == "judge" else args.out / "heldout-access.jsonl"
         )
         audit = HeldoutAudit(audit_path, split, digest, args.command, validate_output=require_private)
+        predictions = load_ask_predictions(args.predictions, all_gold, selected=gold, audit=audit)
+        if not predictions:
+            raise ContractError(f"No predictions for the {split} split")
         if args.command == "judge":
             require_private(args.out)
             if args.out.exists() or args.out.is_symlink():
@@ -404,7 +404,6 @@ def main(argv=None):
             llm = _llm(args)
             rows = []
             for case_id in sorted(predictions):
-                audit.record(case_id, 1)
                 rows.append(judge_case(gold[case_id], predictions[case_id], llm))
             with _output_lock(args.out.parent):
                 if args.out.exists() or args.out.is_symlink():
@@ -412,8 +411,6 @@ def main(argv=None):
                 write_atomic(args.out, encode_rows(rows))
             return
         require_private(args.out / "results.json")
-        for case_id in sorted(predictions):
-            audit.record(case_id, 1)
         judgments = (
             load_judgments(args.judgments, gold, predictions) if args.judgments else None
         )

@@ -741,6 +741,8 @@ def test_ask_route_uses_video_first_only_for_all_videos(
     monkeypatch, request_overrides, expected_k, expected_route
 ):
     calls = []
+    elapsed = 0.0
+    monkeypatch.setattr(local_api.time, "perf_counter", lambda: elapsed)
 
     class StubService:
         def retrieve_video_first(self, question, **kwargs):
@@ -764,7 +766,8 @@ def test_ask_route_uses_video_first_only_for_all_videos(
             return {"retrieval_mode": "hybrid", "details": {}, "results": []}
 
         def save_ask_history(self, row):
-            pass
+            nonlocal elapsed
+            elapsed += 0.125
 
         def ask_with_sources(self, question, sources, **kwargs):
             return {
@@ -795,6 +798,9 @@ def test_ask_route_uses_video_first_only_for_all_videos(
     local_api.Handler.do_POST(handler)
 
     assert handler.response_status == 200
+    timings = handler.response_payload["timings"]
+    assert timings["total_ms"] == (125 if "video_id" in request_overrides else 0)
+    assert timings["retrieve_ms"] == 0
     assert len(calls) == 1
     route, kwargs = calls[0]
     assert route == expected_route
