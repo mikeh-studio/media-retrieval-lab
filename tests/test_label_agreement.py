@@ -199,3 +199,54 @@ def test_report_rejects_owner_rows_from_a_different_sample():
     bad = [{**good[0], "label_provenance": {"audit_sample_sha256": "0" * 64}}]
     with pytest.raises(ContractError, match="different sample"):
         la.build_report(rows, bad)
+
+
+def test_blind_view_is_an_allowlist():
+    row = {**fixture_rows()[0], "model_rationale": "x", "model_confidence": 0.9, "extra": 1}
+    assert set(la.blind_view(row)) == {
+        "item_id", "query", "language", "chunk_text", "language_direction"}
+
+
+def test_u2028_inside_strings_does_not_split_records(tmp_path):
+    rows = [{**r, "chunk_text": f"line one two three {i}"}
+            for i, r in enumerate(fixture_rows()[:6])]
+    labels = tmp_path / "labels.jsonl"
+    la.write_json_rows(labels, rows)
+    assert len(la.read_json_rows(labels)) == 6
+    sample = tmp_path / "sample.jsonl"
+    assert la.main(["sample", "--labels", str(labels), "--n", "4", "--strata", "model_grade",
+                    "--out", str(sample)]) == 0
+    text = sample.read_bytes().decode("utf-8")
+    assert len(la.parse_jsonl(text)) == 4
+    assert la.sample_sha256(text) == la.sample_sha256(la.read_json_rows(sample))
+    owner = tmp_path / "owner.jsonl"
+    la.write_json_rows(owner, [{"item_id": r["item_id"], "owner_grade": 1} for r in la.parse_jsonl(text)])
+    assert la.main(["report", "--sample", str(sample), "--owner", str(owner),
+                    "--out", str(tmp_path / "r.json")]) == 0
+
+
+def test_sample_hash_ignores_key_order_and_spacing():
+    rows = fixture_rows()[:3]
+    reordered = "\n".join(json.dumps(dict(reversed(list(r.items()))), indent=None) for r in rows)
+    assert la.sample_sha256(reordered) == la.sample_sha256(rows)
+
+
+def test_bootstrap_resamples_within_strata():
+    # Stratum A: 25 x (model 0, owner 0). Stratum B: 25 x (model 1, owner 2).
+    # Diagonal 25/50 = 0.5; rows 25,25,0 and columns 25,0,25 give pe = 625/2500 = 0.25;
+    # kappa = 0.25/0.75 = 1/3. Within-stratum resampling cannot change it, so the
+    # interval is exactly 0.33 (a naive item bootstrap would swing widely).
+    pairs = [(0, 0)] * 25 + [(1, 2)] * 25
+    result = la.agreement(pairs, strata=["A"] * 25 + ["B"] * 25, bootstrap_samples=200)
+    interval = result["kappa_ci95"]
+    assert round(result["kappa"], 2) == 0.33
+    assert interval["lower"] == interval["upper"] == pytest.approx(1 / 3)
+    assert "within strata" in interval["method"]
+    naive = la.agreement(pairs, bootstrap_samples=200)["kappa_ci95"]
+    assert naive["upper"] - naive["lower"] > 0.1
+
+
+def test_report_uses_sample_strata():
+    rows = [{**r, "stratum": "A" if r["model_grade"] == 0 else "B"} for r in fixture_rows()]
+    owner = [{"item_id": r["item_id"], "owner_grade": r["model_grade"]} for r in rows]
+    assert la.build_report(rows, owner, bootstrap_samples=20)["kappa_ci95"]["lower"] == 1.0

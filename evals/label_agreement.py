@@ -16,17 +16,20 @@ import argparse
 import hashlib
 import json
 import random
+import re
 import sys
 from pathlib import Path
 
 from evals.contracts import ContractError, require_private
-from evals.statistics import bootstrap_question_delta_ci
+from evals.statistics import _percentile
 
 SCHEMA = "retrieval-relevance-audit/v1"
 GRADES = (0, 1, 2)
 MAX_SAMPLE_ROWS = 500
-# Fields that would reveal the model's judgment; hidden from the owner until graded.
-HIDDEN_FIELDS = ("model_grade", "flagged", "stratum")
+# The only fields the owner sees before grading an item. Everything else (model
+# grade, rationale, confidence, flags, stratum, ...) stays on the server until reveal.
+VISIBLE_FIELDS = ("item_id", "query", "language", "chunk_text", "language_direction")
+MAX_SAMPLE_BYTES = 10_000_000
 
 
 def _text(value, name):
@@ -78,31 +81,38 @@ def strip_reserved(row):
     return {key: value for key, value in row.items() if key not in RESERVED_FIELDS}
 
 
+def jsonl_lines(text):
+    """Non-blank lines, split only on LF or CRLF (U+2028 and U+2029 stay in strings)."""
+    return [line for line in re.split(r"\r?\n", text) if line.strip()]
+
+
 def parse_jsonl(text):
     """Parse JSONL text into rows."""
     try:
-        return [json.loads(line) for line in text.splitlines() if line.strip()]
+        return [json.loads(line) for line in jsonl_lines(text)]
     except json.JSONDecodeError as exc:
         raise ContractError(f"Invalid JSONL: {exc}") from exc
 
 
 def sample_sha256(source):
-    """SHA-256 of a sample's JSONL text (non-blank lines, stripped, newline-joined).
+    """SHA-256 of a sample's canonical JSONL (parsed rows, sorted keys, compact LF lines).
 
-    Pass the file's text to hash it exactly as written; pass parsed rows to hash
-    their canonical JSONL form, which matches files written by the ``sample`` command.
+    Pass parsed rows or the file text; both give the same value, so key order and
+    spacing in the file do not change a sample's identity.
     """
-    if not isinstance(source, str):
-        source = "\n".join(
-            json.dumps(row, ensure_ascii=False, sort_keys=True) for row in source
-        )
-    lines = [line.strip() for line in source.splitlines() if line.strip()]
-    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+    rows = parse_jsonl(source) if isinstance(source, str) else source
+    canonical = "\n".join(json.dumps(row, ensure_ascii=False, sort_keys=True) for row in rows)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def file_sha256(text):
+    """SHA-256 of the file text as written (provenance only, never identity)."""
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def blind_view(row):
-    """The row without the fields that reveal the model's judgment."""
-    return {key: value for key, value in row.items() if key not in HIDDEN_FIELDS}
+    """Only the allowlisted passage fields of a row."""
+    return {key: row[key] for key in VISIBLE_FIELDS if key in row}
 
 
 def _stratum(row, keys):
@@ -207,8 +217,37 @@ def _binary(pairs, threshold):
     }
 
 
-def agreement(pairs, *, bootstrap_samples=2000, seed=0):
-    """Agreement metrics for ``(model_grade, owner_grade)`` pairs."""
+def stratified_kappa_ci(pairs, strata, *, seed=0, samples=2000):
+    """95% percentile interval for kappa, resampling items within their strata.
+
+    Each replicate redraws every stratum to its original size with replacement, so
+    the interval is conditional on the sample's stratum quotas.
+    """
+    groups = {}
+    for pair, stratum in zip(pairs, strata):
+        groups.setdefault(stratum, []).append(pair)
+    ordered = [groups[key] for key in sorted(groups)]
+    rng = random.Random(seed)
+    estimates = []
+    for _ in range(samples):
+        drawn = [pair for group in ordered for pair in rng.choices(group, k=len(group))]
+        value = cohen_kappa(confusion_matrix(drawn))
+        if value is not None:
+            estimates.append(value)
+    estimates.sort()
+    return {
+        "lower": _percentile(estimates, 0.025) if estimates else None,
+        "upper": _percentile(estimates, 0.975) if estimates else None,
+        "valid_samples": len(estimates),
+        "method": "bootstrap resampling items within strata; conditional on the stratum quotas",
+    }
+
+
+def agreement(pairs, *, bootstrap_samples=2000, seed=0, strata=None):
+    """Agreement metrics for ``(model_grade, owner_grade)`` pairs.
+
+    ``strata`` optionally gives one stratum label per pair for the bootstrap.
+    """
     pairs = list(pairs)
     if not pairs:
         raise ContractError("No graded pairs to compare")
@@ -222,20 +261,15 @@ def agreement(pairs, *, bootstrap_samples=2000, seed=0):
             "agreement": matrix[grade][grade] / count if count else None,
         }
 
-    by_index = dict(enumerate(pairs))
-
-    def statistic(indexes):
-        return cohen_kappa(confusion_matrix([by_index[index] for index in indexes]))
-
-    interval = bootstrap_question_delta_ci(
-        [f"{index:06d}" for index in by_index], lambda ids: statistic([int(i) for i in ids]),
+    interval = stratified_kappa_ci(
+        pairs, strata if strata is not None else ["all"] * total,
         seed=seed, samples=bootstrap_samples,
     )
     return {
         "n": total,
         "exact_agreement": sum(matrix[i][i] for i in GRADES) / total,
         "kappa": cohen_kappa(matrix),
-        "kappa_ci95": {key: interval[key] for key in ("lower", "upper", "valid_samples")},
+        "kappa_ci95": interval,
         "weighted_kappa": weighted_kappa(matrix),
         "confusion_matrix": {"rows": "model_grade", "columns": "owner_grade", "counts": matrix},
         "per_model_grade": per_grade,
@@ -259,12 +293,12 @@ def owner_grades(rows):
     return grades
 
 
-def build_report(sample, owner, *, bootstrap_samples=2000, seed=0, sample_hash=None):
+def build_report(sample, owner, *, bootstrap_samples=2000, seed=0):
     """Join sample rows with owner grades by item_id and compute agreement."""
     sample = validate_rows(list(sample))
     grades = owner_grades(owner)
     owner_rows = owner if isinstance(owner, list) else []
-    expected = sample_hash or sample_sha256(sample)
+    expected = sample_sha256(sample)
     for row in owner_rows:
         recorded = (row.get("label_provenance") or {}).get("audit_sample_sha256") if isinstance(row, dict) else None
         if recorded is not None and recorded != expected:
@@ -288,24 +322,28 @@ def build_report(sample, owner, *, bootstrap_samples=2000, seed=0, sample_hash=N
         "ungraded": len(sample) - len(graded),
         "scored_grade": "first blind owner_grade; post-reveal changes are not scored",
         "revised_after_reveal": revised,
-        **agreement(pairs, bootstrap_samples=bootstrap_samples, seed=seed),
+        **agreement(
+            pairs, bootstrap_samples=bootstrap_samples, seed=seed,
+            strata=[str(row.get("stratum", "all")) for row in graded],
+        ),
     }
 
 
 def read_json_rows(path):
     """Read a JSON array, a JSON object, or JSONL."""
-    text = Path(path).read_text(encoding="utf-8")
+    with open(path, encoding="utf-8", newline="") as handle:  # no newline translation
+        text = handle.read()
     try:
         value = json.loads(text)
     except json.JSONDecodeError:
-        return [json.loads(line) for line in text.splitlines() if line.strip()]
+        return parse_jsonl(text)
     if isinstance(value, dict) and "item_id" in value:
         return [value]  # a single-record JSONL file; an {id: grade} map has no item_id key
     return value
 
 
 def write_json_rows(path, rows):
-    with open(path, "w", encoding="utf-8") as handle:
+    with open(path, "w", encoding="utf-8", newline="\n") as handle:
         for row in rows:
             handle.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
 
@@ -340,7 +378,6 @@ def main(argv=None):
             result = build_report(
                 read_json_rows(args.sample), read_json_rows(args.owner),
                 bootstrap_samples=args.bootstrap_samples, seed=args.seed,
-                sample_hash=sample_sha256(args.sample.read_text(encoding="utf-8")),
             )
             args.out.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             print(f"Wrote agreement report for {result['graded']} items to {args.out}")

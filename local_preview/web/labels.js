@@ -502,7 +502,8 @@ async function mutate(action, body) {
 function grade(value) {
   if (!state.draft || state.saving || state.draft.status === "finalized") return;
   const row = { id: currentItem().id, grade: value };
-  if ($("relevanceNote").value.trim()) row.note = $("relevanceNote").value.trim();
+  // Always send the note so clearing it is stored; the server treats "" as clear.
+  row.note = $("relevanceNote").value.trim();
   void mutate("review", { decisions: [row] });
 }
 

@@ -716,16 +716,21 @@ class LabelDraftService:
     def import_retrieval_relevance_audit(self, rows=None, jsonl=None):
         """Import an audit sample; model grades stay hidden until the owner grades.
 
-        ``jsonl`` is the sample file's exact text and is what gets hashed, so the
-        hash equals the one the report computes from the file. Rows are an
-        alternative input, hashed in canonical JSONL form.
+        The draft identity is the hash of the canonical parsed rows, so the same rows
+        in a different key order or spacing resume the same draft. ``jsonl`` is the
+        file text; its own hash is stored for provenance only. The text is limited to
+        10 MB (UTF-8 bytes) after decoding.
         """
+        file_hash = None
         try:
             if jsonl is not None:
                 if not isinstance(jsonl, str):
                     raise ContractError("jsonl must be text")
+                if len(jsonl.encode("utf-8")) > label_agreement.MAX_SAMPLE_BYTES:
+                    raise ContractError("Audit sample exceeds the 10 MB limit.")
+                file_hash = label_agreement.file_sha256(jsonl)
                 rows = label_agreement.parse_jsonl(jsonl)
-            sample_hash = label_agreement.sample_sha256(jsonl if jsonl is not None else rows)
+            sample_hash = label_agreement.sample_sha256(rows)
             rows = label_agreement.validate_rows(rows)
         except (ContractError, TypeError) as exc:
             raise LabelDraftError("INVALID_AUDIT_SAMPLE", str(exc)) from exc
@@ -742,7 +747,10 @@ class LabelDraftService:
             "updated_at": now,
             "sources": [],
             "notes": "",
-            "label_provenance": {"audit_sample_sha256": sample_hash, "blind_review": True},
+            "label_provenance": {
+                "audit_sample_sha256": sample_hash, "blind_review": True,
+                **({"audit_file_sha256": file_hash} if file_hash else {}),
+            },
             "items": [
                 {"id": f"item_{index}", "source_id": "", "review": None, "judgment": row}
                 for index, row in enumerate(rows, start=1)
@@ -980,32 +988,37 @@ class LabelDraftService:
                         raise LabelDraftError("INVALID_REVIEW", "Grade must be 0, 1, or 2.")
                     review = {"decision": "graded", "grade": grade}
                     note = row.get("note")
-                    if note is not None:
-                        if not isinstance(note, str) or len(note) > MAX_LABEL_TEXT:
-                            raise LabelDraftError(
-                                "INVALID_REVIEW", "A note may contain up to 4000 characters."
-                            )
-                        if note.strip():
-                            review["note"] = note.strip()
+                    if note is not None and (not isinstance(note, str) or len(note) > MAX_LABEL_TEXT):
+                        raise LabelDraftError(
+                            "INVALID_REVIEW", "A note may contain up to 4000 characters."
+                        )
                     previous = items[item_id]["review"]
+                    # An explicit note (even empty) replaces the stored note; an absent
+                    # one keeps it. An empty note clears it.
+                    stored_note = (
+                        (note or "").strip() if "note" in row
+                        else (previous or {}).get("note", "")
+                    )
+                    if stored_note:
+                        review["note"] = stored_note
                     current = (
                         None if previous is None
                         else previous.get("post_reveal_grade", previous["grade"])
                     )
                     if previous is not None and grade == current:
                         # Same grade again (e.g. to save a note): not a revision.
-                        review = {**previous}
-                        if "note" in row:
-                            review.pop("note", None)
-                            if isinstance(row["note"], str) and row["note"].strip():
-                                review["note"] = row["note"].strip()
+                        review = {**previous, **{k: v for k, v in review.items() if k != "note"}}
+                        review.pop("note", None)
+                        if stored_note:
+                            review["note"] = stored_note
                     elif previous is not None:
                         # The first blind grade is the scored one; a change after the
                         # reveal is kept beside it and never replaces it.
                         review = {
-                            **previous, "revised": True, "post_reveal_grade": grade,
+                            **{k: v for k, v in previous.items() if k != "note"},
+                            "revised": True, "post_reveal_grade": grade,
                             "post_reveal_at": self.clock(),
-                            **({"note": review["note"]} if "note" in review else {}),
+                            **({"note": stored_note} if stored_note else {}),
                         }
                     items[item_id]["review"] = review
                     continue

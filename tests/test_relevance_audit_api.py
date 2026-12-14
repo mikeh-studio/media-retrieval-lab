@@ -7,6 +7,7 @@ import pytest
 os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 from evals import label_agreement as la
+from local_preview.label_drafts import LabelDraftError
 from tests.test_eval_generator_api import _request, local_api
 from tests.test_label_agreement import FIXTURE, fixture_rows
 from tests.test_label_drafts import workflow as workflow  # noqa: F401
@@ -170,6 +171,58 @@ def test_reserved_review_fields_in_imported_rows_do_not_leak(api):
         assert row["owner_grade"] == grade
         assert not {"revised", "post_reveal_grade", "post_reveal_at", "review_note"} & row.keys()
         assert "old" not in row["label_provenance"]
+
+
+def test_only_allowlisted_fields_are_visible_before_grading(api):
+    rows = [{**r, "model_rationale": "because", "model_confidence": 0.9} for r in fixture_rows()[:2]]
+    draft = request("POST", PATH, {"rows": rows})[1]["draft"]
+    for item in draft["items"]:
+        assert set(item["judgment"]) <= {
+            "item_id", "query", "language", "chunk_text", "language_direction"}
+    path = f"/v1/labels/drafts/{draft['draft_id']}"
+    revealed = request("POST", f"{path}/review", {"decisions": [{"id": "item_1", "grade": 1}]})[1]
+    assert revealed["draft"]["items"][0]["judgment"]["model_rationale"] == "because"
+    assert "model_rationale" not in revealed["draft"]["items"][1]["judgment"]
+
+
+def test_reformatted_reimport_resumes_the_same_draft(api):
+    rows = fixture_rows()[:3]
+    text = "".join(json.dumps(r) + "\n" for r in rows)
+    draft = request("POST", PATH, {"jsonl": text})[1]["draft"]
+    path = f"/v1/labels/drafts/{draft['draft_id']}"
+    request("POST", f"{path}/review", {"decisions": [{"id": "item_1", "grade": 2}]})
+    again = "\r\n".join(json.dumps(dict(reversed(list(r.items()))), indent=None, separators=(",", ":"))
+                         for r in rows)
+    resumed = request("POST", PATH, {"jsonl": again})[1]["draft"]
+    assert resumed["draft_id"] == draft["draft_id"]
+    assert resumed["items"][0]["review"]["grade"] == 2
+    assert "model_grade" not in resumed["items"][1]["judgment"]
+
+
+def test_note_can_be_cleared_on_same_grade_and_regrade(api):
+    _, draft = import_sample()
+    path = f"/v1/labels/drafts/{draft['draft_id']}/review"
+
+    def review(**body):
+        payload = request("POST", path, {"decisions": [{"id": "item_1", **body}]})[1]
+        return payload["draft"]["items"][0]["review"]
+
+    assert review(grade=1, note="keep")["note"] == "keep"
+    assert "note" not in review(grade=1, note="")
+    review(grade=1, note="again")
+    assert review(grade=1)["note"] == "again"  # absent note keeps the stored one
+    regraded = review(grade=2, note="")
+    assert "note" not in regraded and regraded["grade"] == 1 and regraded["post_reveal_grade"] == 2
+
+
+def test_sample_text_limit_is_on_decoded_bytes_with_larger_transport_cap(api):
+    assert local_api.RELEVANCE_AUDIT_TRANSPORT_LIMIT >= 6 * la.MAX_SAMPLE_BYTES
+    too_big = " " * (la.MAX_SAMPLE_BYTES + 1)
+    # Called on the service: the socketpair test client cannot send a body this large.
+    with pytest.raises(LabelDraftError, match="10 MB"):
+        api.import_retrieval_relevance_audit(jsonl=too_big)
+    ok = "".join(json.dumps(r) + "\n" for r in fixture_rows()[:2])
+    assert api.import_retrieval_relevance_audit(jsonl=ok)["task"] == "retrieval_relevance_audit"
 
 
 def test_import_route_requires_browser_session():
