@@ -55,7 +55,7 @@ load_app_environment(ROOT_DIR)
 
 from browser_boundary import BrowserBoundary  # noqa: E402
 from local_preview.ask_telemetry import (  # noqa: E402
-    AskTelemetry, begin_provider_call, provider_usage, record_stage, time_stage,
+    AskTelemetry, begin_provider_call, provider_usage, time_stage,
 )
 from local_preview.audio_ingest import AudioIngestQueue, IngestJob  # noqa: E402
 from local_preview.audio_media import VIDEO_TYPES, serve_media  # noqa: E402
@@ -4149,18 +4149,17 @@ class LocalRAGService:
             selection_trace = None
             rerank_applied = False
             if cross_encoder:
-                selected_rows, selection_trace = select_evidence(
-                    candidate_scopes,
-                    source_ids=all_video_ids if scope_ids is None else scope_ids,
-                    options=evidence_options,
-                    k=k,
-                    reranker=self._get_evidence_reranker(evidence_options),
-                    chunk_identity=self._chunk_identity,
-                    pattern=pattern,
-                    untranslated_languages=untranslated_languages,
-                )
-                if selection_trace["candidate_count"]:
-                    record_stage("rerank_ms", selection_trace["latency_ms"])
+                with time_stage("rerank_ms"):
+                    selected_rows, selection_trace = select_evidence(
+                        candidate_scopes,
+                        source_ids=all_video_ids if scope_ids is None else scope_ids,
+                        options=evidence_options,
+                        k=k,
+                        reranker=self._get_evidence_reranker(evidence_options),
+                        chunk_identity=self._chunk_identity,
+                        pattern=pattern,
+                        untranslated_languages=untranslated_languages,
+                    )
                 rerank_applied = selection_trace["effective_mode"] == "cross_encoder"
                 if rerank_applied:
                     retrieval = {**retrieval, "results": selected_rows}

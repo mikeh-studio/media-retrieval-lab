@@ -264,7 +264,10 @@ New Ask predictions keep the server's `timings` and `usage` inside each row's
 `prediction`. Timings are milliseconds for video routing (including query
 translation), chunk retrieval, cross-encoder or enabled feedback reranking, the answer provider
 call, and the whole Ask pipeline (`route_ms`, `retrieve_ms`, `rerank_ms`,
-`generate_ms`, `total_ms`). Skipped stages are null. Total time includes
+`generate_ms`, `total_ms`). For routed cross-encoder requests, `rerank_ms`
+includes building the candidate pool, scoring and selecting rows across all
+attempts. The evidence selection trace measures scoring alone.
+Skipped stages are null. Total time includes
 grounding and response preparation, and excludes HTTP transport and judging.
 
 Usage sums provider-reported `input_tokens`, `output_tokens`, and
@@ -274,8 +277,9 @@ no call ran. A reported zero is retained. `usage_source` is `provider` when
 any counter is known and `unavailable` otherwise. Repeat aggregates pool
 individual answers across runs. They report timing distributions with p50/p95
 (linear interpolation), token sums and means with per-counter counts, and
-`usage.known_cases` for answers with any known counter. Missing telemetry in
-older predictions contributes no samples.
+`usage.known_cases` for answers with any known counter. Timing and token values
+must be finite, non-negative numbers. Missing or null values contribute no
+samples. The runner validates all saved repeats before judging or writing results.
 
 Each gold file must sit next to its `.manifest.json`, and its SHA-256 must match.
 Only approved or edited rows are scored. A prediction row binds to a label by

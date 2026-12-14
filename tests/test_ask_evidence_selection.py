@@ -30,7 +30,16 @@ def service(monkeypatch):
     monkeypatch.delenv("YT_RAG_EVIDENCE_SELECTION", raising=False)
     monkeypatch.delenv("YT_RAG_MULTILINGUAL_CHUNK_MERGE", raising=False)
     monkeypatch.delenv("YT_RAG_MULTILINGUAL_POOL_GAP", raising=False)
-    monkeypatch.setattr(local_api.time, "perf_counter", lambda: 0.0)
+    elapsed = 0.0
+
+    def timed_selection(*args, **kwargs):
+        nonlocal elapsed
+        result = select_evidence(*args, **kwargs)
+        elapsed += 0.040  # Pool construction, scoring and final selection.
+        return result
+
+    monkeypatch.setattr(local_api, "select_evidence", timed_selection)
+    monkeypatch.setattr(local_api.time, "perf_counter", lambda: elapsed)
     monkeypatch.setattr(evidence_selection, "perf_counter", cycle((0.0, 0.025)).__next__)
     monkeypatch.setattr(
         local_api, "assess_grounded_answer_evidence",
@@ -156,7 +165,17 @@ def test_cross_encoder_api_scores_one_pool_in_the_chunk_language(service, monkey
         "chunk_id": "en2:0", "video_id": "en2", "rank": 1, "rerank_score": 0.99,
     }
     assert trace["candidates"][1]["language"] == "ja"
-    assert result["timings"]["rerank_ms"] == trace["latency_ms"] == trace["total_latency_ms"] == 25
+    assert trace["latency_ms"] == trace["total_latency_ms"] == 25
+
+
+def test_routed_ask_charges_full_selection_to_reranking(service, monkeypatch):
+    scorer = CrossEncoderReranker(score_fn=lambda pairs: [0.9] * len(pairs))
+    monkeypatch.setattr(service, "_get_evidence_reranker", lambda options: scorer)
+    status, result = _ask(evidence_selection="cross_encoder")
+    assert status == 200
+    assert result["retrieval_details"]["evidence_selection"]["latency_ms"] == 25
+    assert result["timings"]["rerank_ms"] == 40
+    assert result["timings"]["retrieve_ms"] == 0
 
 
 def test_candidate_budget_is_balanced_across_sources_not_languages(service, monkeypatch):
@@ -388,7 +407,8 @@ def test_routing_rechecks_selected_chunks_before_expanding(service, monkeypatch)
     assert [stage["scope"] for stage in stages] == ["routed_top_k", "routed_expanded"]
     assert [stage["sufficient"] for stage in stages] == [False, True]
     assert result["timings"]["route_ms"] == 3
-    assert result["timings"]["rerank_ms"] == details["evidence_selection"]["total_latency_ms"] == 50
+    assert details["evidence_selection"]["total_latency_ms"] == 50
+    assert result["timings"]["rerank_ms"] == 80
     assert result["retrieved_chunks"][0]["video_id"] == "en2"
 
 

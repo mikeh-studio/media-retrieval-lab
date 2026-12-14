@@ -166,12 +166,15 @@ def run_repeats(*, all_gold, gold, dataset_hash, config, out, paths, ask, llm):
         for directory in run_dirs:
             _reserve(directory)
         audit = HeldoutAudit(out / "heldout-access.jsonl", config["split"], dataset_hash, "run")
+        # Validate every saved repeat before judging or writing the first one.
+        saved_runs = []
+        for number, path in enumerate(paths or (), start=1):
+            saved = load_ask_predictions(path, all_gold, selected=gold)
+            if saved.keys() != gold.keys():
+                raise ContractError(f"Repeat {number} predictions must cover the selected split")
+            saved_runs.append(saved)
         for number, directory in enumerate(run_dirs, start=1):
-            saved = None
-            if paths:
-                saved = load_ask_predictions(paths[number - 1], all_gold, selected=gold)
-                if saved.keys() != gold.keys():
-                    raise ContractError(f"Repeat {number} predictions must cover the selected split")
+            saved = saved_runs[number - 1] if paths else None
             start = len(audit.events)
             predictions, judgments = {}, {}
             for case_id, case in sorted(gold.items()):

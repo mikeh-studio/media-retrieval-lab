@@ -1,6 +1,7 @@
 """Score grounded Ask answers: claim support, citation precision, facts and abstention."""
 
 import json
+import math
 import random
 import re
 
@@ -9,6 +10,7 @@ from evals.summary.ask_dataset import gold_source_ids, validate_gold_row
 from evals.summary.dataset import by_key, objects, read_jsonl, require_input_path, text
 from evals.summary.judge import DATA_RULE, decode_judge_reply
 from evals.summary.predictions import record_sha256
+from local_preview.ask_telemetry import TIMING_FIELDS, TOKEN_FIELDS
 
 
 PROMPT_VERSION = "answer_quality_v1"
@@ -134,6 +136,18 @@ def validate_prediction(case, row):
         raise ContractError(f"Prediction for {case_id} answers a different question")
     text(prediction.get("answer"), f"{case_id} answer")
     objects(prediction.get("citations"), f"{case_id} citations")
+    for group, fields in (("timings", TIMING_FIELDS), ("usage", TOKEN_FIELDS)):
+        telemetry = prediction.get(group)
+        if telemetry is None:
+            continue
+        if not isinstance(telemetry, dict):
+            raise ContractError(f"{case_id} {group} must be an object or null")
+        for field in fields:
+            value = telemetry.get(field)
+            if value is not None and (type(value) not in (int, float) or not 0 <= value < math.inf):
+                raise ContractError(
+                    f"{case_id} {group}.{field} must be a finite non-negative number or null"
+                )
 
 
 def _sentences(text_value):

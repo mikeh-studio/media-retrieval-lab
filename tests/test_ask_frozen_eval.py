@@ -10,7 +10,7 @@ import pytest
 from evals.contracts import ContractError, file_sha256
 from evals.summary import answer_runner, ask_dataset, ask_repeats
 from evals.summary.answer_quality import (
-    JUDGE_TASK, aggregate, judge_case, load_judgments, load_qa_gold, score,
+    JUDGE_TASK, aggregate, judge_case, load_judgments, load_qa_gold, score, validate_prediction,
 )
 from evals.summary.ask_dataset import load_frozen
 from evals.summary.judge import DATA_RULE
@@ -665,6 +665,45 @@ def test_freeze_keeps_renamed_channels_with_the_same_id_together(tmp_path):
     first, second, other = read_json(output)["cases"]
     assert first["split"] == second["split"] == "dev"
     assert other["split"] == "heldout"
+
+
+@pytest.mark.parametrize("telemetry, field", [
+    ({"usage": []}, "usage"),
+    ({"timings": False}, "timings"),
+    ({"usage": {"cached_input_tokens": True}}, "usage.cached_input_tokens"),
+    ({"usage": {"output_tokens": -1}}, "usage.output_tokens"),
+    ({"timings": {"retrieve_ms": -0.5}}, "timings.retrieve_ms"),
+    ({"timings": {"total_ms": float("inf")}}, "timings.total_ms"),
+    ({"timings": {"rerank_ms": float("nan")}}, "timings.rerank_ms"),
+])
+def test_prediction_rejects_invalid_telemetry(telemetry, field):
+    case = {"case_id": "demo", "question": "How?"}
+    with pytest.raises(ContractError, match=field):
+        validate_prediction(case, {"prediction": {**mock_prediction("How?"), **telemetry}})
+
+
+def test_saved_repeats_validate_telemetry_before_judging_or_writing(tmp_path, monkeypatch, capsys):
+    gold = gold_file(tmp_path, [label(1, ["a"])])
+    row = {"label_id": "item_1", "selected_source_ids": ["a"],
+           "prediction": {**mock_prediction("Question 1?"), "timings": None, "usage": None}}
+    first, second = tmp_path / "one.jsonl", tmp_path / "two.jsonl"
+    first.write_bytes(encode_rows([row]))
+    row["prediction"].update(timings={"total_ms": 1.5}, usage={"input_tokens": "8"})
+    second.write_bytes(encode_rows([row]))
+    out = tmp_path / "saved"
+    args = ("run", "--gold", gold, "--out", out, "--repeats", 2, "--predictions", first, second)
+    monkeypatch.setattr(answer_runner, "_llm", lambda _: lambda **kw: pytest.fail("Unexpected judge"))
+    with pytest.raises(SystemExit):
+        invoke(*args, "--judge", "codex_cli", "--model", "fake")
+    assert "usage.input_tokens" in capsys.readouterr().err
+    assert not out.exists() or not list(out.iterdir())
+
+    row["prediction"]["usage"]["input_tokens"] = 8.0
+    second.write_bytes(encode_rows([row]))
+    invoke(*args)
+    aggregate = read_json(out / "aggregate.json")
+    assert aggregate["usage"]["input_tokens"] == {"sum": 8, "mean": 8, "n": 1}
+    assert aggregate["timings"]["total_ms"]["mean"] == 1.5
 
 
 def test_saved_repeats_use_no_provider_and_require_complete_distinct_exports(
