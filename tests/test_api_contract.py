@@ -85,9 +85,9 @@ def routes():
     handler = ast.parse(inspect.getsource(local_api.Handler)).body[0]
     found = set()
     for method in handler.body:
-        if not isinstance(method, ast.FunctionDef) or method.name not in {
-            "do_GET", "do_POST", "do_DELETE"
-        }:
+        if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not method.name.startswith("do_"):
             continue
         for node in ast.walk(method):
             if not isinstance(node, ast.If):
@@ -99,7 +99,9 @@ def routes():
             paths = list(_paths(node.test))
             if not paths and "/v1/" in condition:
                 assert condition == "path.startswith('/v1/')", f"Unhandled route: {condition}"
-            found.update(f"{method.name[3:]} {path}" for path in paths)
+            for path in paths:
+                if path == "/v1" or path.startswith("/v1/"):
+                    found.add(f"{method.name[3:]} {path}")
     return sorted(found)
 
 
@@ -262,7 +264,7 @@ def _response(method, path, body, headers):
     return shape, payload
 
 
-def _exercise():
+def _exercise(*, bodyless):
     """Use IDs issued over HTTP so subsequent requests target real resources."""
     status, headers, raw = _request("GET", "/browser-session")
     assert status == 200
@@ -272,8 +274,9 @@ def _exercise():
         "X-CSRF-Token": json.loads(raw)["csrf_token"],
     }
     shapes = {}
+    job_ids = {}
 
-    def probe(method, path, body=None, *, resource=None, missing="missing",
+    def probe(method, path, body=None, *, setup=False, resource=None, missing="missing",
               unknown=None, invalid_query=None):
         route = method + " " + path.split("?")[0]
         assert route not in shapes, route
@@ -284,6 +287,9 @@ def _exercise():
         def record(case, url=target, data=body, auth=session):
             shape, payload = _response(method, url, data, auth)
             cases[case] = shape
+            if method == "POST" and "job" in shape and not bodyless:
+                job = payload["job"] if "job" in payload else payload["jobs"][0]
+                job_ids.setdefault(path, {})[case] = job["job_id"]
             if case == "valid":
                 assert 200 <= shape["status"] < 300, (route, payload)
             elif case in ("no_cookie", "no_csrf"):
@@ -292,12 +298,16 @@ def _exercise():
                 assert shape["status"] < 500, (route, case, payload)
             return payload
 
+        if bodyless:
+            # Replay only the setup requests needed by later probes.
+            if method == "POST":
+                record("missing_body", data=None)
+            return record("valid") if setup else None
         if method != "GET":
             for case, omitted in (("no_cookie", "Cookie"), ("no_csrf", "X-CSRF-Token")):
                 record(case, auth={k: v for k, v in session.items() if k != omitted})
         if method == "POST":
             record("invalid_body", data=[])
-            record("missing_body", data=None)
         if invalid_query:
             record("invalid_query", path.split("?")[0] + "?" + invalid_query)
         if resource:
@@ -315,6 +325,19 @@ def _exercise():
     def post(path, body, **options):
         return probe("POST", "/v1/" + path, body, **options)
 
+    def seed(path, body, **options):
+        return post(path, body, setup=True, **options)
+
+    def get_jobs(path, *sources):
+        if bodyless:
+            return
+        rows = {row["job_id"]: row for row in get(path)["jobs"]}
+        shape = shapes["GET /v1/" + path]["valid"]
+        for source in sources or (path,):
+            for case, job_id in job_ids["/v1/" + source].items():
+                assert job_id in rows, (path, source, case)
+                shape[f"jobs.{source}.{case}"] = _keys(rows[job_id])
+
     for path in ("health", "llm-options", "workspace/settings", "stt/capabilities",
                  "videos", "evidence-curation/summary", "eval-generator/capabilities"):
         get(path)
@@ -326,57 +349,65 @@ def _exercise():
     get("evidence-curation/inferences", invalid_query="limit=bad", unknown="evidence_id=missing")
 
     post("feeds/preview", {"url": FEED})
-    sub = post("subscriptions", {"url": FEED}, unknown={"id": "missing"})["subscription"]["id"]
+    sub = seed("subscriptions", {"url": FEED}, unknown={"id": "missing"})["subscription"]["id"]
     get("subscriptions")
-    post("subscriptions/<id>/poll", {"dry_run": True}, resource=sub)
-    post("subscriptions/poll-all", {"dry_run": True})
+    single = post("subscriptions/<id>/poll", {"dry_run": True}, resource=sub)
+    batch = post("subscriptions/poll-all", {"dry_run": True})
+    if not bodyless:
+        # Both dry runs should discover the fixture release without consuming it.
+        poll = single["poll"]
+        assert poll["dry_run"] is True and poll["new_count"] > 0
+        assert any(
+            p["subscription_id"] == sub and p["dry_run"] is True and p["new_count"] > 0
+            for p in batch["polls"]
+        )
     get("releases", invalid_query="since=bad")
     probe("DELETE", "/v1/subscriptions/<id>", resource=sub)
 
     post("ingest/videos", {"url": "https://www.youtube.com/watch?v=AAAAAAAAAAA"},
          unknown={"url": "BBBBBBBBBBB"})
-    audio = post("ingest/audio", {"kind": "rss_episode", "feed_url": FEED,
+    audio = seed("ingest/audio", {"kind": "rss_episode", "feed_url": FEED,
                                   "guid": "fold-1", "language": "en"}, unknown={"guid": "missing"})
-    get("ingest/jobs")
+    get_jobs("ingest/jobs", "ingest/videos", "ingest/audio")
     get("ingest/jobs/<id>", resource=audio["job"]["job_id"])
     get("logs/ingest-jobs", invalid_query="limit=bad", unknown="job_id=missing")
-    ocr = post("local-video-ocr/jobs", {"video_id": "boat", "video_path": "boat.mp4"},
+    ocr = seed("local-video-ocr/jobs", {"video_id": "boat", "video_path": "boat.mp4"},
                unknown={"video_id": "missing"})
-    get("local-video-ocr/jobs")
+    get_jobs("local-video-ocr/jobs")
     get("local-video-ocr/jobs/<id>", resource=ocr["job"]["job_id"])
     get("local-video-ocr/videos/<id>", resource="boat")
 
-    report = post("evaluation/reports", {"run_id": "boat", "arms": {"direct": {}}})
+    report = seed("evaluation/reports", {"run_id": "boat", "arms": {"direct": {}}})
     get("evaluation/reports")
     get("evaluation/reports/<id>", resource=report["report"]["id"], missing="0" * 64)
 
-    generator = post("eval-generator/jobs", {"video_ids": [VIDEO]}, unknown={"video_ids": [MISSING]})
-    get("eval-generator/jobs")
+    generator = seed("eval-generator/jobs", {"video_ids": [VIDEO]}, unknown={"video_ids": [MISSING]})
+    get_jobs("eval-generator/jobs")
     get("eval-generator/jobs/<id>", resource=generator["job"]["job_id"])
     get("eval-generator/drafts")
     draft = {"resource": "draft_boat", "missing": "draft_missing"}
     get("eval-generator/drafts/<id>", **draft)
     review = {"decisions": [{"id": "case_a", "decision": "approved"}]}
-    post("eval-generator/drafts/<id>/review", review, **draft)
-    result = post("eval-generator/drafts/<id>/finalize", {}, **draft)
+    seed("eval-generator/drafts/<id>/review", review, **draft)
+    result = seed("eval-generator/drafts/<id>/finalize", {}, **draft)
     dataset = {"resource": result["dataset"]["dataset_id"], "missing": "dataset_missing"}
     get("eval-generator/datasets")
     get("eval-generator/datasets/<id>", **dataset)
     get("eval-generator/datasets/<id>/export", **dataset)
 
     get("labels/tasks")
-    labels = post("labels/jobs", {"task": "summary_keypoints", "source_ids": [VIDEO],
+    labels = seed("labels/jobs", {"task": "summary_keypoints", "source_ids": [VIDEO],
                                   "language": "en"}, unknown={"source_ids": [MISSING]})
     get("labels/jobs/<id>", resource=labels["job"]["job_id"])
     audit = json.loads((FIXTURES / "judgment.json").read_text())
-    imported = post("labels/judge-audits", {"judgments": [audit]},
+    imported = seed("labels/judge-audits", {"judgments": [audit]},
                     unknown={"judgments": [{**audit, "source_id": MISSING}]})["draft"]
     label = {"resource": imported["draft_id"], "missing": "draft_" + "0" * 32}
     item = imported["items"][0]["id"]
     get("labels/drafts")
     get("labels/drafts/<id>", **label)
     get(f"labels/drafts/<id>/context?item={item}", unknown="item=missing", **label)
-    post("labels/drafts/<id>/review", {"decisions": [{"id": item, "decision": "approved"}]}, **label)
+    seed("labels/drafts/<id>/review", {"decisions": [{"id": item, "decision": "approved"}]}, **label)
     post("labels/drafts/<id>/finalize", {}, **label)
     get("labels/datasets")
 
@@ -386,7 +417,7 @@ def _exercise():
     post("summaries/key-areas", video, unknown=unknown_video)
     post("summaries/collection", {"source_ids": [VIDEO, OTHER]}, unknown={"source_ids": [VIDEO, MISSING]})
     post("study/generate", {**video, "mode": "topics", "provider": "local"}, unknown=unknown_video)
-    digest = post("digest/whats-new", {"source_ids": [VIDEO]}, unknown={"source_ids": [MISSING]})["digest"]
+    digest = seed("digest/whats-new", {"source_ids": [VIDEO]}, unknown={"source_ids": [MISSING]})["digest"]
     get("digests")
     ref = {"resource": digest["digest_id"], "missing": "digest_" + "0" * 32}
     get("digest/<id>", **ref)
@@ -406,29 +437,47 @@ def _exercise():
     get("feedback/videos")
     probe("DELETE", "/v1/feedback/search-review?video_id=" + VIDEO, unknown="video_id=missing")
 
-    snapshot = post("evidence/snapshots", {
+    snapshot = seed("evidence/snapshots", {
         "query": QUERY, "video_ids": [VIDEO], "passages": [{**video, "chunk_index": 0}],
     }, unknown={"video_ids": [MISSING]})
     passage = snapshot["passages"][0]["id"]
     selection = {"snapshot_id": snapshot["snapshot_id"], "passage_ids": [passage]}
     unknown_snapshot = {"snapshot_id": "missing"}
     post("evidence/context", {**selection, "passage_id": passage}, unknown=unknown_snapshot)
-    estimate = post("evidence/estimate", selection, unknown=unknown_snapshot)
+    estimate = seed("evidence/estimate", selection, unknown=unknown_snapshot)
     post("evidence/answer", {**selection, "estimate_id": estimate["estimate_id"],
                              "cost_acknowledged": True}, unknown=unknown_snapshot)
     probe("DELETE", "/v1/videos/<id>", resource=VIDEO, missing=MISSING)
     return shapes
 
 
-def capture():
-    """Run the examples once in an isolated library for pytest or regeneration."""
+def _capture(*, bodyless):
     with TemporaryDirectory(dir=FIXTURES) as directory, pytest.MonkeyPatch.context() as patch:
         _install_service(Path(directory), patch)
-        return _exercise()
+        return _exercise(bodyless=bodyless)
+
+
+def capture():
+    """Keep POSTs that default to {} out of the valid examples' library."""
+    shapes = _capture(bodyless=False)
+    for route, cases in _capture(bodyless=True).items():
+        if "missing_body" in cases:
+            shapes[route]["missing_body"] = cases["missing_body"]
+    return shapes
 
 
 def test_handler_routes():
     assert routes() == json.loads((FIXTURES / "routes.json").read_text())
+
+
+def test_new_handler_methods(monkeypatch):
+    monkeypatch.setattr(inspect, "getsource", lambda handler: """
+class Handler:
+    def do_PATCH(self):
+        if path in ("/v1/items", "/v10/items", "/health"):
+            pass
+""")
+    assert routes() == ["PATCH /v1/items"]
 
 
 def _compare(route, expected, actual):

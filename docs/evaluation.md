@@ -61,9 +61,11 @@ before navigation rather than inventing affected questions. Question views group
 
 Run `HF_HUB_OFFLINE=1 .venv/bin/python -m pytest tests/test_api_contract.py -q`
 to compare the Handler's routes and HTTP responses with `tests/fixtures/api_contract/`.
-The tests use a synthetic library, stub external calls and leave background jobs
-queued. They check status codes and existing key types, including error and job
-fields. New response keys produce a warning.
+The inventory checks `/v1` routes in every `do_*` handler. The tests stub external
+calls and run bodyless POSTs in a separate synthetic library so both subscription
+dry runs see a fresh feed. They check status codes and existing key types, including
+error fields and individual jobs. Job lists are matched by the IDs returned at
+creation, independent of list length or order. New response keys produce a warning.
 
 For an intentional contract change, update the request examples in
 `tests/test_api_contract.py`, run `.venv/bin/python scripts/update_api_contract.py`
