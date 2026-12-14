@@ -19,6 +19,8 @@ from local_preview.codex_runner import CodexRunnerError
 from evals.summary.predictions import record_sha256
 from local_preview import audio_labels, cross_source_labels
 from local_preview.digest import DigestNotFound, REVIEW_RELATIONS
+from evals import label_agreement
+from evals.contracts import ContractError
 from local_preview.judge_audit import validate_sample
 from local_preview.local_files import json_bytes as _json_bytes, write_atomic as _write_atomic
 from local_preview.section_rule import NO_SECTION_TARGET, SECTION_RULE
@@ -31,6 +33,7 @@ from multilingual.source_model import canonical_url, playback_target
 MAX_CONTEXT_CHARS = 150_000
 MAX_LABEL_TEXT = 4_000
 DECISIONS = ("approved", "edited", "rejected")
+RELEVANCE_AUDIT = "retrieval_relevance_audit"
 
 
 class LabelDraftError(RuntimeError):
@@ -358,6 +361,9 @@ class LabelDraftService:
         ] + [{
             "task": "judge_audit", "title": "Judge audit", "input": "judge_audit_sample",
             "min_sources": 0, "max_sources": 0,
+        }, {
+            "task": RELEVANCE_AUDIT, "title": "Retrieval relevance audit",
+            "input": "retrieval_relevance_audit_sample", "min_sources": 0, "max_sources": 0,
         }]
 
     def _source(self, source_id, *, audio_language=None, include_language=False):
@@ -707,6 +713,51 @@ class LabelDraftService:
             _write_atomic(self._draft_path(draft_id), _json_bytes(draft))
             return self._with_status(draft)
 
+    def import_retrieval_relevance_audit(self, rows):
+        """Import an audit sample; model grades stay hidden until the owner grades."""
+        try:
+            rows = label_agreement.validate_rows(rows)
+        except ContractError as exc:
+            raise LabelDraftError("INVALID_AUDIT_SAMPLE", str(exc)) from exc
+        sample_hash = record_sha256(rows)
+        draft_id = f"draft_{sample_hash[:32]}"
+        now = self.clock()
+        languages = {row["language"] for row in rows}
+        draft = {
+            "version": 1,
+            "draft_id": draft_id,
+            "task": RELEVANCE_AUDIT,
+            "language": next(iter(languages)) if len(languages) == 1 else "mixed",
+            "created_at": now,
+            "updated_at": now,
+            "sources": [],
+            "notes": "",
+            "label_provenance": {"audit_sample_sha256": sample_hash, "blind_review": True},
+            "items": [
+                {"id": f"item_{index}", "source_id": "", "review": None, "judgment": row}
+                for index, row in enumerate(rows, start=1)
+            ],
+        }
+        with self._lock:
+            if self._draft_path(draft_id).exists():
+                return self._blind(self._with_status(self._load_draft(draft_id)))
+            _write_atomic(self._draft_path(draft_id), _json_bytes(draft))
+            return self._blind(self._with_status(draft))
+
+    @staticmethod
+    def _blind(draft):
+        """Hide model judgments of relevance-audit items the owner has not graded."""
+        if draft.get("task") != RELEVANCE_AUDIT:
+            return draft
+        return {
+            **draft,
+            "items": [
+                item if item["review"] is not None
+                else {**item, "judgment": label_agreement.blind_view(item["judgment"])}
+                for item in draft["items"]
+            ],
+        }
+
     def _audit_source(self, source_id):
         """Title and playback for a library source; the audit works without them."""
         source = self.source_getter(source_id)
@@ -763,7 +814,7 @@ class LabelDraftService:
 
     def get_draft(self, draft_id):
         with self._lock:
-            return self._with_status(self._load_draft(draft_id))
+            return self._blind(self._with_status(self._load_draft(draft_id)))
 
     def list_drafts(self):
         with self._lock:
@@ -801,6 +852,8 @@ class LabelDraftService:
             raise LabelDraftError(
                 "ITEM_NOT_FOUND", "Label draft item was not found.", 404
             )
+        if draft["task"] == RELEVANCE_AUDIT:
+            return {"item_id": item_id, "source_id": "", "lines": []}
         if draft["task"] == "judge_audit":
             judgment = item["judgment"]
             return {
@@ -897,6 +950,7 @@ class LabelDraftService:
             items = {item["id"]: item for item in draft["items"]}
             sources = {source["source_id"]: source for source in draft["sources"]}
             audit = draft["task"] == "judge_audit"
+            relevance = draft["task"] == RELEVANCE_AUDIT
             seen = set()
             for row in decisions:
                 item_id = row.get("id") if isinstance(row, dict) else None
@@ -910,6 +964,23 @@ class LabelDraftService:
                         "Each decision must identify a distinct draft item.",
                     )
                 seen.add(item_id)
+                if relevance:
+                    grade = row.get("grade")
+                    if type(grade) is not int or grade not in label_agreement.GRADES:
+                        raise LabelDraftError("INVALID_REVIEW", "Grade must be 0, 1, or 2.")
+                    review = {"decision": "graded", "grade": grade}
+                    note = row.get("note")
+                    if note is not None:
+                        if not isinstance(note, str) or len(note) > MAX_LABEL_TEXT:
+                            raise LabelDraftError(
+                                "INVALID_REVIEW", "A note may contain up to 4000 characters."
+                            )
+                        if note.strip():
+                            review["note"] = note.strip()
+                    if items[item_id]["review"] is not None:
+                        review["revised"] = True
+                    items[item_id]["review"] = review
+                    continue
                 decision = row.get("decision")
                 if decision not in DECISIONS:
                     raise LabelDraftError(
@@ -947,7 +1018,7 @@ class LabelDraftService:
                 if key not in {"status", "dataset_id"}
             }
             _write_atomic(self._draft_path(draft_id), _json_bytes(stored))
-            return draft
+            return self._blind(draft)
 
     def finalize(self, draft_id):
         """Publish accepted items, with the manifest as the atomic commit marker."""
@@ -960,6 +1031,8 @@ class LabelDraftService:
                 raise LabelDraftError(
                     "REVIEW_INCOMPLETE", "Decide every item before finalizing.", 409
                 )
+            if draft["task"] == RELEVANCE_AUDIT:
+                return self._finalize_relevance(draft, data_path, manifest_path)
             audit = draft["task"] == "judge_audit"
             novelty = draft["task"] == "digest_novelty"
             multi_source = not audit and TASKS[draft["task"]].min_sources > 1
@@ -1031,11 +1104,46 @@ class LabelDraftService:
             _write_atomic(manifest_path, encoded_manifest)
             return manifest
 
+    def _finalize_relevance(self, draft, data_path, manifest_path):
+        """Write owner grades next to the model grades they were blind to."""
+        counts = dict.fromkeys(map(str, label_agreement.GRADES), 0)
+        rows = []
+        for item in draft["items"]:
+            review = item["review"]
+            counts[str(review["grade"])] += 1
+            rows.append({
+                **item["judgment"],
+                "owner_grade": review["grade"],
+                **({"review_note": review["note"]} if "note" in review else {}),
+                **({"revised": True} if review.get("revised") else {}),
+                "review_decision": review["decision"],
+                "task": draft["task"],
+                "label_provenance": draft["label_provenance"],
+            })
+        content = b"".join(_json_bytes(row) for row in rows)
+        manifest = {
+            "version": 1,
+            "dataset_id": data_path.stem,
+            "draft_id": draft["draft_id"],
+            "task": draft["task"],
+            "language": draft["language"],
+            "created_at": self.clock(),
+            "row_count": len(rows),
+            "sha256": _sha256(content),
+            "source_fingerprints": {},
+            "owner_grade_counts": counts,
+            "label_provenance": draft["label_provenance"],
+        }
+        encoded_manifest = _json_bytes(manifest)
+        _write_atomic(data_path, content)
+        _write_atomic(manifest_path, encoded_manifest)
+        return manifest
+
     def list_datasets(self):
         with self._lock:
             manifests = [
                 json.loads(path.read_bytes())
-                for task in (*TASKS, "judge_audit")
+                for task in (*TASKS, "judge_audit", RELEVANCE_AUDIT)
                 for path in (self.labels_dir / task).glob("dataset_*.manifest.json")
             ]
         return sorted(manifests, key=lambda row: row["created_at"], reverse=True)

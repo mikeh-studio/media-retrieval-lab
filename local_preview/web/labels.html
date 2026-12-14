@@ -45,6 +45,9 @@
               <label id="auditFileField" hidden>Judge audit sample
                 <input type="file" id="auditFile" accept=".jsonl,application/x-ndjson" disabled />
               </label>
+              <label id="relevanceFileField" hidden>Relevance audit sample
+                <input type="file" id="relevanceFile" accept=".jsonl,application/x-ndjson" disabled />
+              </label>
               <button class="btn" id="startJob" disabled>Start draft</button>
               <p id="jobStatus" class="label-status" role="status"></p>
             </form>
@@ -84,6 +87,15 @@
               <label id="auditNoteField" hidden>Optional disagreement note
                 <textarea id="auditNote" maxlength="4000"></textarea>
               </label>
+              <p id="relevanceModel" class="label-status" hidden></p>
+              <label id="relevanceNoteField" hidden>Optional note
+                <textarea id="relevanceNote" maxlength="4000"></textarea>
+              </label>
+              <div id="relevanceActions" class="label-actions" hidden>
+                <button class="btn secondary" id="grade0" type="button" aria-keyshortcuts="0">0 · No support</button>
+                <button class="btn secondary" id="grade1" type="button" aria-keyshortcuts="1">1 · Partial</button>
+                <button class="btn secondary" id="grade2" type="button" aria-keyshortcuts="2">2 · Sufficient</button>
+              </div>
               <a id="timestamp" target="_blank" rel="noopener noreferrer" hidden>Open at timestamp</a>
               <div id="decisionActions" class="label-actions">
                 <button class="btn secondary" id="approve" type="button" aria-keyshortcuts="a">Approve</button>
@@ -128,6 +140,7 @@
               <p id="finalizeStatus" class="label-status"></p>
             </div>
             <p id="reviewKeys" class="label-status">Keys <kbd>A</kbd> approve, <kbd>E</kbd> edit, <kbd>R</kbd> reject, <kbd>J</kbd> next, <kbd>K</kbd> previous.</p>
+            <p id="relevanceKeys" class="label-status" hidden>Keys <kbd>0</kbd> <kbd>1</kbd> <kbd>2</kbd> grade, <kbd>J</kbd> next, <kbd>K</kbd> previous. The model grade is shown only after you grade.</p>
             <p id="noveltyKeys" class="label-status" hidden>Keys <kbd>A</kbd> approve, <kbd>R</kbd> reject, <kbd>J</kbd> next, <kbd>K</kbd> previous.</p>
           </div>
         </section>

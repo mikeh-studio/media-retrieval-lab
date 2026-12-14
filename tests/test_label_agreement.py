@@ -1,0 +1,161 @@
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
+from evals import label_agreement as la
+from evals.contracts import ContractError
+
+FIXTURE = Path(__file__).parent / "fixtures" / "retrieval_audit" / "labels.jsonl"
+
+# Rows are model grades, columns are owner grades; N = 40.
+MATRIX = [[10, 2, 0], [3, 8, 4], [0, 3, 10]]
+
+
+def pairs_from(matrix):
+    return [(i, j) for i, row in enumerate(matrix) for j, count in enumerate(row)
+            for _ in range(count)]
+
+
+def fixture_rows():
+    return [json.loads(line) for line in FIXTURE.read_text().splitlines()]
+
+
+def test_kappa_matches_hand_computation():
+    # Row sums 12, 15, 13; column sums 13, 13, 14; diagonal 10 + 8 + 10 = 28.
+    # po = 28/40 = 0.7; pe = (12*13 + 15*13 + 13*14)/1600 = 533/1600 = 0.333125.
+    # kappa = (0.7 - 0.333125) / (1 - 0.333125) = 0.366875/0.666875 = 587/1067.
+    assert la.cohen_kappa(MATRIX) == pytest.approx(587 / 1067)
+    assert la.agreement(pairs_from(MATRIX), bootstrap_samples=10)["exact_agreement"] == 0.7
+
+
+def test_weighted_kappa_matches_hand_computation():
+    # Linear weights |i-j|/2, so one-step misses weigh 0.5 and 0 vs 2 weighs 1.
+    # Observed: 0.5*(2+3+4+3)/40 = 6/40 = 0.15 (cells (0,2) and (2,0) are empty).
+    # Expected: [0.5*(12*13 + 15*13 + 15*14 + 13*13) + 12*14 + 13*13]/1600
+    #         = [0.5*730 + 168 + 169]/1600 = 702/1600 = 0.43875.
+    # weighted kappa = 1 - 0.15/0.43875 = 1 - 40/117 = 77/117.
+    assert la.weighted_kappa(MATRIX) == pytest.approx(77 / 117)
+
+
+def test_binary_views_match_hand_computation():
+    result = la.agreement(pairs_from(MATRIX), bootstrap_samples=10)
+    # Positive (grade >= 1): [[10, 2], [3, 25]]; po = 35/40 = 0.875;
+    # rows 12, 28 and columns 13, 27 give pe = (156 + 756)/1600 = 0.57;
+    # kappa = 0.305/0.43 = 61/86.
+    positive = result["binary_positive"]
+    assert positive["matrix"] == [[10, 2], [3, 25]]
+    assert positive["agreement"] == 0.875
+    assert positive["kappa"] == pytest.approx(61 / 86)
+    # Sufficient (grade == 2): [[23, 4], [3, 10]]; po = 33/40 = 0.825;
+    # rows 27, 13 and columns 26, 14 give pe = (702 + 182)/1600 = 0.5525;
+    # kappa = 0.2725/0.4475 = 109/179.
+    sufficient = result["binary_sufficient"]
+    assert sufficient["matrix"] == [[23, 4], [3, 10]]
+    assert sufficient["kappa"] == pytest.approx(109 / 179)
+
+
+def test_confusion_matrix_and_per_model_grade_agreement():
+    result = la.agreement(pairs_from(MATRIX), bootstrap_samples=10)
+    assert result["confusion_matrix"]["counts"] == MATRIX
+    assert result["per_model_grade"]["0"] == {"n": 12, "agreement": 10 / 12}
+    assert result["per_model_grade"]["1"] == {"n": 15, "agreement": 8 / 15}
+    assert result["per_model_grade"]["2"] == {"n": 13, "agreement": 10 / 13}
+
+
+def test_kappa_undefined_without_variation_and_perfect_when_diverse():
+    assert la.cohen_kappa([[5, 0, 0], [0, 0, 0], [0, 0, 0]]) is None
+    assert la.cohen_kappa([[3, 0, 0], [0, 2, 0], [0, 0, 1]]) == 1.0
+    assert la.weighted_kappa([[3, 0, 0], [0, 2, 0], [0, 0, 1]]) == 1.0
+
+
+def test_bootstrap_interval_is_seeded_and_brackets_point_estimate():
+    first = la.agreement(pairs_from(MATRIX), bootstrap_samples=200, seed=3)
+    again = la.agreement(pairs_from(MATRIX), bootstrap_samples=200, seed=3)
+    assert first["kappa_ci95"] == again["kappa_ci95"]
+    interval = first["kappa_ci95"]
+    assert interval["lower"] < first["kappa"] < interval["upper"]
+
+
+def test_allocation_is_proportional_with_one_per_stratum():
+    assert la.allocate({"a": 50, "b": 30, "c": 15, "d": 5}, 20) == {"a": 10, "b": 6, "c": 3, "d": 1}
+    # Ideal 9, 0.9, 0.1 floors to 9, 1, 1 (min one each) = 11, so the largest gives one back.
+    assert la.allocate({"a": 90, "b": 9, "c": 1}, 10) == {"a": 8, "b": 1, "c": 1}
+    # Capped at stratum size, remainder goes to strata with room.
+    assert la.allocate({"a": 2, "b": 100}, 10) == {"a": 1, "b": 9}
+    assert la.allocate({"a": 2, "b": 3}, 99) == {"a": 2, "b": 3}
+    # Fewer draws than strata: one each from the largest strata.
+    assert la.allocate({"a": 5, "b": 9, "c": 7}, 2) == {"a": 0, "b": 1, "c": 1}
+
+
+def test_stratified_sample_is_deterministic_and_order_independent():
+    rows = fixture_rows()
+    keys = ["language_direction", "model_grade", "flagged"]
+    first = la.stratified_sample(rows, 10, keys, seed=42)
+    assert first == la.stratified_sample(list(reversed(rows)), 10, keys, seed=42)
+    assert first != la.stratified_sample(rows, 10, keys, seed=43)
+    assert len(first) == 10 and len({row["item_id"] for row in first}) == 10
+    assert all(row["stratum"].count("|") == 2 for row in first)
+
+
+def test_stratified_sample_covers_every_stratum_when_n_allows():
+    rows = fixture_rows()
+    strata = {(r["language_direction"], r["model_grade"]) for r in rows}
+    sample = la.stratified_sample(rows, len(strata) + 3, ["language_direction", "model_grade"], 7)
+    assert {(r["language_direction"], r["model_grade"]) for r in sample} == strata
+    assert len(la.stratified_sample(rows, 500, ["model_grade"], 1)) == len(rows)
+
+
+def test_build_report_joins_by_item_id_and_validates():
+    rows = fixture_rows()
+    owner = [{"item_id": r["item_id"], "owner_grade": r["model_grade"]} for r in rows]
+    report = la.build_report(rows, owner, bootstrap_samples=20)
+    assert report["graded"] == 24 and report["exact_agreement"] == 1.0
+    assert report["kappa"] == 1.0 and report["weighted_kappa"] == 1.0
+    assert la.build_report(rows, {r["item_id"]: 0 for r in rows[:6]}, bootstrap_samples=5)["ungraded"] == 18
+    with pytest.raises(ContractError):
+        la.build_report(rows, [{"item_id": "nope", "owner_grade": 1}])
+    with pytest.raises(ContractError):
+        la.build_report(rows, [{"item_id": rows[0]["item_id"], "owner_grade": 3}])
+
+
+def test_blind_view_hides_model_judgment():
+    row = {**fixture_rows()[0], "stratum": "x|0|False"}
+    view = la.blind_view(row)
+    assert not {"model_grade", "flagged", "stratum"} & view.keys()
+    assert view["query"] == row["query"] and view["language_direction"] == row["language_direction"]
+
+
+def test_cli_sample_then_report(tmp_path, capsys):
+    sample = tmp_path / "sample.jsonl"
+    labels = tmp_path / "labels.jsonl"  # repo paths must be gitignored, so work outside it
+    labels.write_bytes(FIXTURE.read_bytes())
+    assert la.main(["sample", "--labels", str(labels), "--n", "12",
+                    "--strata", "language_direction,model_grade,flagged",
+                    "--seed", "42", "--out", str(sample)]) == 0
+    rows = [json.loads(line) for line in sample.read_text().splitlines()]
+    assert len(rows) == 12
+    owner = tmp_path / "owner.jsonl"
+    owner.write_text("".join(
+        json.dumps({"item_id": r["item_id"], "owner_grade": min(2, r["model_grade"] + (i % 3 == 0))}) + "\n"
+        for i, r in enumerate(rows)))
+    out = tmp_path / "report.json"
+    assert la.main(["report", "--sample", str(sample), "--owner", str(owner), "--out", str(out)]) == 0
+    report = json.loads(out.read_text())
+    assert report["graded"] == 12 and "weighted_kappa" in report
+
+
+def test_cli_refuses_tracked_or_unignored_repo_outputs(tmp_path, capsys):
+    labels = tmp_path / "labels.jsonl"
+    labels.write_bytes(FIXTURE.read_bytes())
+    from evals.contracts import ROOT
+    target = ROOT / "evals" / "not_ignored_sample.jsonl"
+    try:
+        assert la.main(["sample", "--labels", str(labels), "--n", "5", "--out", str(target)]) == 1
+        assert not target.exists()
+    finally:
+        target.unlink(missing_ok=True)
+    assert "gitignored" in capsys.readouterr().err

@@ -1,0 +1,127 @@
+import json
+import os
+from types import SimpleNamespace
+
+import pytest
+
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
+
+from evals import label_agreement as la
+from tests.test_eval_generator_api import _request, local_api
+from tests.test_label_agreement import FIXTURE, fixture_rows
+from tests.test_label_drafts import workflow as workflow  # noqa: F401
+
+PATH = "/v1/labels/retrieval-relevance-audits"
+
+
+def request(method, path, body=None):
+    status, _, payload = _request(method, path, body)
+    return status, json.loads(payload)
+
+
+@pytest.fixture
+def api(monkeypatch, workflow):  # noqa: F811
+    service = workflow[0]
+    monkeypatch.setattr(
+        local_api, "SERVICE", SimpleNamespace(_label_draft_service=lambda: service)
+    )
+    return service
+
+
+def import_sample(rows=None):
+    rows = rows or fixture_rows()[:4]
+    status, payload = request("POST", PATH, {"rows": rows})
+    assert status == 201
+    return rows, payload["draft"]
+
+
+def test_task_is_listed_and_bad_samples_are_refused(api):
+    tasks = request("GET", "/v1/labels/tasks")[1]["tasks"]
+    assert any(task["task"] == "retrieval_relevance_audit" for task in tasks)
+    bad = {**fixture_rows()[0], "model_grade": 3}
+    assert request("POST", PATH, {"rows": [bad]})[0] == 400
+    assert request("POST", PATH, {"rows": fixture_rows()[:1] * 2})[0] == 400
+
+
+def test_model_grade_is_hidden_until_the_owner_grades_that_item(api):
+    rows, draft = import_sample()
+    hidden = {"model_grade", "flagged", "stratum"}
+    assert all(not hidden & item["judgment"].keys() for item in draft["items"])
+    path = f"/v1/labels/drafts/{draft['draft_id']}"
+    status, payload = request("GET", path)
+    assert all(not hidden & item["judgment"].keys() for item in payload["draft"]["items"])
+    assert "model_grade" not in json.dumps(payload)
+    assert request("GET", f"{path}/context?item=item_1")[1]["context"]["lines"] == []
+
+    status, payload = request("POST", f"{path}/review", {
+        "decisions": [{"id": "item_1", "grade": 1, "note": " borderline "}]})
+    assert status == 200
+    items = payload["draft"]["items"]
+    assert items[0]["judgment"]["model_grade"] == rows[0]["model_grade"]
+    assert items[0]["review"] == {"decision": "graded", "grade": 1, "note": "borderline"}
+    assert all("model_grade" not in item["judgment"] for item in items[1:])
+    # Reopening keeps item 1 revealed and the others hidden.
+    reopened = request("GET", path)[1]["draft"]["items"]
+    assert "model_grade" in reopened[0]["judgment"] and "model_grade" not in reopened[1]["judgment"]
+
+
+@pytest.mark.parametrize("grade", [3, -1, True, "1", None, 1.0])
+def test_invalid_grades_are_rejected_without_reveal(api, grade):
+    _, draft = import_sample()
+    path = f"/v1/labels/drafts/{draft['draft_id']}/review"
+    assert request("POST", path, {"decisions": [{"id": "item_1", "grade": grade}]})[0] == 400
+    assert request("POST", path, {"decisions": [{"id": "item_1", "decision": "approved"}]})[0] == 400
+    stored = request("GET", f"/v1/labels/drafts/{draft['draft_id']}")[1]["draft"]
+    assert stored["items"][0]["review"] is None and "model_grade" not in stored["items"][0]["judgment"]
+
+
+def test_finalize_requires_every_grade_then_writes_provenance(api):
+    rows, draft = import_sample()
+    path = f"/v1/labels/drafts/{draft['draft_id']}"
+    grades = [2, 0, 1, 2]
+    assert request("POST", f"{path}/finalize", {})[0] == 409
+    decisions = [{"id": f"item_{i}", "grade": g} for i, g in enumerate(grades[:3], 1)]
+    assert request("POST", f"{path}/review", {"decisions": decisions})[0] == 200
+    assert request("POST", f"{path}/finalize", {})[0] == 409
+    status, payload = request("POST", f"{path}/review", {
+        "decisions": [{"id": "item_4", "grade": 2, "note": "clear"}]})
+    assert status == 200
+    status, payload = request("POST", f"{path}/finalize", {})
+    manifest = payload["dataset"]
+    assert status == 200 and manifest["row_count"] == 4
+    assert manifest["owner_grade_counts"] == {"0": 1, "1": 1, "2": 2}
+    assert manifest["label_provenance"]["blind_review"] is True
+    data_path, manifest_path = api._dataset_paths(draft | {"task": "retrieval_relevance_audit"})
+    saved = [json.loads(line) for line in data_path.read_bytes().splitlines()]
+    assert [r["owner_grade"] for r in saved] == grades
+    assert [r["model_grade"] for r in saved] == [r["model_grade"] for r in rows]
+    assert saved[3]["review_note"] == "clear" and saved[0]["review_decision"] == "graded"
+    assert saved[0]["label_provenance"]["audit_sample_sha256"] == manifest["label_provenance"]["audit_sample_sha256"]
+    assert request("POST", f"{path}/review", {"decisions": [{"id": "item_1", "grade": 0}]})[0] == 409
+    # The finalized dataset feeds the agreement report directly.
+    report = la.build_report(rows, saved, bootstrap_samples=10)
+    assert report["graded"] == 4
+    # Importing the same sample again returns the finalized draft, still blind-safe.
+    assert request("POST", PATH, {"rows": rows})[1]["draft"]["status"] == "finalized"
+
+
+def test_regrading_is_recorded_as_revised(api):
+    _, draft = import_sample()
+    path = f"/v1/labels/drafts/{draft['draft_id']}/review"
+    request("POST", path, {"decisions": [{"id": "item_1", "grade": 0}]})
+    payload = request("POST", path, {"decisions": [{"id": "item_1", "grade": 2}]})[1]
+    assert payload["draft"]["items"][0]["review"] == {"decision": "graded", "grade": 2, "revised": True}
+
+
+def test_import_route_requires_browser_session():
+    import socket
+    client, server = socket.socketpair()
+    with client, server:
+        client.sendall((
+            f"POST {PATH} HTTP/1.1\r\nHost: 127.0.0.1:8000\r\n"
+            "Origin: http://127.0.0.1:8000\r\nContent-Type: application/json\r\n"
+            "Content-Length: 2\r\n\r\n{}").encode("ascii"))
+        client.shutdown(socket.SHUT_WR)
+        local_api.Handler(server, ("127.0.0.1", 50000),
+                          SimpleNamespace(server_address=("127.0.0.1", 8000)))
+        assert client.recv(4096).startswith(b"HTTP/1.0 403")

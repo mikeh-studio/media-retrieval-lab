@@ -9580,7 +9580,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
         path = parsed.path
 
         try:
-            if path in {"/v1/evaluation/reports", "/v1/labels/judge-audits"} and int(self.headers.get("Content-Length", "0") or "0") > 10_000_000:
+            if path in {"/v1/evaluation/reports", "/v1/labels/judge-audits", "/v1/labels/retrieval-relevance-audits"} and int(self.headers.get("Content-Length", "0") or "0") > 10_000_000:
                 raise ValueError("Report exceeds the 10 MB limit")
             if path.startswith("/v1/evidence/") and int(self.headers.get("Content-Length", "0") or "0") > 2_500_000:
                 raise ValueError("Evidence request is too large")
@@ -9684,6 +9684,13 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                 self._label_json(
                     "draft", SERVICE._label_draft_service().import_judge_audit,
                     body.get("judgments"), status=201,
+                )
+                return
+
+            if path == "/v1/labels/retrieval-relevance-audits":
+                self._label_json(
+                    "draft", SERVICE._label_draft_service().import_retrieval_relevance_audit,
+                    body.get("rows"), status=201,
                 )
                 return
 
