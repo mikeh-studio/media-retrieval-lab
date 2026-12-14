@@ -12,12 +12,14 @@ from unittest.mock import patch
 
 from evals.contracts import ROOT, REVISION, ContractError, file_sha256, read_json, require_private
 from evals.real_runner import _latencies, offline_runtime, resolve_snapshot, verify_index
+from evals.statistics import bootstrap_paired_delta_ci
 from evals.summary.answer_quality import load_qa_gold
 from evals.summary.ask_repeats import HeldoutAudit
 from evals.summary.cross_source import _gold_spans, answer_source_coverage, answer_span_recall
 from evals.summary.dataset import read_jsonl, require_input_path, text
 from evals.summary.predictions import record_sha256
 from evals.summary.runner import _output_lock
+from evals.video_routing.scoring import _recall_at_k, _video_mrr
 from local_preview.evidence_selection import EVIDENCE_OPTIONS, EvidenceSelection
 from local_preview.local_files import json_bytes, write_atomic
 
@@ -26,6 +28,12 @@ EMBEDDING = {
     "model": "intfloat/multilingual-e5-large",
     "revision": "3d7cfbdacd47fdda877c5cd8a79fbcc4f2a574f3",
 }
+SHORTLIST_CUTOFFS = (1, 3, 5)
+ROUTING_KEYS = (
+    "routed_gold_source_recall",
+    *(f"shortlist_recall@{k}" for k in SHORTLIST_CUTOFFS),
+    "shortlist_mrr",
+)
 
 
 def add_retrieval_arguments(parser, *, require_library=True):
@@ -205,6 +213,7 @@ def _replay_row(case_id, case, retrieval):
     rows = retrieval["results"][:10]
     details = retrieval["details"]
     route = details["video_routing"]
+    shortlist = route["selected_video_ids"]
     trace = details.get("evidence_selection") or {}
     variants = route["query_expansion"]["variants"]
     recall = answer_span_recall(gold, rows)
@@ -213,10 +222,16 @@ def _replay_row(case_id, case, retrieval):
     routed = next(
         (stage["video_ids"] for stage in reversed(route.get("stages") or [])
          if stage.get("video_ids") is not None),
-        route["selected_video_ids"],
+        shortlist,
     )
     return {
         "case_id": case_id,
+        **{key: case[key] for key in ("question_type", "expected_behavior") if key in case},
+        **{
+            f"shortlist_recall@{k}": _recall_at_k(sources, shortlist, k) if sources else None
+            for k in SHORTLIST_CUTOFFS
+        },
+        "shortlist_mrr": _video_mrr(sources, shortlist) if sources else None,
         "routed_gold_source_recall": len(sources.intersection(routed)) / len(sources)
         if sources else None,
         "top10_gold_source_recall": answer_source_coverage(gold, rows),
@@ -230,6 +245,31 @@ def _replay_row(case_id, case, retrieval):
         "rerank_latency_ms": trace.get("total_latency_ms"),
         "final_scope": route["stages"][-1]["scope"],
     }
+
+
+def compare_routing(baseline_rows, candidate_rows, key, seed=0, samples=10000):
+    """Return the paired candidate-minus-baseline delta and its 95% interval."""
+
+    def scored(rows):
+        return [(row["case_id"], row[key]) for row in rows if row[key] is not None]
+
+    interval = bootstrap_paired_delta_ci(
+        scored(baseline_rows), scored(candidate_rows), seed=seed, samples=samples,
+    )
+    return {
+        "delta": interval["mean"],
+        "lower": interval["lower"],
+        "upper": interval["upper"],
+        "n": interval["n"],
+    }
+
+
+def _means(rows, keys):
+    metrics = {}
+    for key in keys:
+        values = [row[key] for row in rows if row[key] is not None]
+        metrics[key] = mean(values) if values else None
+    return metrics
 
 
 def run_replay(service, groups, options, translations, audit=None):
@@ -250,14 +290,19 @@ def run_replay(service, groups, options, translations, audit=None):
                     provider="chatgpt", model=None,
                 ),
             ))
-        metrics = {}
-        for key in (
-            "routed_gold_source_recall", "top10_gold_source_recall",
+        metrics = _means(rows, (
+            *ROUTING_KEYS, "top10_gold_source_recall",
             "labeled_passage_recall_at_10", "labeled_passage_hit_at_10",
             "off_source_chunks_at_10", "result_count",
-        ):
-            values = [row[key] for row in rows if row[key] is not None]
-            metrics[key] = mean(values) if values else None
+        ))
+        by_type = {}
+        for row in rows:
+            if "question_type" in row:
+                by_type.setdefault(row["question_type"], []).append(row)
+        metrics["by_question_type"] = {
+            label: {"count": len(group_rows), **_means(group_rows, ROUTING_KEYS)}
+            for label, group_rows in by_type.items()
+        }
         for key in ("translated_variants", "untranslated_variants"):
             metrics[key] = sum(row[key] for row in rows)
         metrics["rerank_latency_ms"] = _latencies(
