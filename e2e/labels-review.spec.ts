@@ -259,7 +259,8 @@ test("hides the model grade until the owner grades a relevance audit item", asyn
   await expect(page.getByText(/Model grade/)).toBeHidden();
   await page.getByLabel("Optional note").fill("Names the place.");
   await page.getByRole("button", { name: "2 · Sufficient" }).click();
-  await expect(page.getByText("Your grade 2")).toBeVisible();
+  await expect(page.getByText("Your blind grade 2")).toBeVisible();
+  await expect(page.getByText(/will not change the blind score/)).toBeVisible();
   await expect(page.getByText("Model grade 1")).toBeVisible();
   expect(reviews).toEqual([{ id: "item_1", grade: 2, note: "Names the place." }]);
 });

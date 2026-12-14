@@ -186,7 +186,9 @@ judgment, grade a stratified sample blind.
    `sample.jsonl`, and grade each item 0, 1 or 2 (keys `0`, `1`, `2`), with an
    optional note. The model grade, the `flagged` field and the stratum are
    withheld by the API until you grade that item, so they cannot anchor you.
-   Finalize when every item is graded.
+   Your first grade is the scored one: after the reveal you may still change it,
+   but the change is stored as `post_reveal_grade` and the report counts it only
+   as `revised_after_reveal`. Finalize when every item is graded.
 4. Compare: `python -m evals.label_agreement report --sample sample.jsonl --owner <finalized dataset JSONL> --out report.json`.
    `--owner` also accepts any JSON or JSONL of `{item_id, owner_grade}` rows.
 

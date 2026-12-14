@@ -19,6 +19,7 @@ import sys
 from pathlib import Path
 
 from evals.contracts import ContractError, require_private
+from evals.summary.predictions import record_sha256
 from evals.statistics import bootstrap_question_delta_ci
 
 SCHEMA = "retrieval-relevance-audit/v1"
@@ -40,11 +41,14 @@ def _grade(value, name):
     return value
 
 
-def validate_rows(rows, *, require_model_grade=True):
-    """Check identity and content of audit rows; returns them as a list."""
+def validate_rows(rows, *, require_model_grade=True, limit=MAX_SAMPLE_ROWS):
+    """Check identity and content of audit rows; returns them as a list.
+
+    ``limit`` caps the row count (None for an unbounded label pool).
+    """
     if not isinstance(rows, list) or not rows:
         raise ContractError("Provide a nonempty list of label rows")
-    if len(rows) > MAX_SAMPLE_ROWS:
+    if limit is not None and len(rows) > limit:
         raise ContractError(f"At most {MAX_SAMPLE_ROWS} rows are allowed")
     seen = set()
     for row in rows:
@@ -109,7 +113,9 @@ def stratified_sample(rows, n, strata_keys, seed):
         raise ContractError("n must be a positive integer")
     if type(seed) is not int:
         raise ContractError("seed must be an integer")
-    validate_rows(list(rows), require_model_grade="model_grade" in strata_keys)
+    if n > MAX_SAMPLE_ROWS:
+        raise ContractError(f"n may be at most {MAX_SAMPLE_ROWS}")
+    rows = validate_rows(list(rows), limit=None)  # the pool may be large; only n is capped
     groups = {}
     for row in sorted(rows, key=lambda row: row["item_id"]):
         groups.setdefault(_stratum(row, strata_keys), []).append(row)
@@ -224,6 +230,16 @@ def build_report(sample, owner, *, bootstrap_samples=2000, seed=0):
     """Join sample rows with owner grades by item_id and compute agreement."""
     sample = validate_rows(list(sample))
     grades = owner_grades(owner)
+    owner_rows = owner if isinstance(owner, list) else []
+    expected = record_sha256(sample)
+    for row in owner_rows:
+        recorded = (row.get("label_provenance") or {}).get("audit_sample_sha256") if isinstance(row, dict) else None
+        if recorded is not None and recorded != expected:
+            raise ContractError(
+                "Owner decisions were made on a different sample "
+                f"(sha256 {recorded[:12]} vs supplied sample {expected[:12]})"
+            )
+    revised = sum(1 for row in owner_rows if isinstance(row, dict) and row.get("revised") is True)
     known = {row["item_id"] for row in sample}
     unknown = sorted(set(grades) - known)
     if unknown:
@@ -237,6 +253,8 @@ def build_report(sample, owner, *, bootstrap_samples=2000, seed=0):
         "sample_size": len(sample),
         "graded": len(graded),
         "ungraded": len(sample) - len(graded),
+        "scored_grade": "first blind owner_grade; post-reveal changes are not scored",
+        "revised_after_reveal": revised,
         **agreement(pairs, bootstrap_samples=bootstrap_samples, seed=seed),
     }
 
@@ -247,7 +265,9 @@ def read_json_rows(path):
     try:
         value = json.loads(text)
     except json.JSONDecodeError:
-        value = [json.loads(line) for line in text.splitlines() if line.strip()]
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
+    if isinstance(value, dict) and "item_id" in value:
+        return [value]  # a single-record JSONL file; an {id: grade} map has no item_id key
     return value
 
 

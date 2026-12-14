@@ -159,3 +159,44 @@ def test_cli_refuses_tracked_or_unignored_repo_outputs(tmp_path, capsys):
     finally:
         target.unlink(missing_ok=True)
     assert "gitignored" in capsys.readouterr().err
+
+
+def test_row_limit_applies_to_sample_not_pool():
+    pool = [{"item_id": f"p{i:04d}", "query": "q", "language": "en", "chunk_text": "t",
+             "model_grade": i % 3} for i in range(1200)]
+    assert len(la.stratified_sample(pool, 100, ["model_grade"], 1)) == 100
+    with pytest.raises(ContractError):
+        la.stratified_sample(pool, 501, ["model_grade"], 1)
+
+
+def test_model_grade_required_whatever_the_strata():
+    rows = fixture_rows()
+    rows[3] = {k: v for k, v in rows[3].items() if k != "model_grade"}
+    with pytest.raises(ContractError):
+        la.stratified_sample(rows, 5, ["language_direction"], 1)
+    rows[3]["model_grade"] = 7
+    with pytest.raises(ContractError):
+        la.stratified_sample(rows, 5, ["language_direction"], 1)
+
+
+def test_read_json_rows_shapes(tmp_path):
+    one = tmp_path / "one.jsonl"
+    one.write_text(json.dumps({"item_id": "a", "owner_grade": 1}) + "\n")
+    assert la.read_json_rows(one) == [{"item_id": "a", "owner_grade": 1}]
+    mapping = tmp_path / "map.json"
+    mapping.write_text(json.dumps({"a": 1, "b": 2}))
+    assert la.read_json_rows(mapping) == {"a": 1, "b": 2}
+    many = tmp_path / "many.jsonl"
+    many.write_text('{"item_id": "a", "owner_grade": 1}\n{"item_id": "b", "owner_grade": 2}\n')
+    assert len(la.read_json_rows(many)) == 2
+
+
+def test_report_rejects_owner_rows_from_a_different_sample():
+    from evals.summary.predictions import record_sha256
+    rows = fixture_rows()
+    good = [{"item_id": r["item_id"], "owner_grade": 1,
+             "label_provenance": {"audit_sample_sha256": record_sha256(rows)}} for r in rows[:3]]
+    assert la.build_report(rows, good, bootstrap_samples=5)["graded"] == 3
+    bad = [{**good[0], "label_provenance": {"audit_sample_sha256": "0" * 64}}]
+    with pytest.raises(ContractError, match="different sample"):
+        la.build_report(rows, bad)

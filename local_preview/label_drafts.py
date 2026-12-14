@@ -977,8 +977,15 @@ class LabelDraftService:
                             )
                         if note.strip():
                             review["note"] = note.strip()
-                    if items[item_id]["review"] is not None:
-                        review["revised"] = True
+                    previous = items[item_id]["review"]
+                    if previous is not None:
+                        # The first blind grade is the scored one; a change after the
+                        # reveal is kept beside it and never replaces it.
+                        review = {
+                            **previous, "revised": True, "post_reveal_grade": grade,
+                            "post_reveal_at": self.clock(),
+                            **({"note": review["note"]} if "note" in review else {}),
+                        }
                     items[item_id]["review"] = review
                     continue
                 decision = row.get("decision")
@@ -1115,7 +1122,8 @@ class LabelDraftService:
                 **item["judgment"],
                 "owner_grade": review["grade"],
                 **({"review_note": review["note"]} if "note" in review else {}),
-                **({"revised": True} if review.get("revised") else {}),
+                **({"revised": True, "post_reveal_grade": review["post_reveal_grade"],
+                    "post_reveal_at": review["post_reveal_at"]} if review.get("revised") else {}),
                 "review_decision": review["decision"],
                 "task": draft["task"],
                 "label_provenance": draft["label_provenance"],

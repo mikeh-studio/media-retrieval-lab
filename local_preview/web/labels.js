@@ -78,7 +78,9 @@ function timestampUrl(source, onset) {
 function populateDrafts(selected) {
   $("drafts").replaceChildren(new Option("Choose a draft", ""));
   for (const draft of state.drafts) {
-    const title = draft.sources.map((source) => source.title).join(", ");
+    const title = draft.task === "retrieval_relevance_audit"
+      ? `Relevance audit ${draft.draft_id.slice(6, 12)} (${draft.item_count} items)`
+      : draft.sources.map((source) => source.title).join(", ");
     const status = draft.status === "finalized" ? "finalized" : `${draft.decided_count}/${draft.item_count} decided`;
     $("drafts").add(new Option(`${title} · ${draft.language} · ${status}`, draft.draft_id));
   }
@@ -284,7 +286,7 @@ function renderRelevanceItem() {
   $("editForm").hidden = true;
   $("itemHeading").textContent = `Item ${index + 1} of ${draft.items.length}`;
   const review = item.review;
-  $("decisionStatus").textContent = review ? `Your grade ${review.grade}` : "Pending";
+  $("decisionStatus").textContent = review ? `Your blind grade ${review.grade}${review.revised ? ` (changed to ${review.post_reveal_grade} after reveal; not scored)` : ""}` : "Pending";
   $("itemText").textContent = `Query: ${row.query}`;
   $("itemTiming").textContent = `Passage (${row.language}${row.language_direction ? ` · ${row.language_direction}` : ""}): ${row.chunk_text}`;
   // The model grade is only present in the payload once this item has been graded.
@@ -471,8 +473,11 @@ async function mutate(action, body) {
     if (action === "review") {
       state.draft = result.draft;
       const nextPending = state.draft.items.findIndex((item, index) => index > state.index && !item.review);
-      if (nextPending !== -1) state.index = nextPending;
-      $("reviewStatus").textContent = "Decision saved.";
+      // For the relevance audit, stay on the item so the model grade can be read.
+      if (nextPending !== -1 && !isRelevance()) state.index = nextPending;
+      $("reviewStatus").textContent = isRelevance()
+        ? "Grade saved. Your first grade is the one scored; changing it now will not change the blind score. Use Next to continue."
+        : "Decision saved.";
     } else {
       state.draft = { ...state.draft, status: "finalized", dataset_id: result.dataset.dataset_id,
         agreement_rate: result.dataset.agreement_rate };

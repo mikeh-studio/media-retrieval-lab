@@ -105,12 +105,24 @@ def test_finalize_requires_every_grade_then_writes_provenance(api):
     assert request("POST", PATH, {"rows": rows})[1]["draft"]["status"] == "finalized"
 
 
-def test_regrading_is_recorded_as_revised(api):
-    _, draft = import_sample()
-    path = f"/v1/labels/drafts/{draft['draft_id']}/review"
-    request("POST", path, {"decisions": [{"id": "item_1", "grade": 0}]})
-    payload = request("POST", path, {"decisions": [{"id": "item_1", "grade": 2}]})[1]
-    assert payload["draft"]["items"][0]["review"] == {"decision": "graded", "grade": 2, "revised": True}
+def test_regrade_after_reveal_never_replaces_the_blind_grade(api):
+    rows, draft = import_sample()
+    path = f"/v1/labels/drafts/{draft['draft_id']}"
+    request("POST", f"{path}/review", {"decisions": [{"id": "item_1", "grade": 0}]})
+    payload = request("POST", f"{path}/review", {"decisions": [{"id": "item_1", "grade": 2}]})[1]
+    review = payload["draft"]["items"][0]["review"]
+    assert review["grade"] == 0 and review["post_reveal_grade"] == 2 and review["revised"] is True
+    assert review["post_reveal_at"] == "2026-01-01T00:00:00+00:00"
+    request("POST", f"{path}/review", {"decisions": [
+        {"id": f"item_{i}", "grade": 1} for i in range(2, 5)]})
+    manifest = request("POST", f"{path}/finalize", {})[1]["dataset"]
+    assert manifest["owner_grade_counts"] == {"0": 1, "1": 3, "2": 0}
+    data_path, _ = api._dataset_paths(draft | {"task": "retrieval_relevance_audit"})
+    saved = [json.loads(line) for line in data_path.read_bytes().splitlines()]
+    assert saved[0]["owner_grade"] == 0 and saved[0]["post_reveal_grade"] == 2
+    report = la.build_report(rows, saved, bootstrap_samples=5)
+    assert report["revised_after_reveal"] == 1
+    assert report["confusion_matrix"]["counts"][rows[0]["model_grade"]][0] >= 1
 
 
 def test_import_route_requires_browser_session():
