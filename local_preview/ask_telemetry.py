@@ -6,6 +6,7 @@ import time
 
 TIMING_FIELDS = ("route_ms", "retrieve_ms", "rerank_ms", "generate_ms", "total_ms")
 TOKEN_FIELDS = ("input_tokens", "output_tokens", "cached_input_tokens")
+TRANSLATION_FIELDS = ("translation_calls", "translation_cache_hits")
 _active = ContextVar("ask_telemetry", default=None)
 
 
@@ -40,10 +41,12 @@ def provider_usage(raw, provider):
 
 def combined_usage(calls):
     """A request total is known only when every provider call reported that counter."""
+    if not calls:
+        return {**dict.fromkeys(TOKEN_FIELDS, 0), "usage_source": "none"}
     usage = {}
     for key in TOKEN_FIELDS:
         values = [call.get(key) for call in calls]
-        usage[key] = sum(values) if values and None not in values else None
+        usage[key] = sum(values) if None not in values else None
     known = any(value is not None for value in usage.values())
     usage["usage_source"] = "provider" if known else "unavailable"
     return usage
@@ -57,6 +60,26 @@ def begin_provider_call():
     usage = {}
     trace.calls.append(usage)
     return usage
+
+
+@contextmanager
+def track_translation_calls():
+    """Count dispatched calls during query expansion, including failed attempts."""
+    trace = _active.get()
+    if trace is None:
+        yield
+        return
+    before = len(trace.calls)
+    try:
+        yield
+    finally:
+        trace.translation_calls += len(trace.calls) - before
+
+
+def record_translation_cache_hit():
+    trace = _active.get()
+    if trace is not None:
+        trace.translation_cache_hits += 1
 
 
 def record_stage(field, duration_ms):
@@ -84,6 +107,8 @@ class AskTelemetry:
         self.started = time.perf_counter()
         self.stages = {}
         self.calls = []
+        self.translation_calls = 0
+        self.translation_cache_hits = 0
         self.token = _active.set(self)
         return self
 
@@ -110,5 +135,9 @@ class AskTelemetry:
                 "generate_ms": self.stages.get("generate_ms"),
                 "total_ms": (time.perf_counter() - self.started) * 1000,
             },
-            "usage": combined_usage(self.calls),
+            "usage": {
+                **combined_usage(self.calls),
+                "translation_calls": self.translation_calls,
+                "translation_cache_hits": self.translation_cache_hits,
+            },
         }

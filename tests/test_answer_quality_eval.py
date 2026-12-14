@@ -155,7 +155,7 @@ def test_gold_loading_checks_manifest_and_skips_rejected(inputs):
 def test_judge_scores_claims_citations_facts_and_abstention(inputs):
     _, gold_path, predictions_path = inputs
     gold = load_qa_gold([gold_path])
-    predictions = load_ask_predictions(predictions_path, gold)
+    predictions = load_ask_predictions(predictions_path, gold, audit=None)
     llm = _judge_from(REPLIES)
     judgments = {
         case_id: judge_case(gold[case_id], predictions[case_id], llm)
@@ -194,7 +194,7 @@ def test_judge_scores_claims_citations_facts_and_abstention(inputs):
 def test_judge_rejects_inconsistent_decisions(inputs, bad_claim):
     _, gold_path, predictions_path = inputs
     gold = load_qa_gold([gold_path])
-    predictions = load_ask_predictions(predictions_path, gold)
+    predictions = load_ask_predictions(predictions_path, gold, audit=None)
     replies = {**REPLIES, "item_1": {**REPLIES["item_1"],
                                      "claims": [bad_claim, REPLIES["item_1"]["claims"][1]]}}
     with pytest.raises(ContractError, match="Answer judge failed"):
@@ -205,7 +205,7 @@ def test_judge_rejects_inconsistent_decisions(inputs, bad_claim):
 def test_judge_retries_once_after_invalid_reply(inputs):
     _, gold_path, predictions_path = inputs
     gold = load_qa_gold([gold_path])
-    predictions = load_ask_predictions(predictions_path, gold)
+    predictions = load_ask_predictions(predictions_path, gold, audit=None)
     replies = iter(["not json", json.dumps(REPLIES["item_2"])])
 
     def llm(**_):
@@ -215,6 +215,12 @@ def test_judge_retries_once_after_invalid_reply(inputs):
     assert row["claims"]["C1"]["decision"] == "no_claim"
 
 
+def test_predictions_require_explicit_audit(inputs):
+    _, gold_path, predictions_path = inputs
+    with pytest.raises(TypeError, match="audit"):
+        load_ask_predictions(predictions_path, load_qa_gold([gold_path]))
+
+
 def test_predictions_must_match_gold_question(inputs):
     _, gold_path, predictions_path = inputs
     gold = load_qa_gold([gold_path])
@@ -222,7 +228,7 @@ def test_predictions_must_match_gold_question(inputs):
         "How do the cork", "Why do the cork")
     predictions_path.write_text(text, encoding="utf-8")
     with pytest.raises(ContractError, match="different question"):
-        load_ask_predictions(predictions_path, gold)
+        load_ask_predictions(predictions_path, gold, audit=None)
 
 
 def test_runner_judges_then_reports_and_rejects_stale_judgments(inputs, monkeypatch):
@@ -252,7 +258,7 @@ def test_runner_judges_then_reports_and_rejects_stale_judgments(inputs, monkeypa
     rows[0]["prediction_sha256"] = "0" * 64
     judgments_path.write_text("".join(json.dumps(r) + "\n" for r in rows))
     with pytest.raises(ContractError, match="stale"):
-        load_judgments(judgments_path, gold, load_ask_predictions(predictions_path, gold))
+        load_judgments(judgments_path, gold, load_ask_predictions(predictions_path, gold, audit=None))
 
 
 def test_list_items_keep_their_own_citations():
@@ -307,12 +313,13 @@ def test_in_process_ask_provider_telemetry(provider, reported, expected):
     assert answer["usage"] == {
         "input_tokens": expected[0], "output_tokens": expected[1], "cached_input_tokens": expected[2],
         "usage_source": "provider" if reported else "unavailable",
+        "translation_calls": 0, "translation_cache_hits": 0,
     }
     rows.clear()
     abstention = ask()
     assert abstention["status"] == "insufficient_evidence"
     assert abstention["timings"]["generate_ms"] is None
     assert abstention["usage"] == {
-        "input_tokens": None, "output_tokens": None, "cached_input_tokens": None,
-        "usage_source": "unavailable",
+        "input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0,
+        "usage_source": "none", "translation_calls": 0, "translation_cache_hits": 0,
     }

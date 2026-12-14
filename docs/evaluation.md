@@ -276,14 +276,23 @@ response preparation. It excludes HTTP transport and judging.
 
 Usage sums provider-reported `input_tokens`, `output_tokens`, and
 `cached_input_tokens` across translation and answer calls. Input includes
-reported cache reads and writes. A counter is null if any call omitted it or
-no call ran. A reported zero is retained. `usage_source` is `provider` when
-any counter is known and `unavailable` otherwise. Repeat aggregates pool
-individual answers across runs. They report timing distributions with p50/p95
-(linear interpolation), token sums and means with per-counter counts, and
-`usage.known_cases` for answers with any known counter. Timing and token values
-must be finite, non-negative numbers. Missing or null values contribute no
-samples. The runner validates all saved repeats and checks that pooled telemetry
+reported cache reads and writes. If no provider call ran, all three counters
+are zero and `usage_source` is `none`. Otherwise, a counter is null if any call
+omitted it. The source is `provider` if any token total is known and
+`unavailable` if all are unknown. Each prediction's `usage` also records
+`translation_calls` (provider attempts) and `translation_cache_hits` (query
+cache lookups that returned a translation).
+
+Repeat aggregates pool requests across runs. They report timing distributions
+with p50/p95 (linear interpolation), token sums and means with per-counter
+counts, and `usage.known_cases` for requests with any known token total,
+including zero-call requests. `by_translation` gives request counts and timing
+and token distributions for `with_call`, `without_call` (cached or skipped),
+and `unknown` (missing or null `translation_calls`). Timings must be finite
+and non-negative. Counters must be non-negative integers. Missing or null
+values contribute no samples.
+
+The runner validates all saved repeats and checks that pooled telemetry
 serializes as finite JSON numbers before judging or writing results. Held-out
 access is recorded before each selected prediction is checked against its gold
 question, even when preflight fails.

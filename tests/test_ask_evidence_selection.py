@@ -3,12 +3,14 @@
 import hashlib
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from itertools import count
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
 
-from local_preview import evidence_selection
+from local_preview import ask_telemetry, evidence_selection
 from local_preview.evidence_selection import EvidenceSelection, name_pattern, select_evidence, strip_names
 from local_preview.grounded_answer import assess_grounded_answer_evidence
 from multilingual.reranker import (
@@ -123,12 +125,13 @@ def test_merge_ask_matches_origin_main(service, monkeypatch, chunk_merge, origin
     monkeypatch.setenv("YT_RAG_MULTILINGUAL_CHUNK_MERGE", chunk_merge)
     monkeypatch.setenv("YT_RAG_MULTILINGUAL_POOL_GAP", "0.02")
     monkeypatch.setattr(service, "_get_evidence_reranker", lambda *args: pytest.fail("scorer loaded"))
+    _ask()  # Compare both modes with a warm translation cache.
     status, default = _ask()
     assert status == 200
     assert _ask(evidence_selection="merge") == (status, default)
     timings = default.pop("timings")
     assert timings["route_ms"] == 1 and timings["rerank_ms"] is None
-    assert default.pop("usage")["usage_source"] == "unavailable"
+    assert default.pop("usage")["usage_source"] == "none"
     assert hashlib.sha256(json.dumps(default, sort_keys=True).encode()).hexdigest() == origin_digest
 
 
@@ -488,6 +491,7 @@ def test_environment_options_and_request_overrides(service, monkeypatch):
 
 
 def test_merge_does_not_validate_rerank_options(service, monkeypatch):
+    _ask()  # Keep cache-hit telemetry identical across requests.
     baseline = _ask()
     monkeypatch.setenv("YT_RAG_RERANK_CANDIDATES", "invalid")
     monkeypatch.setenv("YT_RAG_RERANKER_REVISION", "invalid")
@@ -560,6 +564,8 @@ def test_answer_eval_uses_selected_rows_and_production_grounding(service, monkey
     assert row["label_id"] == "qa" and row["case_id"] == "dataset/qa"
     assert row["selection"]["rerank_max_per_source"] == 1
     assert row["prediction"]["result_count"] == 3
+    assert row["prediction"]["usage"]["translation_cache_hits"] == 1
+    assert row["prediction"]["usage"]["translation_calls"] == 0
     assert row["prediction"]["retrieved_chunks"][0]["rerank_score"] == 0.7
 
 
@@ -610,9 +616,43 @@ def test_ask_counts_translation_once_and_keeps_usage_on_invalid_answer(
         "output_tokens": 5 if translation_reports_usage else None,
         "cached_input_tokens": None,
         "usage_source": "provider" if translation_reports_usage else "unavailable",
+        "translation_calls": 1, "translation_cache_hits": 0,
     }
     status, second = _ask(provider="chatgpt")
     assert status == 200 and second["status"] == "error"
     assert second["usage"] == {
         "input_tokens": 12, "output_tokens": 3, "cached_input_tokens": 4, "usage_source": "provider",
+        "translation_calls": 0, "translation_cache_hits": 1,
     }
+
+    service._dense_search = lambda *args, **kwargs: []
+    status, abstention = _ask(provider="chatgpt")
+    assert status == 200 and abstention["status"] == "insufficient_evidence"
+    assert abstention["usage"] == {
+        "input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0, "usage_source": "none",
+        "translation_calls": 0, "translation_cache_hits": 1,
+    }
+
+
+def test_concurrent_ask_telemetry_is_request_local():
+    barrier = Barrier(2, timeout=5)
+
+    def measure(tokens):
+        with ask_telemetry.AskTelemetry() as trace:
+            barrier.wait()
+            ask_telemetry.record_stage("generate_ms", tokens)
+            if tokens:
+                with ask_telemetry.track_translation_calls():
+                    ask_telemetry.begin_provider_call()["input_tokens"] = tokens
+            else:
+                ask_telemetry.record_translation_cache_hit()
+            barrier.wait()
+            return trace.finish({}, trace.started)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        translated, cached = pool.map(measure, [7, 0])
+    for result, tokens, calls, hits in [(translated, 7, 1, 0), (cached, 0, 0, 1)]:
+        assert result["timings"]["generate_ms"] == tokens
+        assert result["usage"]["input_tokens"] == tokens
+        assert result["usage"]["translation_calls"] == calls
+        assert result["usage"]["translation_cache_hits"] == hits

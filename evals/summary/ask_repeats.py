@@ -94,16 +94,20 @@ def _distribution(values):
     }
 
 
-def _pooled_telemetry(cases):
-    timings = {}
-    for field in TIMING_FIELDS:
-        samples = [(row.get("timings") or {}).get(field) for row in cases]
-        values = sorted(value for value in samples if value is not None)
-        timings[field] = {
-            **_distribution(values),
-            "p50": _percentile(values, 0.50) if values else None,
-            "p95": _percentile(values, 0.95) if values else None,
-        }
+def _sample_distribution(samples):
+    values = sorted(value for value in samples if value is not None)
+    return {
+        **_distribution(values),
+        "p50": _percentile(values, 0.50) if values else None,
+        "p95": _percentile(values, 0.95) if values else None,
+    }
+
+
+def _telemetry_summary(cases, *, token_distributions=False):
+    timings = {
+        field: _sample_distribution((row.get("timings") or {}).get(field) for row in cases)
+        for field in TIMING_FIELDS
+    }
     usages = [row.get("usage") or {} for row in cases]
     usage = {
         "known_cases": sum(any(row.get(key) is not None for key in TOKEN_FIELDS) for row in usages),
@@ -115,7 +119,24 @@ def _pooled_telemetry(cases):
             "mean": mean(values) if values else None,
             "n": len(values),
         }
+        if token_distributions:
+            usage[field].update(_sample_distribution(values))
     return {"timings": timings, "usage": usage}
+
+
+def _pooled_telemetry(cases):
+    groups = {"with_call": [], "without_call": [], "unknown": []}
+    for row in cases:
+        calls = (row.get("usage") or {}).get("translation_calls")
+        group = "unknown" if calls is None else "with_call" if calls else "without_call"
+        groups[group].append(row)
+    return {
+        **_telemetry_summary(cases),
+        "by_translation": {
+            name: {"cases": len(rows), **_telemetry_summary(rows, token_distributions=True)}
+            for name, rows in groups.items()
+        },
+    }
 
 
 def _repeat_aggregate(reports, dataset_hash, config, access, telemetry=None):

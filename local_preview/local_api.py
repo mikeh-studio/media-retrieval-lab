@@ -55,7 +55,8 @@ load_app_environment(ROOT_DIR)
 
 from browser_boundary import BrowserBoundary  # noqa: E402
 from local_preview.ask_telemetry import (  # noqa: E402
-    AskTelemetry, begin_provider_call, provider_usage, time_stage,
+    AskTelemetry, begin_provider_call, provider_usage, record_translation_cache_hit,
+    time_stage, track_translation_calls,
 )
 from local_preview.audio_ingest import AudioIngestQueue, IngestJob  # noqa: E402
 from local_preview.audio_media import VIDEO_TYPES, serve_media  # noqa: E402
@@ -1180,6 +1181,7 @@ class LocalRAGService:
             grouped.setdefault(video_language, []).append(video_id)
         return grouped
 
+    @track_translation_calls()
     def _expand_query_for_video_languages(
         self,
         question: str,
@@ -1271,6 +1273,8 @@ class LocalRAGService:
             except Exception as exc:
                 translations = {}
                 translation_error = str(exc)
+        else:
+            record_translation_cache_hit()
 
         for target_language in target_languages:
             translated = translations.get(target_language)

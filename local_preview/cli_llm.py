@@ -113,7 +113,6 @@ class ClaudeRunner:
 
     def run_text(self, prompt, model, schema_path=None):
         """Return response text and the CLI version used for this request."""
-        usage = begin_provider_call()
         binary = self.path_getter()
         if not binary:
             raise CodexRunnerError(
@@ -155,6 +154,7 @@ class ClaudeRunner:
                 )
             command.extend(["--json-schema", schema_path.read_text(encoding="utf-8")])
         with tempfile.TemporaryDirectory(prefix="yt-rag-claude-") as cwd:
+            usage = begin_provider_call()
             try:
                 result = self.command_runner(
                     command,

@@ -35,7 +35,8 @@ def _turn_usage(stdout):
             continue
         if isinstance(event, dict) and event.get("type") in {"turn.completed", "turn.failed"}:
             turns.append(provider_usage(event.get("usage"), "codex_cli"))
-    return combined_usage(turns)
+    # Missing turn events leave this dispatched call's usage unknown.
+    return combined_usage(turns) if turns else {}
 
 
 class CodexRunnerError(RuntimeError):
@@ -229,7 +230,6 @@ class CodexRunner:
         return self._run(prompt, schema_path, model, text_only=True)
 
     def _run(self, prompt, schema_path, model, *, on_generating=None, text_only=False):
-        usage = begin_provider_call() if text_only else None
         capability = self.capabilities()
         codex_path = self.binary()
         if (
@@ -244,9 +244,12 @@ class CodexRunner:
             on_generating()
         with tempfile.TemporaryDirectory(prefix="yt-rag-eval-generator-") as temp_dir:
             command = self._codex_command(codex_path, temp_dir, schema_path, model)
+            usage = begin_provider_call() if text_only else None
             if text_only:
                 options = ["--ignore-rules", "--config", 'web_search="disabled"']
                 if usage is not None:
+                    # --json puts events on stdout. Read the final answer verbatim
+                    # from the separate file to preserve the plain-text response.
                     final_message = Path(temp_dir) / "answer.txt"
                     options.extend(["--json", "--output-last-message", str(final_message)])
                 for feature in (
