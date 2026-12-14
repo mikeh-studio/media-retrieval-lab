@@ -10,10 +10,11 @@ from evals.summary import runner
 from evals.summary.dataset import load_gold
 from evals.summary.predictions import load_predictions, validate_predictions
 from evals.summary.scoring import score
+from evals.summary.sections import section_counts, section_metrics
 from tests.test_summary_eval import GOLD, MANIFEST, TRANSCRIPTS
 
 
-def test_section_metrics_against_hand_computed_fixture():
+def test_section_metrics_against_hand_computed_fixture(tmp_path):
     fixture = json.loads(
         (ROOT / "evals/fixtures/summary_sections_synthetic_v1.json").read_text()
     )
@@ -24,18 +25,20 @@ def test_section_metrics_against_hand_computed_fixture():
         "language": "en",
     }
     prediction = {"items": [], "sections": fixture["predicted"]}
-    result = score({"demo": gold}, {("key_areas", "demo"): prediction})["systems"][
-        "key_areas"
-    ]
+    report = score({"demo": gold}, {("key_areas", "demo"): prediction})
+    result = report["systems"]["key_areas"]
     source, aggregate = result["sources"]["demo"], result["aggregate"]
     # Closest pairs at 15s: (40,49). At 30s: (40,49) and (80,55).
     # With k=20, 29 windows differ around the first gold boundary, 20
     # around the second, and 10 around the late predicted boundary.
+    # Pk ignores the extra predicted boundary for starts 35..39, where
+    # both plans already cross a boundary: 59 - 5 = 54 errors.
     # Span union is [0,34], [49,53] and [55,118].
     expected = {
         "boundary_f1@15s": 2 / 5,
         "boundary_f1@30s": 4 / 5,
         "window_diff": 59 / 100,
+        "pk": 54 / 100,
         "section_coverage": 101 / 120,
         "section_count_ratio": 4 / 3,
         "section_count_off_rate": 0,
@@ -43,6 +46,58 @@ def test_section_metrics_against_hand_computed_fixture():
     for entry in (source, aggregate):
         assert {metric: entry["metrics"][metric] for metric in expected} == expected
         assert entry["counts"]["window_diff_windows"] == 100
+    runner._write_run(tmp_path, report, [])
+    assert "- `window_diff` 0.5900\n- `pk` 0.5400\n" in (tmp_path / "summary.md").read_text()
+
+
+def _sections(duration, *boundaries):
+    return [
+        {"start": start, "end": end}
+        for start, end in zip((0, *boundaries), (*boundaries, duration))
+    ]
+
+
+@pytest.mark.parametrize(
+    ("predicted", "errors"),
+    [
+        ((8,), 0),    # Identical: both cross for starts 2..7.
+        ((), 6),      # Missing: only gold crosses for starts 2..7.
+        ((10,), 4),   # Shift 2 < k: only one crosses for 2..3 and 8..9.
+        ((15,), 12),  # Shift 7 > k: 2..7 and 9..14 are disjoint.
+    ],
+)
+def test_pk_counts_for_one_gold_boundary(predicted, errors):
+    # Two gold sections in 24 bins give k = 6 and 24 - 6 = 18 windows.
+    gold = {"duration_s": 24, "sections": _sections(24, 8)}
+    counts = section_counts(gold, {"sections": _sections(24, *predicted)})
+    assert (counts["pk_errors"], counts["pk_windows"]) == (errors, 18)
+    assert section_metrics(counts)["pk"] == errors / 18
+
+
+def test_pk_without_windows():
+    # One bin has no pair of distinct endpoints.
+    gold = {"duration_s": 1, "sections": _sections(1)}
+    counts = section_counts(gold, {"sections": _sections(1)})
+    assert (counts["pk_errors"], counts["pk_windows"]) == (0, 0)
+    assert section_metrics(counts)["pk"] is None
+
+
+def test_pk_aggregates_window_counts_across_episodes():
+    gold, predictions = {}, {}
+    for source, duration, boundaries in [("long", 24, (8,)), ("short", 8, ())]:
+        gold[source] = {
+            "duration_s": duration,
+            "sections": _sections(duration, *boundaries),
+            "language": "en",
+            "key_points": [],
+        }
+        predictions["key_areas", source] = {"sections": _sections(duration), "items": []}
+    aggregate = score(gold, predictions)["systems"]["key_areas"]["aggregate"]
+    # The missed boundary contributes 6/18. The unsplit 8-bin episode adds
+    # 0/4 (k = 4), giving (6 + 0) / (18 + 4) across both episodes.
+    assert aggregate["counts"]["pk_errors"] == 6
+    assert aggregate["counts"]["pk_windows"] == 22
+    assert aggregate["metrics"]["pk"] == 6 / 22
 
 
 def test_section_metrics_handle_empty_predictions_and_missing_reference():
@@ -66,6 +121,7 @@ def test_section_metrics_handle_empty_predictions_and_missing_reference():
     metrics = no_ref["systems"]["single"]["aggregate"]["metrics"]
     assert metrics["section_coverage"] == 100 / 120
     assert "boundary_f1@15s" not in metrics
+    assert "pk" not in metrics
 
 
 def test_section_count_ratio_pools_sources_and_flags_under_and_over_splits():
