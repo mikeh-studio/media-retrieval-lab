@@ -233,6 +233,8 @@ test("hides the model grade until the owner grades a relevance audit item", asyn
           input: "retrieval_relevance_audit_sample",
         }] } });
       case "/v1/labels/retrieval-relevance-audits":
+        // The raw file text is sent, so values such as 1.0 are not re-serialized.
+        expect(route.request().postDataJSON().jsonl).toContain('"confidence": 1.0');
         return route.fulfill({ status: 201, json: { draft } });
       case "/v1/labels/drafts":
         return route.fulfill({ json: { drafts: [] } });
@@ -252,7 +254,7 @@ test("hides the model grade until the owner grades a relevance audit item", asyn
   await page.goto("/labels.html");
   await page.getByLabel("Relevance audit sample").setInputFiles({
     name: "sample.jsonl", mimeType: "application/x-ndjson",
-    buffer: Buffer.from(JSON.stringify({ ...row, model_grade: 1 }) + "\n"),
+    buffer: Buffer.from(JSON.stringify({ ...row, model_grade: 1 }).replace(/}$/, ', "confidence": 1.0}') + "\n"),
   });
   await page.getByRole("button", { name: "Import audit sample" }).click();
   await expect(page.getByText("Query: Where is the gate?")).toBeVisible();

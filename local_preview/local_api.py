@@ -9690,7 +9690,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
             if path == "/v1/labels/retrieval-relevance-audits":
                 self._label_json(
                     "draft", SERVICE._label_draft_service().import_retrieval_relevance_audit,
-                    body.get("rows"), status=201,
+                    body.get("rows"), body.get("jsonl"), status=201,
                 )
                 return
 

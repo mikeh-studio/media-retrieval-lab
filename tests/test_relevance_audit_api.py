@@ -125,6 +125,53 @@ def test_regrade_after_reveal_never_replaces_the_blind_grade(api):
     assert report["confusion_matrix"]["counts"][rows[0]["model_grade"]][0] >= 1
 
 
+def test_import_hash_matches_report_hash_for_float_values(api, tmp_path):
+    rows = [{**r, "confidence": 1.0} for r in fixture_rows()[:3]]
+    text = "".join(json.dumps(r) + "\n" for r in rows)  # keeps 1.0 as written
+    sample = tmp_path / "sample.jsonl"
+    sample.write_text(text)
+    status, payload = request("POST", PATH, {"jsonl": text})
+    assert status == 201
+    draft = payload["draft"]
+    path = f"/v1/labels/drafts/{draft['draft_id']}"
+    request("POST", f"{path}/review", {"decisions": [
+        {"id": f"item_{i}", "grade": 1} for i in range(1, 4)]})
+    manifest = request("POST", f"{path}/finalize", {})[1]["dataset"]
+    assert manifest["label_provenance"]["audit_sample_sha256"] == la.sample_sha256(text)
+    data_path, _ = api._dataset_paths(draft | {"task": "retrieval_relevance_audit"})
+    owner = tmp_path / "owner.jsonl"
+    owner.write_bytes(data_path.read_bytes())
+    out = tmp_path / "report.json"
+    assert la.main(["report", "--sample", str(sample), "--owner", str(owner), "--out", str(out)]) == 0
+    assert json.loads(out.read_text())["graded"] == 3
+
+
+def test_same_grade_resubmit_updates_note_without_revision(api):
+    _, draft = import_sample()
+    path = f"/v1/labels/drafts/{draft['draft_id']}/review"
+    request("POST", path, {"decisions": [{"id": "item_1", "grade": 1}]})
+    review = request("POST", path, {"decisions": [
+        {"id": "item_1", "grade": 1, "note": "added later"}]})[1]["draft"]["items"][0]["review"]
+    assert review == {"decision": "graded", "grade": 1, "note": "added later"}
+
+
+def test_reserved_review_fields_in_imported_rows_do_not_leak(api):
+    rows = [{**r, "owner_grade": 2, "revised": True, "post_reveal_grade": 0,
+             "post_reveal_at": "x", "review_note": "old", "label_provenance": {"old": 1}}
+            for r in fixture_rows()[:2]]
+    draft = request("POST", PATH, {"rows": rows})[1]["draft"]
+    path = f"/v1/labels/drafts/{draft['draft_id']}"
+    request("POST", f"{path}/review", {"decisions": [
+        {"id": "item_1", "grade": 0}, {"id": "item_2", "grade": 1}]})
+    request("POST", f"{path}/finalize", {})
+    data_path, _ = api._dataset_paths(draft | {"task": "retrieval_relevance_audit"})
+    saved = [json.loads(line) for line in data_path.read_bytes().splitlines()]
+    for row, grade in zip(saved, (0, 1)):
+        assert row["owner_grade"] == grade
+        assert not {"revised", "post_reveal_grade", "post_reveal_at", "review_note"} & row.keys()
+        assert "old" not in row["label_provenance"]
+
+
 def test_import_route_requires_browser_session():
     import socket
     client, server = socket.socketpair()

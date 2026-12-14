@@ -713,13 +713,23 @@ class LabelDraftService:
             _write_atomic(self._draft_path(draft_id), _json_bytes(draft))
             return self._with_status(draft)
 
-    def import_retrieval_relevance_audit(self, rows):
-        """Import an audit sample; model grades stay hidden until the owner grades."""
+    def import_retrieval_relevance_audit(self, rows=None, jsonl=None):
+        """Import an audit sample; model grades stay hidden until the owner grades.
+
+        ``jsonl`` is the sample file's exact text and is what gets hashed, so the
+        hash equals the one the report computes from the file. Rows are an
+        alternative input, hashed in canonical JSONL form.
+        """
         try:
+            if jsonl is not None:
+                if not isinstance(jsonl, str):
+                    raise ContractError("jsonl must be text")
+                rows = label_agreement.parse_jsonl(jsonl)
+            sample_hash = label_agreement.sample_sha256(jsonl if jsonl is not None else rows)
             rows = label_agreement.validate_rows(rows)
-        except ContractError as exc:
+        except (ContractError, TypeError) as exc:
             raise LabelDraftError("INVALID_AUDIT_SAMPLE", str(exc)) from exc
-        sample_hash = record_sha256(rows)
+        rows = [label_agreement.strip_reserved(row) for row in rows]
         draft_id = f"draft_{sample_hash[:32]}"
         now = self.clock()
         languages = {row["language"] for row in rows}
@@ -978,7 +988,18 @@ class LabelDraftService:
                         if note.strip():
                             review["note"] = note.strip()
                     previous = items[item_id]["review"]
-                    if previous is not None:
+                    current = (
+                        None if previous is None
+                        else previous.get("post_reveal_grade", previous["grade"])
+                    )
+                    if previous is not None and grade == current:
+                        # Same grade again (e.g. to save a note): not a revision.
+                        review = {**previous}
+                        if "note" in row:
+                            review.pop("note", None)
+                            if isinstance(row["note"], str) and row["note"].strip():
+                                review["note"] = row["note"].strip()
+                    elif previous is not None:
                         # The first blind grade is the scored one; a change after the
                         # reveal is kept beside it and never replaces it.
                         review = {
@@ -1119,7 +1140,7 @@ class LabelDraftService:
             review = item["review"]
             counts[str(review["grade"])] += 1
             rows.append({
-                **item["judgment"],
+                **label_agreement.strip_reserved(item["judgment"]),
                 "owner_grade": review["grade"],
                 **({"review_note": review["note"]} if "note" in review else {}),
                 **({"revised": True, "post_reveal_grade": review["post_reveal_grade"],

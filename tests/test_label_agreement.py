@@ -192,10 +192,9 @@ def test_read_json_rows_shapes(tmp_path):
 
 
 def test_report_rejects_owner_rows_from_a_different_sample():
-    from evals.summary.predictions import record_sha256
     rows = fixture_rows()
     good = [{"item_id": r["item_id"], "owner_grade": 1,
-             "label_provenance": {"audit_sample_sha256": record_sha256(rows)}} for r in rows[:3]]
+             "label_provenance": {"audit_sample_sha256": la.sample_sha256(rows)}} for r in rows[:3]]
     assert la.build_report(rows, good, bootstrap_samples=5)["graded"] == 3
     bad = [{**good[0], "label_provenance": {"audit_sample_sha256": "0" * 64}}]
     with pytest.raises(ContractError, match="different sample"):

@@ -602,13 +602,8 @@ $("startForm").addEventListener("submit", async (event) => {
       $("jobStatus").textContent = "Importing audit sample…";
       const file = $("relevanceFile").files[0];
       if (file.size > 10_000_000) throw new Error("Audit sample exceeds the 10 MB limit.");
-      let rows;
-      try {
-        rows = (await file.text()).split(/\r?\n/).filter((line) => line.trim()).map((line) => JSON.parse(line));
-      } catch {
-        throw new Error("Choose a valid relevance audit sample JSONL file.");
-      }
-      const { draft } = await api(`${apiRoot}/retrieval-relevance-audits`, { rows });
+      // Send the file text as written so the server hashes the same bytes the report does.
+      const { draft } = await api(`${apiRoot}/retrieval-relevance-audits`, { jsonl: await file.text() });
       draftID = draft.draft_id;
     } else if (audit) {
       $("jobStatus").textContent = "Importing audit sample…";

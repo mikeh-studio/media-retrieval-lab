@@ -13,13 +13,13 @@ fields such as ``language_direction`` or ``flagged`` (bool).
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import random
 import sys
 from pathlib import Path
 
 from evals.contracts import ContractError, require_private
-from evals.summary.predictions import record_sha256
 from evals.statistics import bootstrap_question_delta_ci
 
 SCHEMA = "retrieval-relevance-audit/v1"
@@ -65,6 +65,39 @@ def validate_rows(rows, *, require_model_grade=True, limit=MAX_SAMPLE_ROWS):
         if "flagged" in row and not isinstance(row["flagged"], bool):
             raise ContractError("flagged must be a boolean")
     return rows
+
+
+RESERVED_FIELDS = (
+    "owner_grade", "review_note", "revised", "post_reveal_grade", "post_reveal_at",
+    "label_provenance", "review_decision", "task",
+)
+
+
+def strip_reserved(row):
+    """Drop review fields a sample row may carry over from an earlier audit."""
+    return {key: value for key, value in row.items() if key not in RESERVED_FIELDS}
+
+
+def parse_jsonl(text):
+    """Parse JSONL text into rows."""
+    try:
+        return [json.loads(line) for line in text.splitlines() if line.strip()]
+    except json.JSONDecodeError as exc:
+        raise ContractError(f"Invalid JSONL: {exc}") from exc
+
+
+def sample_sha256(source):
+    """SHA-256 of a sample's JSONL text (non-blank lines, stripped, newline-joined).
+
+    Pass the file's text to hash it exactly as written; pass parsed rows to hash
+    their canonical JSONL form, which matches files written by the ``sample`` command.
+    """
+    if not isinstance(source, str):
+        source = "\n".join(
+            json.dumps(row, ensure_ascii=False, sort_keys=True) for row in source
+        )
+    lines = [line.strip() for line in source.splitlines() if line.strip()]
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
 
 
 def blind_view(row):
@@ -226,12 +259,12 @@ def owner_grades(rows):
     return grades
 
 
-def build_report(sample, owner, *, bootstrap_samples=2000, seed=0):
+def build_report(sample, owner, *, bootstrap_samples=2000, seed=0, sample_hash=None):
     """Join sample rows with owner grades by item_id and compute agreement."""
     sample = validate_rows(list(sample))
     grades = owner_grades(owner)
     owner_rows = owner if isinstance(owner, list) else []
-    expected = record_sha256(sample)
+    expected = sample_hash or sample_sha256(sample)
     for row in owner_rows:
         recorded = (row.get("label_provenance") or {}).get("audit_sample_sha256") if isinstance(row, dict) else None
         if recorded is not None and recorded != expected:
@@ -307,6 +340,7 @@ def main(argv=None):
             result = build_report(
                 read_json_rows(args.sample), read_json_rows(args.owner),
                 bootstrap_samples=args.bootstrap_samples, seed=args.seed,
+                sample_hash=sample_sha256(args.sample.read_text(encoding="utf-8")),
             )
             args.out.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
             print(f"Wrote agreement report for {result['graded']} items to {args.out}")
