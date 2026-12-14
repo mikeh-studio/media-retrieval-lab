@@ -267,6 +267,15 @@ prediction and gold hashes, the prompt version and the exact judge input, so
 `report` rejects stale judgments. `report` without `--judgments` gives only the
 rates that need no judge.
 
+When adding Ask questions, run `evals.summary.answer_runner freeze` with
+`--pin previous.frozen.json`, all original and new `--gold` files, and a fresh
+`--out` path. Existing cases keep their splits. New questions inherit the split
+of any connected pinned family, and independent families are assigned to bring
+the overall dev share as close to three fifths as possible. A missing or changed
+pinned case or a link between pinned dev and heldout families stops the freeze.
+The manifest records the previous dataset hash in `pinned_from` and counts
+`pinned` and `new` cases under each split in `balance`.
+
 | Metric | Meaning |
 | --- | --- |
 | `required_fact_recall` | Required facts conveyed, pooled over answerable questions, whatever the status |

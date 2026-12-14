@@ -142,7 +142,12 @@ def _case_families(row, lookup):
     return sorted(declared), identities
 
 
-def _split_rows(gold, lookup):
+def _split_rows(gold, lookup, *, pinned=None):
+    pinned = pinned or {}
+    missing = pinned.keys() - gold.keys()
+    if missing:
+        raise ContractError(f"Pinned case missing from gold: {min(missing)}")
+
     # A multi-family question connects every question in those families.
     groups, case_keys = {}, {}
     for case_id, row in sorted(gold.items()):
@@ -156,15 +161,34 @@ def _split_rows(gold, lookup):
         for family in merged:
             groups[family] = merged
         gold[case_id] = {**row, "source_family": names[0] if len(names) == 1 else names}
+        if case_id in pinned:
+            # Compare the same normalized row the previous freeze wrote.
+            previous = pinned[case_id]
+            current = {**gold[case_id], "split": previous["split"]}
+            if record_sha256(current) != record_sha256(previous):
+                raise ContractError(f"Pinned case {case_id} changed question or gold")
 
     components = {}
     for case_id, key in case_keys.items():
         component = tuple(sorted(groups[key]))
         components.setdefault(component, []).append(case_id)
 
-    # Subset-sum by question count. The stable hash orders equally good assignments.
-    options = {0: ()}
-    for key in sorted(components, key=record_sha256):
+    dev, free = set(), []
+    for key, cases in components.items():
+        splits = {pinned[case_id]["split"] for case_id in cases if case_id in pinned}
+        if len(splits) > 1:
+            new_cases = [case_id for case_id in cases if case_id not in pinned]
+            raise ContractError(
+                f"Source families bridge pinned dev and heldout splits: {', '.join(new_cases or cases)}"
+            )
+        if not splits:
+            free.append(key)
+        elif "dev" in splits:
+            dev.update(cases)
+
+    # Count forced dev cases toward the target. Only free components can move.
+    options = {len(dev): ()}
+    for key in sorted(free, key=record_sha256):
         size = len(components[key])
         for count, chosen in list(options.items()):
             options.setdefault(count + size, (*chosen, key))
@@ -175,14 +199,15 @@ def _split_rows(gold, lookup):
             "Reviewed questions must cover at least two independent source-family groups."
         )
     dev_size = min(feasible, key=lambda count: (abs(5 * count - 3 * len(gold)), -count))
-    dev = {case_id for key in options[dev_size] for case_id in components[key]}
+    for key in options[dev_size]:
+        dev.update(components[key])
     return [
         {**row, "split": "dev" if case_id in dev else "heldout"}
         for case_id, row in sorted(gold.items())
     ]
 
 
-def _balance(rows):
+def _balance(rows, pinned=None):
     result = {}
     for split in SPLITS:
         selected = [row for row in rows if row["split"] == split]
@@ -191,12 +216,16 @@ def _balance(rows):
             "language": dict(Counter(row["language"] for row in selected)),
             "question_type": dict(Counter(row.get("question_type", "untyped") for row in selected)),
         }
+        if pinned:
+            count = sum(row["case_id"] in pinned for row in selected)
+            result[split].update(pinned=count, new=len(selected) - count)
     return result
 
 
-def freeze(gold, library_dir, output):
-    """Assign connected families to splits and write one content-addressed manifest."""
+def freeze(gold, library_dir, output, *, pinned=None):
+    """Freeze connected families, optionally preserving a previous manifest's splits."""
     require_ask_output(output)
+    previous, digest = load_frozen(pinned) if pinned is not None else ({}, None)
     lookup = _family_lookup(library_dir)
     cache = {}
 
@@ -205,13 +234,15 @@ def freeze(gold, library_dir, output):
             cache[source_id] = lookup(source_id)
         return cache[source_id]
 
-    rows = _split_rows(dict(gold), family_for)
+    rows = _split_rows(dict(gold), family_for, pinned=previous)
     manifest = {
         "schema": SCHEMA,
         "dataset_sha256": record_sha256(rows),
-        "balance": _balance(rows),
+        "balance": _balance(rows, previous),
         "cases": rows,
     }
+    if digest is not None:
+        manifest["pinned_from"] = digest
     write_atomic(output, json_bytes(manifest), overwrite=False)
     balance = manifest["balance"]
     dev_share = balance["dev"]["questions"] / len(rows)

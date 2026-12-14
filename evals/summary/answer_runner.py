@@ -143,6 +143,7 @@ def _parser():
     frozen = commands.add_parser("freeze")
     frozen.add_argument("--gold", type=Path, nargs="+", required=True)
     frozen.add_argument("--library", type=Path, default=ROOT / "data" / "library")
+    frozen.add_argument("--pin", type=Path, help="Keep splits from a previous frozen Ask manifest")
     frozen.add_argument("--out", type=Path, required=True)
 
     comparison = commands.add_parser("compare")
@@ -374,8 +375,9 @@ def main(argv=None):
             _draft(args)
             return
         if args.command == "freeze":
-            manifest = freeze(load_qa_gold(args.gold), args.library, args.out)
-            print(json.dumps({key: manifest[key] for key in ("dataset_sha256", "balance")}, indent=2))
+            manifest = freeze(load_qa_gold(args.gold), args.library, args.out, pinned=args.pin)
+            keys = ("dataset_sha256", "balance", "pinned_from")
+            print(json.dumps({key: manifest[key] for key in keys if key in manifest}, indent=2))
             return
         if args.command == "compare":
             if args.samples < 1:

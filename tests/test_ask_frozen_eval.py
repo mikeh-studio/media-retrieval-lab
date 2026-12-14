@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from pathlib import Path
 import json
+from random import Random
 from types import SimpleNamespace
 
 import pytest
@@ -103,6 +104,94 @@ def test_freeze_groups_connected_families_and_is_order_independent(frozen, tmp_p
     write_json(manifest, data)
     with pytest.raises(ContractError, match="hash mismatch"):
         load_frozen(manifest)
+
+
+def test_pin_propagates_splits_and_records_lineage(frozen, tmp_path, capsys):
+    manifest, paths, lib = frozen
+    original, digest = load_frozen(manifest)
+    extra = gold_file(tmp_path, [
+        label(1, ["b"], source_family="New show"),
+        label(2, ["unlisted"], source_family="NEW SHOW"),
+        label(3, ["d"]),
+    ], "extra")
+    out = tmp_path / "extended.json"
+    invoke("freeze", "--gold", extra, *paths, "--library", lib, "--pin", manifest, "--out", out)
+    rows, extended_digest = load_frozen(out)
+    assert {key: rows[key] for key in original} == original
+    assert rows["extra/item_1"]["split"] == rows["extra/item_2"]["split"] == "dev"
+    assert rows["extra/item_3"]["split"] == "heldout"
+    data = read_json(out)
+    assert data["pinned_from"] == digest
+    assert json.loads(capsys.readouterr().out)["pinned_from"] == digest
+    for split, pinned, new in [("dev", 3, 2), ("heldout", 2, 1)]:
+        assert data["balance"][split]["pinned"] == pinned
+        assert data["balance"][split]["new"] == new
+
+    repeat = ask_dataset.freeze(
+        load_qa_gold([*paths, extra]), lib, tmp_path / "again.json", pinned=out,
+    )
+    assert repeat["pinned_from"] == repeat["dataset_sha256"] == extended_digest
+    assert all(counts["new"] == 0 for counts in repeat["balance"].values())
+
+
+def test_pin_balances_free_components_deterministically_across_orders(frozen, tmp_path):
+    manifest, paths, lib = frozen
+    previous, _ = load_frozen(manifest)
+    extra = gold_file(tmp_path, [
+        label(1, ["d"]), label(2, ["e"]),
+        *(label(i, ["x"], source_family="X") for i in range(3, 6)),
+        label(6, ["v"], source_family="V"), label(7, ["w"], source_family="W"),
+    ], "extra")
+    items = list(load_qa_gold([*paths, extra]).items())
+    result = ask_dataset.freeze(dict(items), lib, tmp_path / "extended.json", pinned=manifest)
+    rows = {row["case_id"]: row for row in result["cases"]}
+    assert all(rows[key]["split"] == row["split"] for key, row in previous.items())
+    # Seven dev out of twelve requires all of X and one singleton. W hashes before V.
+    assert result["balance"]["dev"]["questions"] == 7
+    assert all(rows[f"extra/item_{i}"]["split"] == "dev" for i in range(3, 6))
+    assert rows["extra/item_6"]["split"] == "heldout"
+    assert rows["extra/item_7"]["split"] == "dev"
+
+    lookup = ask_dataset._family_lookup(lib)
+    rng = Random(42)
+    for _ in range(50):
+        rng.shuffle(items)
+        assert ask_dataset._split_rows(dict(items), lookup, pinned=previous) == result["cases"]
+
+
+def test_pin_refuses_bridge_between_splits(frozen, tmp_path):
+    manifest, paths, lib = frozen
+    extra = gold_file(tmp_path, [label(1, ["a", "e"])], "bridge")
+    out = tmp_path / "extended.json"
+    with pytest.raises(ContractError, match="dev and heldout.*bridge/item_1"):
+        ask_dataset.freeze(load_qa_gold([*paths, extra]), lib, out, pinned=manifest)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("change", [
+    None, {"question": "Different?"}, {"required_facts": ["Different."]},
+    {"gold_spans": [{"source_id": "b", "start": 1, "end": 4}]},
+])
+def test_pin_refuses_missing_or_modified_gold(frozen, tmp_path, change):
+    manifest, paths, lib = frozen
+    gold = load_qa_gold(paths)
+    if change is None:
+        del gold["first/item_2"]
+    else:
+        gold["first/item_2"].update(change)
+    out = tmp_path / "extended.json"
+    with pytest.raises(ContractError, match="first/item_2"):
+        ask_dataset.freeze(gold, lib, out, pinned=manifest)
+    assert not out.exists()
+
+
+def test_pin_verifies_previous_hash(frozen, tmp_path):
+    manifest, paths, lib = frozen
+    data = read_json(manifest)
+    data["cases"][0]["split"] = "heldout"
+    write_json(manifest, data)
+    with pytest.raises(ContractError, match="hash mismatch"):
+        ask_dataset.freeze(load_qa_gold(paths), lib, tmp_path / "extended.json", pinned=manifest)
 
 
 def test_freeze_uses_explicit_family_when_metadata_is_missing(tmp_path):
