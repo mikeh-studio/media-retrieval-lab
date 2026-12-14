@@ -250,3 +250,21 @@ def test_report_uses_sample_strata():
     rows = [{**r, "stratum": "A" if r["model_grade"] == 0 else "B"} for r in fixture_rows()]
     owner = [{"item_id": r["item_id"], "owner_grade": r["model_grade"]} for r in rows]
     assert la.build_report(rows, owner, bootstrap_samples=20)["kappa_ci95"]["lower"] == 1.0
+
+
+def test_sample_hash_is_independent_of_row_order():
+    rows = fixture_rows()[:5]
+    assert la.sample_sha256(rows) == la.sample_sha256(list(reversed(rows)))
+    assert la.sample_sha256(rows) != la.sample_sha256(rows[:4])
+
+
+def test_report_rejects_dataset_markers_without_provenance_and_records_verification():
+    rows = fixture_rows()[:4]
+    stripped = [{"item_id": r["item_id"], "owner_grade": 1, "review_decision": "graded"} for r in rows]
+    with pytest.raises(ContractError, match="label_provenance"):
+        la.build_report(rows, stripped)
+    plain = [{"item_id": r["item_id"], "owner_grade": 1} for r in rows]
+    assert la.build_report(rows, plain, bootstrap_samples=5)["provenance_verified"] is False
+    assert la.build_report(rows, {r["item_id"]: 1 for r in rows}, bootstrap_samples=5)["provenance_verified"] is False
+    proven = [{**p, "label_provenance": {"audit_sample_sha256": la.sample_sha256(rows)}} for p in plain]
+    assert la.build_report(rows, proven, bootstrap_samples=5)["provenance_verified"] is True

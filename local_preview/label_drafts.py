@@ -730,12 +730,33 @@ class LabelDraftService:
                     raise ContractError("Audit sample exceeds the 10 MB limit.")
                 file_hash = label_agreement.file_sha256(jsonl)
                 rows = label_agreement.parse_jsonl(jsonl)
+            elif len(json.dumps(rows, ensure_ascii=False).encode("utf-8")) > label_agreement.MAX_SAMPLE_BYTES:
+                raise ContractError("Audit sample exceeds the 10 MB limit.")
             sample_hash = label_agreement.sample_sha256(rows)
             rows = label_agreement.validate_rows(rows)
         except (ContractError, TypeError) as exc:
             raise LabelDraftError("INVALID_AUDIT_SAMPLE", str(exc)) from exc
         rows = [label_agreement.strip_reserved(row) for row in rows]
         draft_id = f"draft_{sample_hash[:32]}"
+        with self._lock:
+            if self._draft_path(draft_id).exists():
+                return self._blind(self._with_status(self._load_draft(draft_id)))
+            ledger = self._graded_ledger()
+        carried = {}
+        for row in rows:
+            known = ledger.get(row["item_id"])
+            if known is None:
+                continue
+            judged, review, origin = known
+            for field in ("query", "chunk_text", "model_grade"):
+                if judged.get(field) != row.get(field):
+                    raise LabelDraftError(
+                        "AUDIT_ITEM_CHANGED",
+                        f"Item {row['item_id']} was already graded with a different {field}; "
+                        "keep its graded content or give it a new item_id.",
+                        409,
+                    )
+            carried[row["item_id"]] = {**review, "carried_from": origin}
         now = self.clock()
         languages = {row["language"] for row in rows}
         draft = {
@@ -752,7 +773,8 @@ class LabelDraftService:
                 **({"audit_file_sha256": file_hash} if file_hash else {}),
             },
             "items": [
-                {"id": f"item_{index}", "source_id": "", "review": None, "judgment": row}
+                {"id": f"item_{index}", "source_id": "", "review": carried.get(row["item_id"]),
+                 "judgment": row}
                 for index, row in enumerate(rows, start=1)
             ],
         }
@@ -761,6 +783,44 @@ class LabelDraftService:
                 return self._blind(self._with_status(self._load_draft(draft_id)))
             _write_atomic(self._draft_path(draft_id), _json_bytes(draft))
             return self._blind(self._with_status(draft))
+
+    def _relevance_review(self, previous, grade, has_note, note):
+        """Next review state. The first blind ``grade`` is write-once.
+
+        Nothing below assigns ``grade`` on an existing review: a same-grade resubmit
+        only touches the note, and a different grade only sets the post-reveal fields.
+        """
+        text = (note or "").strip() if has_note else None
+        if previous is None:
+            return {"decision": "graded", "grade": grade, **({"note": text} if text else {})}
+        review = dict(previous)
+        if has_note:
+            review.pop("note", None)
+            if text:
+                review["note"] = text
+        if grade != review.get("post_reveal_grade", review["grade"]):
+            review["revised"] = True
+            review["post_reveal_grade"] = grade
+            review["post_reveal_at"] = self.clock()
+        return review
+
+    def _graded_ledger(self):
+        """item_id -> (judgment, review) for the first blind grade across all drafts."""
+        found = []
+        for path in self.draft_dir.glob("draft_*.json"):
+            try:
+                draft = json.loads(path.read_bytes())
+            except (OSError, ValueError):
+                continue
+            if draft.get("task") != RELEVANCE_AUDIT:
+                continue
+            for item in draft["items"]:
+                if item.get("review") is not None:
+                    found.append((draft["created_at"], draft["draft_id"], draft, item))
+        ledger = {}
+        for _, _, draft, item in sorted(found, key=lambda entry: entry[:2]):
+            ledger.setdefault(item["judgment"]["item_id"], (item["judgment"], item["review"], draft["draft_id"]))
+        return ledger
 
     @staticmethod
     def _blind(draft):
@@ -986,40 +1046,14 @@ class LabelDraftService:
                     grade = row.get("grade")
                     if type(grade) is not int or grade not in label_agreement.GRADES:
                         raise LabelDraftError("INVALID_REVIEW", "Grade must be 0, 1, or 2.")
-                    review = {"decision": "graded", "grade": grade}
                     note = row.get("note")
                     if note is not None and (not isinstance(note, str) or len(note) > MAX_LABEL_TEXT):
                         raise LabelDraftError(
                             "INVALID_REVIEW", "A note may contain up to 4000 characters."
                         )
-                    previous = items[item_id]["review"]
-                    # An explicit note (even empty) replaces the stored note; an absent
-                    # one keeps it. An empty note clears it.
-                    stored_note = (
-                        (note or "").strip() if "note" in row
-                        else (previous or {}).get("note", "")
+                    review = self._relevance_review(
+                        items[item_id]["review"], grade, "note" in row, note,
                     )
-                    if stored_note:
-                        review["note"] = stored_note
-                    current = (
-                        None if previous is None
-                        else previous.get("post_reveal_grade", previous["grade"])
-                    )
-                    if previous is not None and grade == current:
-                        # Same grade again (e.g. to save a note): not a revision.
-                        review = {**previous, **{k: v for k, v in review.items() if k != "note"}}
-                        review.pop("note", None)
-                        if stored_note:
-                            review["note"] = stored_note
-                    elif previous is not None:
-                        # The first blind grade is the scored one; a change after the
-                        # reveal is kept beside it and never replaces it.
-                        review = {
-                            **{k: v for k, v in previous.items() if k != "note"},
-                            "revised": True, "post_reveal_grade": grade,
-                            "post_reveal_at": self.clock(),
-                            **({"note": stored_note} if stored_note else {}),
-                        }
                     items[item_id]["review"] = review
                     continue
                 decision = row.get("decision")

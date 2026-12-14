@@ -237,3 +237,66 @@ def test_import_route_requires_browser_session():
         local_api.Handler(server, ("127.0.0.1", 50000),
                           SimpleNamespace(server_address=("127.0.0.1", 8000)))
         assert client.recv(4096).startswith(b"HTTP/1.0 403")
+
+
+def _review(path, **body):
+    payload = request("POST", path, {"decisions": [{"id": "item_1", **body}]})[1]
+    return payload["draft"]["items"][0]["review"]
+
+
+@pytest.mark.parametrize("sequence", [
+    [0, 2, 2], [0, 2, 0], [0, 0, 2, 2], [1, 2, 0, 0, 1], [2, 1, 1, 2],
+])
+def test_blind_grade_is_write_once(api, sequence):
+    _, draft = import_sample()
+    path = f"/v1/labels/drafts/{draft['draft_id']}/review"
+    for step, grade in enumerate(sequence):
+        review = _review(path, grade=grade, note=f"n{step}")
+        assert review["grade"] == sequence[0]
+        assert review["note"] == f"n{step}"
+    assert review.get("post_reveal_grade", sequence[0]) == sequence[-1]
+    assert review.get("revised", False) == any(g != sequence[0] for g in sequence)
+
+
+def test_reproduction_zero_then_two_then_two_with_note(api):
+    _, draft = import_sample()
+    path = f"/v1/labels/drafts/{draft['draft_id']}/review"
+    _review(path, grade=0)
+    _review(path, grade=2)
+    review = _review(path, grade=2, note="n")
+    assert review["grade"] == 0 and review["post_reveal_grade"] == 2 and review["note"] == "n"
+
+
+def test_reordered_import_resumes_and_dropped_rows_keep_prior_grades(api):
+    rows = fixture_rows()[:4]
+    draft = request("POST", PATH, {"rows": rows})[1]["draft"]
+    path = f"/v1/labels/drafts/{draft['draft_id']}"
+    _review(path + "/review", grade=2)
+    again = request("POST", PATH, {"rows": list(reversed(rows))})[1]["draft"]
+    assert again["draft_id"] == draft["draft_id"] and again["items"][0]["review"]["grade"] == 2
+    # A different sample that contains the graded row carries its grade, revealed.
+    other = request("POST", PATH, {"rows": rows[:3] + fixture_rows()[10:12]})[1]["draft"]
+    assert other["draft_id"] != draft["draft_id"]
+    first = other["items"][0]
+    assert first["review"]["grade"] == 2 and first["review"]["carried_from"] == draft["draft_id"]
+    assert first["judgment"]["model_grade"] == rows[0]["model_grade"]
+    assert other["items"][1]["review"] is None and "model_grade" not in other["items"][1]["judgment"]
+    # A later grade on the carried item is a post-reveal change, never a new blind grade.
+    review = _review(f"/v1/labels/drafts/{other['draft_id']}/review", grade=0)
+    assert review["grade"] == 2 and review["post_reveal_grade"] == 0
+
+
+def test_graded_item_with_changed_content_is_refused(api):
+    rows = fixture_rows()[:3]
+    draft = request("POST", PATH, {"rows": rows})[1]["draft"]
+    _review(f"/v1/labels/drafts/{draft['draft_id']}/review", grade=1)
+    for field, value in (("chunk_text", "changed"), ("query", "changed?"), ("model_grade", 0 if rows[0]["model_grade"] else 1)):
+        changed = [{**rows[0], field: value}, *rows[1:2]]
+        status, payload = request("POST", PATH, {"rows": changed})
+        assert status == 409 and field in json.dumps(payload)
+
+
+def test_rows_path_has_the_same_size_limit(api):
+    big = [{**fixture_rows()[0], "chunk_text": "x" * (la.MAX_SAMPLE_BYTES + 1)}]
+    with pytest.raises(LabelDraftError, match="10 MB"):
+        api.import_retrieval_relevance_audit(rows=big)

@@ -101,6 +101,8 @@ def sample_sha256(source):
     spacing in the file do not change a sample's identity.
     """
     rows = parse_jsonl(source) if isinstance(source, str) else source
+    # Sorted by item_id so row order never changes a sample's identity.
+    rows = sorted(rows, key=lambda row: str(row.get("item_id")) if isinstance(row, dict) else "")
     canonical = "\n".join(json.dumps(row, ensure_ascii=False, sort_keys=True) for row in rows)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -300,6 +302,19 @@ def build_report(sample, owner, *, bootstrap_samples=2000, seed=0):
     owner_rows = owner if isinstance(owner, list) else []
     expected = sample_sha256(sample)
     for row in owner_rows:
+        if isinstance(row, dict) and not row.get("label_provenance") and (
+            {"review_decision", "task"} & row.keys()
+        ):
+            raise ContractError(
+                "Owner row looks like a finalized dataset row but has no label_provenance; "
+                "use the finalized dataset file unchanged, or a plain item_id/owner_grade list"
+            )
+    verified = bool(owner_rows) and all(
+        isinstance(row, dict)
+        and (row.get("label_provenance") or {}).get("audit_sample_sha256") == expected
+        for row in owner_rows
+    )
+    for row in owner_rows:
         recorded = (row.get("label_provenance") or {}).get("audit_sample_sha256") if isinstance(row, dict) else None
         if recorded is not None and recorded != expected:
             raise ContractError(
@@ -322,6 +337,7 @@ def build_report(sample, owner, *, bootstrap_samples=2000, seed=0):
         "ungraded": len(sample) - len(graded),
         "scored_grade": "first blind owner_grade; post-reveal changes are not scored",
         "revised_after_reveal": revised,
+        "provenance_verified": verified,
         **agreement(
             pairs, bootstrap_samples=bootstrap_samples, seed=seed,
             strata=[str(row.get("stratum", "all")) for row in graded],
