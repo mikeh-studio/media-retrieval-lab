@@ -1,0 +1,2882 @@
+{
+  "DELETE /v1/feedback/search-review": {
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "keys": {
+        "deleted_count": "number",
+        "ok": "boolean"
+      },
+      "status": 200
+    },
+    "valid": {
+      "keys": {
+        "deleted_count": "number",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "DELETE /v1/subscriptions/<id>": {
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "deleted": "object",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "DELETE /v1/videos/<id>": {
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "deleted": "object",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/catalog/items": {
+    "invalid_query": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 400
+    },
+    "valid": {
+      "keys": {
+        "generated_at": "string",
+        "items": "array",
+        "limit": "number",
+        "offset": "number",
+        "scope": "string",
+        "total": "number"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/catalog/items/<id>": {
+    "unknown_id": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "generated_at": "string",
+        "item": "object",
+        "scope": "string"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/digest/<id>": {
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "digest": "object",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/digests": {
+    "valid": {
+      "keys": {
+        "digests": "array",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/eval-generator/capabilities": {
+    "valid": {
+      "keys": {
+        "capabilities": "object",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/eval-generator/datasets": {
+    "valid": {
+      "keys": {
+        "count": "number",
+        "datasets": "array",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/eval-generator/datasets/<id>": {
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "dataset": "object",
+        "export_url": "string",
+        "ok": "boolean",
+        "query_set": "object"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/eval-generator/datasets/<id>/export": {
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "content_type": "application/x-ndjson",
+      "row": {
+        "case_type": "string",
+        "difficulty": "string",
+        "expected_status": "string",
+        "gold_evidence": "array",
+        "human_review": "object",
+        "id": "string",
+        "language": "string",
+        "notes": "string",
+        "query": "string",
+        "query_type": "string",
+        "required_facts": "array"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/eval-generator/drafts": {
+    "valid": {
+      "keys": {
+        "count": "number",
+        "drafts": "array",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/eval-generator/drafts/<id>": {
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "draft": "object",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/eval-generator/jobs": {
+    "valid": {
+      "keys": {
+        "count": "number",
+        "jobs": "array",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/eval-generator/jobs/<id>": {
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "job": {
+        "completed_at": "null",
+        "created_at": "string",
+        "draft_id": "null",
+        "error_code": "null",
+        "error_message": "null",
+        "job_id": "string",
+        "status": "string",
+        "step": "string",
+        "updated_at": "string",
+        "video_ids": "array"
+      },
+      "keys": {
+        "job": "object",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/evaluation/reports": {
+    "valid": {
+      "keys": {
+        "ok": "boolean",
+        "reports": "array"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/evaluation/reports/<id>": {
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "ok": "boolean",
+        "report": "object"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/evidence-curation/inferences": {
+    "invalid_query": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "unknown_id": {
+      "keys": {
+        "count": "number",
+        "inferences": "array",
+        "ok": "boolean"
+      },
+      "status": 200
+    },
+    "valid": {
+      "keys": {
+        "count": "number",
+        "inferences": "array",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/evidence-curation/manifest": {
+    "invalid_query": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "unknown_id": {
+      "keys": {
+        "count": "number",
+        "limit": "number",
+        "offset": "number",
+        "ok": "boolean",
+        "rows": "array",
+        "total": "number"
+      },
+      "status": 200
+    },
+    "valid": {
+      "keys": {
+        "count": "number",
+        "limit": "number",
+        "offset": "number",
+        "ok": "boolean",
+        "rows": "array",
+        "total": "number"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/evidence-curation/runs": {
+    "invalid_query": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "valid": {
+      "keys": {
+        "count": "number",
+        "ok": "boolean",
+        "runs": "array"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/evidence-curation/summary": {
+    "valid": {
+      "keys": {
+        "artifacts": "object",
+        "available": "boolean",
+        "latest_run": "null",
+        "ok": "boolean",
+        "report": "object"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/feedback/search-review": {
+    "invalid_query": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "unknown_id": {
+      "keys": {
+        "count": "number",
+        "ok": "boolean",
+        "reviews": "array"
+      },
+      "status": 200
+    },
+    "valid": {
+      "keys": {
+        "count": "number",
+        "ok": "boolean",
+        "reviews": "array"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/feedback/videos": {
+    "valid": {
+      "keys": {
+        "count": "number",
+        "ok": "boolean",
+        "videos": "array"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/health": {
+    "valid": {
+      "keys": {
+        "mode": "string",
+        "ok": "boolean",
+        "services": "object"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/history/ask": {
+    "invalid_query": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "unknown_id": {
+      "keys": {
+        "count": "number",
+        "items": "array",
+        "ok": "boolean"
+      },
+      "status": 200
+    },
+    "valid": {
+      "keys": {
+        "count": "number",
+        "items": "array",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/ingest/jobs": {
+    "valid": {
+      "keys": {
+        "jobs": "array",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/ingest/jobs/<id>": {
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "job": {
+        "attempts": "number",
+        "audio_duration_seconds": "null",
+        "created_at": "string",
+        "error_code": "null",
+        "error_message": "null",
+        "job_id": "string",
+        "language": "string",
+        "mode": "string",
+        "progress": "number",
+        "source_type": "string",
+        "status": "string",
+        "step": "string",
+        "stt_engine": "null",
+        "stt_model": "null",
+        "transcription_seconds": "null",
+        "updated_at": "string",
+        "url": "string",
+        "video_id": "string"
+      },
+      "keys": {
+        "job": "object",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/labels/datasets": {
+    "valid": {
+      "keys": {
+        "datasets": "array",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/labels/drafts": {
+    "valid": {
+      "keys": {
+        "drafts": "array",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/labels/drafts/<id>": {
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "draft": "object",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/labels/drafts/<id>/context": {
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "unknown_item": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "context": "object",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/labels/jobs/<id>": {
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "job": {
+        "completed_at": "null",
+        "created_at": "string",
+        "draft_id": "null",
+        "error_code": "null",
+        "error_message": "null",
+        "job_id": "string",
+        "language": "string",
+        "source_ids": "array",
+        "status": "string",
+        "task": "string"
+      },
+      "keys": {
+        "job": "object",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/labels/tasks": {
+    "valid": {
+      "keys": {
+        "ok": "boolean",
+        "tasks": "array"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/llm-options": {
+    "valid": {
+      "keys": {
+        "ok": "boolean",
+        "providers": "object"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/local-video-ocr/jobs": {
+    "valid": {
+      "keys": {
+        "jobs": "array",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/local-video-ocr/jobs/<id>": {
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "job": {
+        "completed_at": "null",
+        "created_at": "string",
+        "error_code": "null",
+        "error_message": "null",
+        "frame_count": "number",
+        "interval_sec": "number",
+        "job_id": "string",
+        "ocr_count": "number",
+        "status": "string",
+        "step": "string",
+        "updated_at": "string",
+        "vector_count": "number",
+        "video_id": "string",
+        "video_path": "string"
+      },
+      "keys": {
+        "job": "object",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/local-video-ocr/videos/<id>": {
+    "unknown_id": {
+      "keys": {
+        "ok": "boolean",
+        "summary": "object"
+      },
+      "status": 200
+    },
+    "valid": {
+      "keys": {
+        "ok": "boolean",
+        "summary": "object"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/logs/ingest-jobs": {
+    "invalid_query": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "unknown_id": {
+      "keys": {
+        "count": "number",
+        "logs": "array",
+        "ok": "boolean"
+      },
+      "status": 200
+    },
+    "valid": {
+      "keys": {
+        "count": "number",
+        "logs": "array",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/releases": {
+    "invalid_query": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "valid": {
+      "keys": {
+        "ok": "boolean",
+        "releases": "array"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/sources/<id>/media": {
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "content_type": "audio/mp4",
+      "status": 200
+    }
+  },
+  "GET /v1/stt/capabilities": {
+    "valid": {
+      "keys": {
+        "capabilities": "object",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/subscriptions": {
+    "valid": {
+      "keys": {
+        "ok": "boolean",
+        "subscriptions": "array"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/videos": {
+    "valid": {
+      "keys": {
+        "ok": "boolean",
+        "videos": "array"
+      },
+      "status": 200
+    }
+  },
+  "GET /v1/workspace/settings": {
+    "valid": {
+      "keys": {
+        "defaults": "object",
+        "ok": "boolean",
+        "providers": "array"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/answer": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "answer": "string",
+        "citations": "array",
+        "confidence": "string",
+        "k": "number",
+        "model": "string",
+        "ok": "boolean",
+        "provider": "string",
+        "question": "string",
+        "result_count": "number",
+        "retrieval_details": "object",
+        "retrieval_mode": "string",
+        "retrieved_chunks": "array",
+        "sources": "array",
+        "status": "string",
+        "video_id": "string",
+        "warnings": "array"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/answer-multimodal": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "answer": "string",
+        "citations": "array",
+        "confidence": "string",
+        "k": "number",
+        "model": "string",
+        "ok": "boolean",
+        "provider": "string",
+        "question": "string",
+        "result_count": "number",
+        "retrieval_details": "object",
+        "retrieval_mode": "string",
+        "retrieved_chunks": "array",
+        "source_mode": "string",
+        "sources": "array",
+        "status": "string",
+        "video_id": "string",
+        "warnings": "array"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/ask": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "answer": "string",
+        "citations": "array",
+        "confidence": "string",
+        "k": "number",
+        "model": "string",
+        "ok": "boolean",
+        "provider": "string",
+        "question": "string",
+        "result_count": "number",
+        "retrieval_details": "object",
+        "retrieval_mode": "string",
+        "retrieved_chunks": "array",
+        "sources": "array",
+        "status": "string",
+        "video_id": "string",
+        "warnings": "array"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/ask-multimodal": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "answer": "string",
+        "citations": "array",
+        "confidence": "string",
+        "k": "number",
+        "model": "string",
+        "ok": "boolean",
+        "provider": "string",
+        "question": "string",
+        "result_count": "number",
+        "retrieval_details": "object",
+        "retrieval_mode": "string",
+        "retrieved_chunks": "array",
+        "source_mode": "string",
+        "sources": "array",
+        "status": "string",
+        "video_id": "string",
+        "warnings": "array"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/chunking/preview": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "chunk_count": "number",
+        "chunks": "array",
+        "ok": "boolean",
+        "stats": "object"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/chunking/search": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "chunk_count": "number",
+        "embedding_time_ms": "number",
+        "ok": "boolean",
+        "results": "array",
+        "search_time_ms": "number"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/digest/<id>/feedback": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "unknown_item": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "valid": {
+      "keys": {
+        "feedback": "object",
+        "ok": "boolean"
+      },
+      "status": 201
+    }
+  },
+  "POST /v1/digest/whats-new": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "digest": "object",
+        "ok": "boolean"
+      },
+      "status": 201
+    }
+  },
+  "POST /v1/eval-generator/drafts/<id>/finalize": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "keys": {
+        "dataset": "object",
+        "export_url": "string",
+        "ok": "boolean",
+        "query_set": "object"
+      },
+      "status": 200
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "dataset": "object",
+        "export_url": "string",
+        "ok": "boolean",
+        "query_set": "object"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/eval-generator/drafts/<id>/review": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "draft": "object",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/eval-generator/jobs": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "job": {
+        "completed_at": "null",
+        "created_at": "string",
+        "draft_id": "null",
+        "error_code": "null",
+        "error_message": "null",
+        "job_id": "string",
+        "status": "string",
+        "step": "string",
+        "updated_at": "string",
+        "video_ids": "array"
+      },
+      "keys": {
+        "job": "object",
+        "ok": "boolean"
+      },
+      "status": 202
+    }
+  },
+  "POST /v1/evaluation/reports": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "valid": {
+      "keys": {
+        "ok": "boolean",
+        "report": "object"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/evidence/answer": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "valid": {
+      "keys": {
+        "answer": "string",
+        "citations": "array",
+        "confidence": "string",
+        "model": "string",
+        "ok": "boolean",
+        "passage_ids": "array",
+        "provider": "string",
+        "retrieved_chunks": "array",
+        "snapshot_id": "string",
+        "sources": "array",
+        "status": "string",
+        "warnings": "array"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/evidence/context": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "valid": {
+      "keys": {
+        "ok": "boolean",
+        "passages": "array",
+        "snapshot_id": "string"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/evidence/estimate": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "valid": {
+      "keys": {
+        "answer_language": "null",
+        "estimate_basis": "string",
+        "estimate_id": "string",
+        "estimated_cost": "null",
+        "input_tokens_estimate": "number",
+        "max_output_tokens": "number",
+        "model": "string",
+        "ok": "boolean",
+        "passage_ids": "array",
+        "price_basis": "null",
+        "provider": "string",
+        "snapshot_id": "string",
+        "total_tokens_estimate": "number"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/evidence/snapshots": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "valid": {
+      "keys": {
+        "config": "object",
+        "ok": "boolean",
+        "passages": "array",
+        "query": "string",
+        "snapshot_id": "string",
+        "source_fingerprints": "object",
+        "video_ids": "array"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/feedback/search-review": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "keys": {
+        "feedback": "object",
+        "ok": "boolean"
+      },
+      "status": 200
+    },
+    "valid": {
+      "keys": {
+        "feedback": "object",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/feeds/preview": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "valid": {
+      "keys": {
+        "items": "array",
+        "language": "string",
+        "link": "string",
+        "ok": "boolean",
+        "title": "string"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/ingest/audio": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "job": {
+        "attempts": "number",
+        "audio_duration_seconds": "null",
+        "created_at": "string",
+        "error_code": "null",
+        "error_message": "null",
+        "job_id": "string",
+        "language": "string",
+        "mode": "string",
+        "progress": "number",
+        "source_type": "string",
+        "status": "string",
+        "step": "string",
+        "stt_engine": "null",
+        "stt_model": "null",
+        "transcription_seconds": "null",
+        "updated_at": "string",
+        "url": "string",
+        "video_id": "string"
+      },
+      "keys": {
+        "job": "object",
+        "ok": "boolean"
+      },
+      "status": 202
+    },
+    "valid": {
+      "job": {
+        "attempts": "number",
+        "audio_duration_seconds": "null",
+        "created_at": "string",
+        "error_code": "null",
+        "error_message": "null",
+        "job_id": "string",
+        "language": "string",
+        "mode": "string",
+        "progress": "number",
+        "source_type": "string",
+        "status": "string",
+        "step": "string",
+        "stt_engine": "null",
+        "stt_model": "null",
+        "transcription_seconds": "null",
+        "updated_at": "string",
+        "url": "string",
+        "video_id": "string"
+      },
+      "keys": {
+        "job": "object",
+        "ok": "boolean"
+      },
+      "status": 202
+    }
+  },
+  "POST /v1/ingest/videos": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "job": {
+        "error": "string",
+        "job_id": "string",
+        "language": "string",
+        "status": "string",
+        "video_id": "string"
+      },
+      "keys": {
+        "jobs": "array",
+        "mode": "string",
+        "ok": "boolean",
+        "queued_count": "number",
+        "skipped": "array",
+        "skipped_count": "number"
+      },
+      "status": 200
+    },
+    "valid": {
+      "job": {
+        "job_id": "string",
+        "language": "string",
+        "status": "string",
+        "title": "string",
+        "video_id": "string"
+      },
+      "keys": {
+        "jobs": "array",
+        "mode": "string",
+        "ok": "boolean",
+        "queued_count": "number",
+        "skipped": "array",
+        "skipped_count": "number"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/labels/drafts/<id>/finalize": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "keys": {
+        "dataset": "object",
+        "ok": "boolean"
+      },
+      "status": 200
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "dataset": "object",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/labels/drafts/<id>/review": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "draft": "object",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/labels/jobs": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "job": {
+        "completed_at": "null",
+        "created_at": "string",
+        "draft_id": "null",
+        "error_code": "null",
+        "error_message": "null",
+        "job_id": "string",
+        "language": "string",
+        "source_ids": "array",
+        "status": "string",
+        "task": "string"
+      },
+      "keys": {
+        "job": "object",
+        "ok": "boolean"
+      },
+      "status": 202
+    }
+  },
+  "POST /v1/labels/judge-audits": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "keys": {
+        "draft": "object",
+        "ok": "boolean"
+      },
+      "status": 201
+    },
+    "valid": {
+      "keys": {
+        "draft": "object",
+        "ok": "boolean"
+      },
+      "status": 201
+    }
+  },
+  "POST /v1/local-video-ocr/jobs": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "job": {
+        "completed_at": "null",
+        "created_at": "string",
+        "error_code": "null",
+        "error_message": "null",
+        "frame_count": "number",
+        "interval_sec": "number",
+        "job_id": "string",
+        "ocr_count": "number",
+        "status": "string",
+        "step": "string",
+        "updated_at": "string",
+        "vector_count": "number",
+        "video_id": "string",
+        "video_path": "string"
+      },
+      "keys": {
+        "job": "object",
+        "ok": "boolean"
+      },
+      "status": 200
+    },
+    "valid": {
+      "job": {
+        "completed_at": "null",
+        "created_at": "string",
+        "error_code": "null",
+        "error_message": "null",
+        "frame_count": "number",
+        "interval_sec": "number",
+        "job_id": "string",
+        "ocr_count": "number",
+        "status": "string",
+        "step": "string",
+        "updated_at": "string",
+        "vector_count": "number",
+        "video_id": "string",
+        "video_path": "string"
+      },
+      "keys": {
+        "job": "object",
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/search": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "agentic": "boolean",
+        "k": "number",
+        "ok": "boolean",
+        "query": "string",
+        "result_count": "number",
+        "results": "array",
+        "retrieval_details": "object",
+        "retrieval_mode": "string",
+        "video_ids": "array"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/search-multimodal": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "details": "object",
+        "evidence": "array",
+        "k": "number",
+        "ok": "boolean",
+        "query": "string",
+        "result_count": "number",
+        "results": "array",
+        "retrieval_mode": "string",
+        "source_mode": "string",
+        "video_id_filter": "string"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/study/generate": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "evidence_pack": "object",
+        "fallback_reason": "null",
+        "focus": "object",
+        "generation_mode": "string",
+        "language": "string",
+        "mode": "string",
+        "model": "string",
+        "ok": "boolean",
+        "provider": "string",
+        "source": "object",
+        "topic_detail_level": "string",
+        "topic_rank": "number",
+        "topics": "array",
+        "video_id": "string",
+        "video_title": "string"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/subscriptions": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "ok": "boolean",
+        "subscription": "object"
+      },
+      "status": 201
+    }
+  },
+  "POST /v1/subscriptions/<id>/poll": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "keys": {
+        "ok": "boolean",
+        "poll": "object"
+      },
+      "status": 200
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "ok": "boolean",
+        "poll": "object"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/subscriptions/poll-all": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "keys": {
+        "ok": "boolean",
+        "polls": "array"
+      },
+      "status": 200
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "valid": {
+      "keys": {
+        "ok": "boolean",
+        "polls": "array"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/summaries/collection": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "coverage": "object",
+        "evidence_catalog": "array",
+        "language": "string",
+        "model": "string",
+        "ok": "boolean",
+        "overview": "string",
+        "provider": "string",
+        "source_ids": "array",
+        "themes": "array"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/summaries/key-areas": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "cached": "boolean",
+        "generation_details": "object",
+        "language": "string",
+        "model": "string",
+        "ok": "boolean",
+        "overview": "object",
+        "provider": "string",
+        "quality": "object",
+        "sections": "array",
+        "source_fingerprint": "string",
+        "source_id": "string",
+        "version": "number",
+        "video_id": "string"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/summaries/transcript": {
+    "invalid_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "error": {
+        "code": "string",
+        "message": "string"
+      },
+      "keys": {
+        "error": "object",
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "cached": "boolean",
+        "generation_details": "object",
+        "language": "string",
+        "model": "string",
+        "ok": "boolean",
+        "provider": "string",
+        "summary": "array",
+        "video_id": "string"
+      },
+      "status": 200
+    }
+  }
+}

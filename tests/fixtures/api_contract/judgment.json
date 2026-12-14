@@ -1,0 +1,17 @@
+{
+  "schema": "summary-judge-audit/v1",
+  "source_id": "pod_0123456789abcdef",
+  "system": "fixture",
+  "item_id": "boat",
+  "kind": "match",
+  "decision": "point",
+  "language": "en",
+  "source_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "prediction_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "gold_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "prediction_text": "Fold a paper boat",
+  "start": 0,
+  "end": 8,
+  "judge": {"provider": "fixture", "model": "fixture"},
+  "gold_points": [{"id": "point", "text": "Fold a paper boat"}]
+}

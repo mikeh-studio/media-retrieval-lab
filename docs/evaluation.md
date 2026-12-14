@@ -57,6 +57,18 @@ Metric drilldowns expose recorded question answers, canonical citations and safe
 tool summaries. Where a report lacks metric-contribution links, the UI says so
 before navigation rather than inventing affected questions. Question views group recorded workflow attempts by question and version comparisons scope them to the selected workflow.
 
+## Local API contract
+
+Run `HF_HUB_OFFLINE=1 .venv/bin/python -m pytest tests/test_api_contract.py -q`
+to compare the Handler's routes and HTTP responses with `tests/fixtures/api_contract/`.
+The tests use a synthetic library, stub external calls and leave background jobs
+queued. They check status codes and existing key types, including error and job
+fields. New response keys produce a warning.
+
+For an intentional contract change, update the request examples in
+`tests/test_api_contract.py`, run `.venv/bin/python scripts/update_api_contract.py`
+and review the diffs in `routes.json` and `shapes.json` before committing.
+
 ## Offline benchmark
 
 ```bash
