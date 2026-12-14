@@ -422,6 +422,8 @@ def score_case(case, row, judgment=None):
         "markers": len(markers),
         "resolved_markers": sum(i in resolved for i in markers),
         "facts": len(case["required_facts"]),
+        "timings": prediction.get("timings"),
+        "usage": prediction.get("usage"),
         **_routing_counts(case, prediction),
     }
     behavior = case.get("expected_behavior")

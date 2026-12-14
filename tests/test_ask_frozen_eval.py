@@ -332,7 +332,11 @@ def test_repeats_keep_raw_outputs_and_pooled_routing_metrics(frozen, tmp_path, m
     def ask(port, settings, question):
         calls.append((port, settings, question))
         hit = (len(calls) - 1) // 3 != 1
-        return {**mock_prediction(question), "retrieval_details": {"video_routing": {
+        telemetry = {
+            "timings": {"total_ms": len(calls), "rerank_ms": 0 if hit else None},
+            "usage": {"input_tokens": len(calls) if hit else None, "cached_input_tokens": 0 if hit else None},
+        }
+        return {**mock_prediction(question), **telemetry, "retrieval_details": {"video_routing": {
             "selected_video_ids": ["off"],
             "stages": [{"video_ids": ["off"]},
                        {"video_ids": ["a", "a", "b", "pod_c", "off"] if hit else ["off"]},
@@ -353,12 +357,25 @@ def test_repeats_keep_raw_outputs_and_pooled_routing_metrics(frozen, tmp_path, m
     assert precision == pytest.approx({"mean": 2 / 9, "min": 0, "max": 1 / 3,
                                        "stdev": 1 / (3 * 3**0.5), "n": 3})
     assert aggregate["metrics"]["all"]["off_source_chunks"]["mean"] == pytest.approx(8 / 3)
+    assert aggregate["timings"]["total_ms"] == pytest.approx({
+        "mean": 5, "min": 1, "max": 9, "stdev": 7.5**0.5, "p50": 5, "p95": 8.6, "n": 9,
+    })
+    assert aggregate["timings"]["rerank_ms"]["n"] == 6
+    assert aggregate["timings"]["generate_ms"]["p95"] is None
+    assert aggregate["usage"] == {
+        "known_cases": 6, "input_tokens": {"sum": 30, "mean": 5, "n": 6},
+        "output_tokens": {"sum": None, "mean": None, "n": 0},
+        "cached_input_tokens": {"sum": 0, "mean": 0, "n": 6},
+    }
     assert aggregate["heldout_accesses"] == []
     for number in range(1, 4):
         directory = out / f"run-{number:03}"
         assert {path.name for path in directory.iterdir()} == {
             "predictions.jsonl", "judgments.jsonl", "judge_audit_sample.jsonl", "results.json"
         }
+        prediction = json.loads((directory / "predictions.jsonl").read_text().splitlines()[0])["prediction"]
+        assert prediction["timings"]["total_ms"] == 3 * number - 2
+        assert prediction["usage"]["input_tokens"] == (None if number == 2 else 3 * number - 2)
         result = read_json(directory / "results.json")
         assert result["repeat"] == number
         assert result["cases"][0]["routing_precision"] == (0 if number == 2 else 0.5)
@@ -675,6 +692,8 @@ def test_saved_repeats_use_no_provider_and_require_complete_distinct_exports(
     second.write_bytes(encode_rows(rows[:3]))
     invoke(*common, first, second)
     aggregate = read_json(out / "aggregate.json")
+    assert aggregate["usage"]["known_cases"] == 0
+    assert all(field["n"] == 0 for field in aggregate["timings"].values())
     assert aggregate["config"]["ask"] is None
     assert aggregate["config"]["saved_prediction_sha256"] == [file_sha256(first), file_sha256(second)]
     assert aggregate["metrics"]["all"]["cases"]["mean"] == 3
@@ -682,6 +701,12 @@ def test_saved_repeats_use_no_provider_and_require_complete_distinct_exports(
 
 
 def test_loopback_ask_uses_same_origin_and_sends_only_request_fields(monkeypatch):
+    prediction = {
+        **mock_prediction("How?"),
+        "timings": {"total_ms": 9.2, "rerank_ms": None},
+        "usage": {"input_tokens": 8, "output_tokens": 3, "cached_input_tokens": 0, "usage_source": "provider"},
+    }
+
     class Response:
         status = 200
 
@@ -698,7 +723,7 @@ def test_loopback_ask_uses_same_origin_and_sends_only_request_fields(monkeypatch
         def __init__(self, addr, port, timeout):
             assert (addr, port) == ("127.0.0.1", 8000)
             self.requests = []
-            self.responses = iter([Response({"csrf_token": "token"}), Response(mock_prediction("How?"))])
+            self.responses = iter([Response({"csrf_token": "token"}), Response(prediction)])
 
         def request(self, method, path, **kwargs):
             self.requests.append((method, path))
@@ -716,7 +741,7 @@ def test_loopback_ask_uses_same_origin_and_sends_only_request_fields(monkeypatch
             assert self.requests == [("GET", "/browser-session"), ("POST", "/v1/ask")]
 
     monkeypatch.setattr(ask_repeats, "HTTPConnection", Connection)
-    assert ask_repeats.local_ask(8000, {"video_routing": "multi_vector"}, "How?")["status"] == "answered"
+    assert ask_repeats.local_ask(8000, {"video_routing": "multi_vector"}, "How?") == prediction
 
 
 @contextmanager

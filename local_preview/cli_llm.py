@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 
+from local_preview.ask_telemetry import begin_provider_call, provider_usage
 from local_preview.codex_runner import (
     CODEX_TIMEOUT_SECONDS,
     CodexRunner,
@@ -112,6 +113,7 @@ class ClaudeRunner:
 
     def run_text(self, prompt, model, schema_path=None):
         """Return response text and the CLI version used for this request."""
+        usage = begin_provider_call()
         binary = self.path_getter()
         if not binary:
             raise CodexRunnerError(
@@ -172,6 +174,12 @@ class ClaudeRunner:
                 raise CodexRunnerError(
                     "CLAUDE_EXEC_FAILED", "Claude CLI could not be started.", 502
                 ) from exc
+        try:
+            envelope = json.loads(result.stdout)
+        except ValueError:
+            envelope = None
+        if usage is not None and isinstance(envelope, dict):
+            usage.update(provider_usage(envelope.get("usage"), "claude_cli"))
         if result.returncode != 0:
             raise CodexRunnerError(
                 "CLAUDE_EXEC_FAILED",
@@ -179,7 +187,6 @@ class ClaudeRunner:
                 502,
             )
         try:
-            envelope = json.loads(result.stdout)
             if not isinstance(envelope, dict) or envelope.get("is_error") is not False:
                 raise ValueError
             if schema_path is not None and "structured_output" in envelope:

@@ -14,6 +14,8 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Callable, List, Optional
 
+from local_preview.ask_telemetry import begin_provider_call, combined_usage, provider_usage
+
 
 CODEX_TIMEOUT_SECONDS = 300
 
@@ -21,6 +23,19 @@ CODEX_TIMEOUT_SECONDS = 300
 def _safe_error_text(value: object, limit: int = 500) -> str:
     text = re.sub(r"\s+", " ", str(value or "")).strip()
     return text[:limit]
+
+
+def _turn_usage(stdout):
+    """Read turn counters independently of the CLI's final answer text."""
+    turns = []
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") in {"turn.completed", "turn.failed"}:
+            turns.append(provider_usage(event.get("usage"), "codex_cli"))
+    return combined_usage(turns)
 
 
 class CodexRunnerError(RuntimeError):
@@ -214,6 +229,7 @@ class CodexRunner:
         return self._run(prompt, schema_path, model, text_only=True)
 
     def _run(self, prompt, schema_path, model, *, on_generating=None, text_only=False):
+        usage = begin_provider_call() if text_only else None
         capability = self.capabilities()
         codex_path = self.binary()
         if (
@@ -230,6 +246,9 @@ class CodexRunner:
             command = self._codex_command(codex_path, temp_dir, schema_path, model)
             if text_only:
                 options = ["--ignore-rules", "--config", 'web_search="disabled"']
+                if usage is not None:
+                    final_message = Path(temp_dir) / "answer.txt"
+                    options.extend(["--json", "--output-last-message", str(final_message)])
                 for feature in (
                     "shell_tool", "unified_exec", "hooks", "apps", "plugins",
                     "multi_agent", "multi_agent_v2", "in_app_browser", "in_app_local_automation",
@@ -261,12 +280,18 @@ class CodexRunner:
                     502,
                 ) from exc
 
-        if completed.returncode != 0:
-            raise CodexRunnerError(
-                "CODEX_EXEC_FAILED",
-                self._diagnostic(
-                    "Codex generation failed.", completed.stderr or completed.stdout
-                ),
-                502,
-            )
-        return completed.stdout, capability["version"]
+            if usage is not None:
+                usage.update(_turn_usage(completed.stdout))
+            if completed.returncode != 0:
+                raise CodexRunnerError(
+                    "CODEX_EXEC_FAILED",
+                    self._diagnostic(
+                        "Codex generation failed.", completed.stderr or completed.stdout
+                    ),
+                    502,
+                )
+            if usage is not None:
+                if not final_message.is_file():
+                    raise CodexRunnerError("EMPTY_CLI_OUTPUT", "CLI response missing content.", 502)
+                return final_message.read_text(encoding="utf-8"), capability["version"]
+            return completed.stdout, capability["version"]

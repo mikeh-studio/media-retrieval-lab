@@ -6,6 +6,8 @@ import sys
 import threading
 from pathlib import Path
 
+import pytest
+
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 if str(ROOT_DIR) not in sys.path:
@@ -203,12 +205,16 @@ def test_retrieve_applies_cross_encoder_reranker():
         score_fn=lambda pairs: [0.9 if "Jetson" in text else 0.1 for _q, text in pairs],
     )
 
-    result = service.retrieve(
-        "Jetson Orin エッジAI 推論",
-        k=2,
-        retrieval_mode="dense",
-        reranker="cross_encoder",
-    )
+    with local_api.AskTelemetry() as trace:
+        result = service.retrieve(
+            "Jetson Orin エッジAI 推論",
+            k=2,
+            retrieval_mode="dense",
+            reranker="cross_encoder",
+        )
+        timings = trace.finish(result["details"], trace.started)["timings"]
+    assert 0 <= timings["rerank_ms"] <= result["details"]["duration_ms"]
+    assert timings["retrieve_ms"] + timings["rerank_ms"] == pytest.approx(result["details"]["duration_ms"])
 
     reranker_details = result["details"]["reranker"]
     assert reranker_details["requested"] == "cross_encoder"

@@ -6,7 +6,7 @@ import json
 from statistics import mean, stdev
 
 from evals.contracts import ContractError, SHA256, file_sha256, read_json, require_private
-from evals.statistics import bootstrap_question_delta_ci
+from evals.statistics import _percentile, bootstrap_question_delta_ci
 from evals.summary.answer_quality import (
     BEHAVIOR_SAMPLE_COUNTS, audit_sample, judge_case, load_ask_predictions,
     metric_counts, score, validate_prediction,
@@ -14,6 +14,7 @@ from evals.summary.answer_quality import (
 from evals.summary.ask_dataset import require_ask_output
 from evals.summary.predictions import encode_rows, record_sha256
 from evals.summary.runner import _output_lock
+from local_preview.ask_telemetry import TIMING_FIELDS, TOKEN_FIELDS
 from local_preview.local_files import json_bytes, write_atomic
 
 
@@ -102,9 +103,30 @@ def _repeat_aggregate(reports, dataset_hash, config, access):
         for name, metrics in reports[0]["metrics"].items()
         if name == "all" or name.startswith(("language:", "question_type:"))
     }
+    cases = [row for report in reports for row in report["cases"]]
+    timings = {}
+    for field in TIMING_FIELDS:
+        samples = [(row.get("timings") or {}).get(field) for row in cases]
+        values = sorted(value for value in samples if value is not None)
+        timings[field] = {
+            **_distribution(values),
+            "p50": _percentile(values, 0.50) if values else None,
+            "p95": _percentile(values, 0.95) if values else None,
+        }
+    usages = [row.get("usage") or {} for row in cases]
+    usage = {
+        "known_cases": sum(any(row.get(key) is not None for key in TOKEN_FIELDS) for row in usages),
+    }
+    for field in TOKEN_FIELDS:
+        values = [row[field] for row in usages if row.get(field) is not None]
+        usage[field] = {
+            "sum": sum(values) if values else None,
+            "mean": mean(values) if values else None,
+            "n": len(values),
+        }
     return {
         "schema": AGGREGATE_SCHEMA, "dataset_sha256": dataset_hash,
-        "config": config, "metrics": groups,
+        "config": config, "metrics": groups, "timings": timings, "usage": usage,
         "question_counts": [
             {row["case_id"]: metric_counts(row) for row in report["cases"]}
             for report in reports

@@ -260,6 +260,23 @@ sets of decisions:
   --out evals/reports/answer-quality/report
 ```
 
+New Ask predictions keep the server's `timings` and `usage` inside each row's
+`prediction`. Timings are milliseconds for video routing (including query
+translation), chunk retrieval, cross-encoder or enabled feedback reranking, the answer provider
+call, and the whole Ask pipeline (`route_ms`, `retrieve_ms`, `rerank_ms`,
+`generate_ms`, `total_ms`). Skipped stages are null. Total time includes
+grounding and response preparation, and excludes HTTP transport and judging.
+
+Usage sums provider-reported `input_tokens`, `output_tokens`, and
+`cached_input_tokens` across translation and answer calls. Input includes
+reported cache reads and writes. A counter is null if any call omitted it or
+no call ran. A reported zero is retained. `usage_source` is `provider` when
+any counter is known and `unavailable` otherwise. Repeat aggregates pool
+individual answers across runs. They report timing distributions with p50/p95
+(linear interpolation), token sums and means with per-counter counts, and
+`usage.known_cases` for answers with any known counter. Missing telemetry in
+older predictions contributes no samples.
+
 Each gold file must sit next to its `.manifest.json`, and its SHA-256 must match.
 Only approved or edited rows are scored. A prediction row binds to a label by
 `label_id`, `selected_source_ids` and the exact question. Judgments record the

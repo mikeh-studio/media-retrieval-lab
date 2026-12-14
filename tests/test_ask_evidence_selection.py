@@ -110,8 +110,11 @@ def test_merge_ask_matches_origin_main(service, monkeypatch, chunk_merge, origin
     monkeypatch.setattr(service, "_get_evidence_reranker", lambda *args: pytest.fail("scorer loaded"))
     status, default = _ask()
     assert status == 200
-    assert hashlib.sha256(json.dumps(default, sort_keys=True).encode()).hexdigest() == origin_digest
     assert _ask(evidence_selection="merge") == (status, default)
+    timings = default.pop("timings")
+    assert timings["route_ms"] == 1 and timings["rerank_ms"] is None
+    assert default.pop("usage")["usage_source"] == "unavailable"
+    assert hashlib.sha256(json.dumps(default, sort_keys=True).encode()).hexdigest() == origin_digest
 
 
 def test_cross_encoder_api_scores_one_pool_in_the_chunk_language(service, monkeypatch):
@@ -153,7 +156,7 @@ def test_cross_encoder_api_scores_one_pool_in_the_chunk_language(service, monkey
         "chunk_id": "en2:0", "video_id": "en2", "rank": 1, "rerank_score": 0.99,
     }
     assert trace["candidates"][1]["language"] == "ja"
-    assert trace["latency_ms"] == trace["total_latency_ms"] == 25
+    assert result["timings"]["rerank_ms"] == trace["latency_ms"] == trace["total_latency_ms"] == 25
 
 
 def test_candidate_budget_is_balanced_across_sources_not_languages(service, monkeypatch):
@@ -367,7 +370,7 @@ def test_reranker_failure_has_visible_merge_fallback(service, monkeypatch):
 
 def test_routing_rechecks_selected_chunks_before_expanding(service, monkeypatch):
     def route(expansion, *, top_k):
-        return {"video_ids": ["en1"] if top_k == 1 else ["en1", "en2", "ja1"]}
+        return {"video_ids": ["en1"] if top_k == 1 else ["en1", "en2", "ja1"], "latency_ms": top_k}
 
     monkeypatch.setattr(service, "_route_query_variants", route)
     monkeypatch.setattr(
@@ -384,7 +387,8 @@ def test_routing_rechecks_selected_chunks_before_expanding(service, monkeypatch)
     stages = details["video_routing"]["stages"]
     assert [stage["scope"] for stage in stages] == ["routed_top_k", "routed_expanded"]
     assert [stage["sufficient"] for stage in stages] == [False, True]
-    assert details["evidence_selection"]["total_latency_ms"] == 50
+    assert result["timings"]["route_ms"] == 3
+    assert result["timings"]["rerank_ms"] == details["evidence_selection"]["total_latency_ms"] == 50
     assert result["retrieved_chunks"][0]["video_id"] == "en2"
 
 
@@ -526,3 +530,40 @@ def test_replay_routed_recall_counts_sources_added_by_expansion():
     }
     row = _replay_row("qa", case, retrieval)
     assert row["routed_gold_source_recall"] == row["top10_gold_source_recall"] == 1
+
+
+@pytest.mark.parametrize("translation_reports_usage", [True, False])
+def test_ask_counts_translation_once_and_keeps_usage_on_invalid_answer(
+    service, monkeypatch, translation_reports_usage,
+):
+    monkeypatch.delattr(service, "_llm_text_response")
+    monkeypatch.delattr(service, "ask_with_sources")
+    service.openai_model = "test-model"
+    translation = SimpleNamespace(choices=[SimpleNamespace(
+        message=SimpleNamespace(content=json.dumps({"translations": {"ja": TRANSLATION}})),
+        finish_reason="stop",
+    )])
+    if translation_reports_usage:
+        translation.usage = SimpleNamespace(prompt_tokens=7, completion_tokens=2)
+    invalid_answer = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="invalid JSON"), finish_reason="stop")],
+        usage=SimpleNamespace(prompt_tokens=12, completion_tokens=3,
+                              prompt_tokens_details=SimpleNamespace(cached_tokens=4)),
+    )
+    replies = iter([translation, invalid_answer, invalid_answer])
+    service._openai_client = SimpleNamespace(chat=SimpleNamespace(
+        completions=SimpleNamespace(create=lambda **kwargs: next(replies)),
+    ))
+    status, first = _ask(provider="chatgpt")
+    assert status == 200 and first["status"] == "error"
+    assert first["usage"] == {
+        "input_tokens": 19 if translation_reports_usage else None,
+        "output_tokens": 5 if translation_reports_usage else None,
+        "cached_input_tokens": None,
+        "usage_source": "provider" if translation_reports_usage else "unavailable",
+    }
+    status, second = _ask(provider="chatgpt")
+    assert status == 200 and second["status"] == "error"
+    assert second["usage"] == {
+        "input_tokens": 12, "output_tokens": 3, "cached_input_tokens": 4, "usage_source": "provider",
+    }
