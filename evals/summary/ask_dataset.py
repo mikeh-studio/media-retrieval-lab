@@ -142,6 +142,13 @@ def _case_families(row, lookup):
     return sorted(declared), identities
 
 
+def _reviewed_hash(row):
+    """Exclude the split and family aliases assigned during freezing."""
+    return record_sha256({
+        key: value for key, value in row.items() if key not in ("split", "source_family")
+    })
+
+
 def _split_rows(gold, lookup, *, pinned=None):
     pinned = pinned or {}
     missing = pinned.keys() - gold.keys()
@@ -151,7 +158,13 @@ def _split_rows(gold, lookup, *, pinned=None):
     # A multi-family question connects every question in those families.
     groups, case_keys = {}, {}
     for case_id, row in sorted(gold.items()):
+        previous = pinned.get(case_id)
+        if previous is not None and _reviewed_hash(row) != _reviewed_hash(previous):
+            raise ContractError(f"Pinned case {case_id} changed question or gold")
         names, identities = _case_families(row, lookup)
+        if previous is not None:
+            # Carry old aliases forward so later extensions also detect bridges.
+            names = sorted(set(names).union(families(previous["source_family"])))
         keys = [("name", name) for name in names] + identities
         case_keys[case_id] = keys[0]
         for family in keys:
@@ -161,12 +174,6 @@ def _split_rows(gold, lookup, *, pinned=None):
         for family in merged:
             groups[family] = merged
         gold[case_id] = {**row, "source_family": names[0] if len(names) == 1 else names}
-        if case_id in pinned:
-            # Compare the same normalized row the previous freeze wrote.
-            previous = pinned[case_id]
-            current = {**gold[case_id], "split": previous["split"]}
-            if record_sha256(current) != record_sha256(previous):
-                raise ContractError(f"Pinned case {case_id} changed question or gold")
 
     components = {}
     for case_id, key in case_keys.items():

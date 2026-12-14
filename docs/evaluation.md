@@ -271,8 +271,10 @@ When adding Ask questions, run `evals.summary.answer_runner freeze` with
 `--pin previous.frozen.json`, all original and new `--gold` files, and a fresh
 `--out` path. Existing cases keep their splits. New questions inherit the split
 of any connected pinned family, and independent families are assigned to bring
-the overall dev share as close to three fifths as possible. A missing or changed
-pinned case or a link between pinned dev and heldout families stops the freeze.
+the overall dev share as close to three fifths as possible. Renaming a channel
+or show in the library keeps both the frozen and current names as family aliases.
+A link between pinned dev and heldout families through either name stops the
+freeze, as does a missing pinned case or a change to its question or gold.
 The manifest records the previous dataset hash in `pinned_from` and counts
 `pinned` and `new` cases under each split in `balance`.
 

@@ -168,6 +168,54 @@ def test_pin_refuses_bridge_between_splits(frozen, tmp_path):
     assert not out.exists()
 
 
+@pytest.fixture
+def renamed_channel(tmp_path):
+    lib = tmp_path / "library"
+    library(lib, {"a": "Old Name", "b": "Other Channel"})
+    path = lib / "videos" / "a" / "record.json"
+    record = read_json(path)
+    record["source"]["channel"]["id"] = "channel_a"
+    write_json(path, record)
+    gold = gold_file(tmp_path, [label(1, ["a"]), label(2, ["b"])])
+    manifest = tmp_path / "original.json"
+    invoke("freeze", "--gold", gold, "--library", lib, "--out", manifest)
+    record["source"]["channel"]["name"] = "New Name"
+    write_json(path, record)
+    return manifest, gold, lib
+
+
+def test_pin_extends_after_channel_rename(renamed_channel, tmp_path):
+    manifest, gold, lib = renamed_channel
+    original, _ = load_frozen(manifest)
+    extra = gold_file(tmp_path, [label(1, ["a"])], "extra")
+    out = tmp_path / "extended.json"
+    invoke("freeze", "--gold", gold, extra, "--library", lib, "--pin", manifest, "--out", out)
+    rows, _ = load_frozen(out)
+    for key, row in original.items():
+        assert rows[key]["split"] == row["split"]
+    assert rows["extra/item_1"]["split"] == original["demo/item_1"]["split"]
+    assert rows["demo/item_1"]["source_family"] == ["new name", "old name"]
+
+
+@pytest.mark.parametrize("alias", ["Old Name", "New Name"])
+def test_pin_refuses_bridge_through_channel_alias(renamed_channel, tmp_path, alias):
+    manifest, gold, lib = renamed_channel
+    extra = gold_file(tmp_path, [label(1, ["b"], source_family=alias)], "bridge")
+    out = tmp_path / "extended.json"
+    with pytest.raises(ContractError, match="dev and heldout.*bridge/item_1"):
+        ask_dataset.freeze(load_qa_gold([gold, extra]), lib, out, pinned=manifest)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("change", [{"question": "Different?"}, {"required_facts": ["Different."]}])
+def test_pin_refuses_review_edits_after_rename(renamed_channel, tmp_path, change):
+    manifest, path, lib = renamed_channel
+    gold = load_qa_gold([path])
+    gold["demo/item_1"].update(change)
+    with pytest.raises(ContractError, match="demo/item_1 changed question or gold"):
+        ask_dataset.freeze(gold, lib, tmp_path / "extended.json", pinned=manifest)
+
+
 @pytest.mark.parametrize("change", [
     None, {"question": "Different?"}, {"required_facts": ["Different."]},
     {"gold_spans": [{"source_id": "b", "start": 1, "end": 4}]},
