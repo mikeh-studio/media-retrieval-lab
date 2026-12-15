@@ -289,11 +289,13 @@ The manifest records the previous dataset hash in `pinned_from` and counts
 `pinned` and `new` cases under each split in `balance`.
 
 For a legacy manifest without review hashes, `--pin` verifies `dataset_sha256`
-over the original `cases` array. Each question, required facts, gold spans,
-expected behavior, checked and selected source IDs, and declared `source_family`
-must match the frozen values exactly, including list order. The recorded family
-is the declaration for this comparison. The new manifest marks this adoption
-with `legacy_adopted: true` and includes review hashes for future freezes.
+over the original `cases` array. It rejects any added, removed or changed field
+by case ID and field name, including changes to list order. Only `split` and
+`reviewed_sha256` are excluded. The recorded `source_family` is the declaration
+for this comparison. Both legacy adoption and review hashes apply the same
+validation defaults for omitted `answerable` and, for `abstain`, empty
+`required_facts` and `gold_spans`. The new manifest marks this adoption with
+`legacy_adopted: true` and includes review hashes for future freezes.
 
 Run `.venv/bin/python -m evals.summary.answer_runner check --manifest previous.frozen.json --library LIBRARY_DIR`
 to audit either format under current linking rules. It writes only to stdout.

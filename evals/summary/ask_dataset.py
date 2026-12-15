@@ -15,10 +15,9 @@ from multilingual.source_model import SOURCE_ID_RE
 
 
 SCHEMA = "ask-frozen-dataset/v1"
-LEGACY_REVIEW_FIELDS = (
-    "question", "required_facts", "gold_spans", "expected_behavior",
-    "checked_source_ids", "selected_source_ids", "source_family",
-)
+# Freeze assigns the split and computes the digest. Compare the declared
+# source_family before freeze expands it with library aliases.
+FREEZE_FIELDS = frozenset({"split", "reviewed_sha256"})
 
 
 def require_ask_output(path):
@@ -48,6 +47,12 @@ def families(value):
     })
 
 
+def _gold_with_defaults(row):
+    abstain = row.get("expected_behavior") == "abstain"
+    defaults = {"required_facts": [], "gold_spans": []} if abstain else {}
+    return {"answerable": not abstain, **defaults, **row}
+
+
 def validate_gold_row(row):
     """Validate new metadata while preserving the content of legacy gold rows."""
     text(row.get("question"), "gold.question")
@@ -61,13 +66,12 @@ def validate_gold_row(row):
         raise ContractError("Unknown gold.split")
     if "source_family" in row:
         families(row["source_family"])
-    answerable = row.get("answerable", behavior != "abstain")
+    row = _gold_with_defaults(row)
+    answerable = row["answerable"]
     if type(answerable) is not bool or (
         "expected_behavior" in row and answerable != (behavior != "abstain")
     ):
         raise ContractError("gold.answerable conflicts with expected_behavior")
-    if behavior == "abstain":
-        row = {"required_facts": [], "gold_spans": [], **row}
     facts = row.get("required_facts")
     if not isinstance(facts, list) or any(
         not isinstance(fact, str) or not fact.strip() for fact in facts
@@ -86,7 +90,7 @@ def validate_gold_row(row):
                              nonempty=behavior != "answer")
         if not set(checked).issubset(selected):
             raise ContractError("Checked sources must be in the selected sources")
-    return {**row, "answerable": answerable}
+    return row
 
 
 def gold_source_ids(row):
@@ -143,12 +147,13 @@ def _case_families(row, lookup):
 
 def _reviewed_hash(row):
     """Hash the reviewer's declaration before replacing it with resolved family aliases."""
-    return record_sha256({key: value for key, value in row.items() if key != "split"})
+    return record_sha256({key: value for key, value in row.items() if key not in FREEZE_FIELDS})
 
 
 def _verify_legacy_case(case_id, row, previous):
-    # Compare the recorded declaration before normalization, defaults or alias expansion.
-    for field in LEGACY_REVIEW_FIELDS:
+    # Report the case and field even when an edit would also fail validation.
+    row = _gold_with_defaults(row)
+    for field in sorted((previous.keys() | row.keys()) - FREEZE_FIELDS):
         if (field in previous) != (field in row) or (
             field in row and record_sha256(row[field]) != record_sha256(previous[field])
         ):

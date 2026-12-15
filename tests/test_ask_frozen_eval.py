@@ -274,6 +274,34 @@ def test_pin_adopts_verified_legacy_declarations(legacy, tmp_path, capsys):
     assert repeat["cases"] == list(rows.values())
 
 
+def test_pin_recomputes_freeze_fields(legacy, tmp_path):
+    manifest, labels, lib = legacy
+    gold = load_qa_gold([gold_file(tmp_path, labels)])
+    adopted = tmp_path / "adopted.json"
+    expected = ask_dataset.freeze(gold, lib, adopted, pinned=manifest)
+    gold["demo/item_1"].update(split="heldout", reviewed_sha256="stale")
+    for pin in (manifest, adopted):
+        result = ask_dataset.freeze(gold, lib, tmp_path / f"from-{pin.name}", pinned=pin)
+        assert result["cases"] == expected["cases"]
+
+
+@pytest.mark.parametrize("omitted", [
+    ("required_facts",), ("gold_spans",), ("required_facts", "gold_spans", "answerable"),
+])
+def test_pin_accepts_omitted_abstain_defaults(legacy, tmp_path, omitted):
+    manifest, labels, lib = legacy
+    explicit = gold_file(tmp_path, labels)
+    adopted = tmp_path / "adopted.json"
+    invoke("freeze", "--gold", explicit, "--library", lib, "--pin", manifest, "--out", adopted)
+    for field in omitted:
+        del labels[0][field]
+    gold = gold_file(tmp_path, labels)
+    for pin in (manifest, adopted):
+        out = tmp_path / f"from-{pin.name}"
+        invoke("freeze", "--gold", gold, "--library", lib, "--pin", pin, "--out", out)
+        assert read_json(out)["cases"] == read_json(adopted)["cases"]
+
+
 @pytest.mark.parametrize("item, field, value", [
     (2, "question", "What shape is the lid? "),
     (2, "required_facts", ["The lid is square."]),
@@ -283,11 +311,16 @@ def test_pin_adopts_verified_legacy_declarations(legacy, tmp_path, capsys):
     (1, "selected_source_ids", ["x", "a"]),
     (1, "source_family", "ATLAS"),
     (1, "source_family", ["atlas", "extra"]),
-    (1, "gold_spans", None),
+    (2, "language", "ja"),
+    (2, "question_type", "speaker"),
+    (2, "review_decision", "edited"),
+    (2, "review_note", None),
+    (2, "label_provenance", ...),
+    (2, "gold_spans", ...),
 ])
 def test_pin_legacy_requires_exact_gold(legacy, tmp_path, capsys, item, field, value):
     manifest, labels, lib = legacy
-    if value is None:
+    if value is ...:
         del labels[item - 1][field]
     else:
         labels[item - 1][field] = value
