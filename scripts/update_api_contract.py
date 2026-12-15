@@ -18,18 +18,21 @@ if __name__ == "__main__":
 
 from tests.api_contract_shapes import changes  # noqa: E402
 from tests.test_api_contract import (  # noqa: E402
-    BOUNDARY, FIXTURES, TRANSPORTS, _adapter, capture, examples,
+    BOUNDARY, FIXTURES, NO_TRANSPORT, _adapter, available_transports, capture, examples,
 )
 
 
 def collect(inventory):
+    transports = available_transports()
+    if not transports:
+        raise SystemExit(NO_TRANSPORT)
     shapes = {}
-    with TemporaryDirectory(dir=ROOT) as tmp, redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+    with TemporaryDirectory() as tmp, redirect_stdout(StringIO()), redirect_stderr(StringIO()):
         for i, route in enumerate([*inventory, *BOUNDARY]):
             cases = shapes[route] = {}
             for bodyless in ([False, True] if route.startswith("POST ") else [False]):
                 with pytest.MonkeyPatch.context() as patch:
-                    send = _adapter(Path(tmp) / f"{i}-{bodyless}", patch, TRANSPORTS[0])
+                    send = _adapter(Path(tmp) / f"{i}-{bodyless}", patch, transports[0], route)
                     cases.update(capture(send, route, bodyless=bodyless))
     return shapes
 

@@ -1060,7 +1060,56 @@
       "keys": {
         "count": "number",
         "inferences": {
-          "[]": []
+          "[]": [
+            {
+              "created_at": "string",
+              "error_message": "string",
+              "evidence_id": "string",
+              "fallback_used": "boolean",
+              "inference_run_id": "string",
+              "inference_type": "string",
+              "label": "string",
+              "model_name": "string",
+              "model_version": "string",
+              "output_json": {
+                "exclusion_reason": "string",
+                "quality_label": "string",
+                "quality_score": "number",
+                "reasons": {
+                  "[]": [
+                    "string"
+                  ]
+                },
+                "retrieval_eligible": "boolean",
+                "signals": {
+                  "has_timestamp": "boolean",
+                  "japanese_char_ratio": "number",
+                  "language": "string",
+                  "language_check": "string",
+                  "latin_char_ratio": "number",
+                  "max_char_frequency_ratio": "number",
+                  "meaningful_char_count": "number",
+                  "meaningful_char_ratio": "number",
+                  "mostly_punctuation": "boolean",
+                  "target_language": "string",
+                  "text_length": "number",
+                  "too_long": "boolean",
+                  "too_short": "boolean",
+                  "unique_token_ratio": "number",
+                  "useful_length": "boolean"
+                },
+                "topic_tags": {
+                  "[]": [
+                    "string"
+                  ]
+                }
+              },
+              "pipeline_run_id": "string",
+              "score": "number",
+              "source_type": "string",
+              "status": "string"
+            }
+          ]
         },
         "ok": "boolean"
       },
@@ -1104,7 +1153,36 @@
         "offset": "number",
         "ok": "boolean",
         "rows": {
-          "[]": []
+          "[]": [
+            {
+              "chunk_index": "number",
+              "created_at": "string",
+              "dataset_id": "string",
+              "dataset_version": "string",
+              "end_sec": "number",
+              "evidence_id": "string",
+              "exclusion_reason": "string",
+              "has_timestamp": "boolean",
+              "included": "boolean",
+              "inclusion_reason": "string",
+              "language": "string",
+              "pipeline_run_id": "string",
+              "quality_label": "string",
+              "quality_score": "number",
+              "source_type": "string",
+              "start_sec": "number",
+              "text": "string",
+              "text_length": "number",
+              "token_estimate": "number",
+              "topic_tags": {
+                "[]": [
+                  "string"
+                ]
+              },
+              "video_id": "string",
+              "video_title": "string"
+            }
+          ]
         },
         "total": "number"
       },
@@ -1133,7 +1211,38 @@
         "count": "number",
         "ok": "boolean",
         "runs": {
-          "[]": []
+          "[]": [
+            {
+              "config_json": {
+                "data_dir": "string",
+                "dataset_id": "string",
+                "dataset_version": "string",
+                "dry_run": "boolean",
+                "language": "string",
+                "limit": "number",
+                "llm_provider_calls": "boolean",
+                "manifest_write_mode": "string",
+                "min_quality_score": "number",
+                "video_id": "string"
+              },
+              "dataset_id": "string",
+              "dataset_version": "string",
+              "duration_ms": "number",
+              "eligible_record_count": "number",
+              "excluded_record_count": "number",
+              "failed_record_count": "number",
+              "finished_at": "string",
+              "input_record_count": "number",
+              "language_filter": "string",
+              "output_record_count": "number",
+              "pipeline_name": "string",
+              "pipeline_run_id": "string",
+              "pipeline_version": "string",
+              "started_at": "string",
+              "status": "string",
+              "video_id_filter": "string"
+            }
+          ]
         }
       },
       "status": 200
@@ -2097,7 +2206,14 @@
           "end": "number",
           "item_id": "string",
           "lines": {
-            "[]": []
+            "[]": [
+              {
+                "end": "number",
+                "line": "number",
+                "start": "number",
+                "text": "string"
+              }
+            ]
           },
           "source_id": "string",
           "start": "number"
@@ -2547,7 +2663,30 @@
       "keys": {
         "ok": "boolean",
         "releases": {
-          "[]": []
+          "[]": [
+            {
+              "discovered_at": "string",
+              "duration_seconds": [
+                "null",
+                "number"
+              ],
+              "external_id": "string",
+              "link": "string",
+              "published_at": "string",
+              "reason": [
+                "null",
+                "string"
+              ],
+              "source_id": [
+                "null",
+                "string"
+              ],
+              "status": "string",
+              "subscription_id": "string",
+              "title": "string",
+              "updated_at": "string"
+            }
+          ]
         }
       },
       "status": 200

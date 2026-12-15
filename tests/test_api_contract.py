@@ -7,11 +7,13 @@ import os
 import re
 import socket
 import subprocess
+import tempfile
 import threading
 import warnings
 from concurrent.futures import Future
 from functools import cache, partial
 from http.client import HTTPResponse
+from importlib.util import find_spec
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -21,6 +23,7 @@ import pytest
 
 from local_preview import catalog_client, environment, feeds
 from multilingual.video_library import VideoLibrary
+from pipelines.curate_evidence import run_curation_pipeline
 from tests.api_contract_shapes import changes, shape
 from tests.test_catalog_client import page
 from tests.test_feeds import RSS
@@ -42,6 +45,17 @@ INVENTORY = json.loads((FIXTURES / "routes.json").read_text())
 # Boundary and fallback behavior is independent of registered /v1 endpoints.
 BOUNDARY = {"GET /browser-session": 200, "OPTIONS /v1/ask": 204, "GET /v1/not-a-route": 404}
 TRANSPORTS = ["stdlib"]
+NO_TRANSPORT = (
+    "No API contract transport available. Restore local_api.Handler or define "
+    "local_api.create_app(), register 'fastapi' in TRANSPORTS and wrap "
+    'TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000)) '
+    "in _adapter."
+)
+
+
+def available_transports():
+    return [name for name in TRANSPORTS
+            if name != "stdlib" or getattr(local_api, "Handler", None) is not None]
 
 
 def _expand_pattern(pattern):
@@ -157,7 +171,7 @@ def _model_reply(*, provider, model, user_message, **kwargs):
     return {"text": json.dumps(result), "provider": provider, "model": model}
 
 
-def _adapter(root, patch, transport):
+def _adapter(root, patch, transport, route=None):
     """All runtime wiring for LocalRAGService and the current HTTP server."""
     root.mkdir(parents=True, exist_ok=True)
     # Local routing, provider and model preferences must not change the contract.
@@ -191,6 +205,10 @@ def _adapter(root, patch, transport):
     (root / "media").mkdir(exist_ok=True)
     (root / "media/boat.m4a").write_bytes(b"synthetic audio")
     (root / "boat.mp4").write_bytes(b"synthetic video")
+    if route in ("GET /v1/evidence-curation/runs", "GET /v1/evidence-curation/manifest",
+                 "GET /v1/evidence-curation/inferences"):
+        run_curation_pipeline(library=library, data_dir=root, dataset_id="boat",
+                              dataset_version="v1", video_id=VIDEO, language="en", limit=1)
 
     def add_video(video_id, **kwargs):
         if video_id != "AAAAAAAAAAA":
@@ -275,12 +293,6 @@ def _socket_transport(handler, start):
     return send
 
 
-def test_handler_routes_match_inventory():
-    if getattr(local_api, "Handler", None) is None:
-        pytest.skip("stdlib handler retired")
-    assert _handler_routes(inspect.getsource(local_api.Handler)) == INVENTORY
-
-
 def test_new_handler_methods():
     assert _handler_routes("""
 class Handler:
@@ -300,12 +312,24 @@ def _fastapi_routes(app):
     })
 
 
-def test_fastapi_routes_match_inventory():
-    pytest.importorskip("fastapi")
+def test_route_inventory_and_transport():
+    """Check every available server and report missing migration wiring once."""
+    checked = []
+    handler = getattr(local_api, "Handler", None)
+    if handler is not None:
+        assert _handler_routes(inspect.getsource(handler)) == INVENTORY
+        checked.append("Handler")
     factory = getattr(local_api, "create_app", None)
-    if not callable(factory):
-        pytest.skip("awaiting local_api.create_app()")
-    assert _fastapi_routes(factory()) == INVENTORY
+    if callable(factory) and find_spec("fastapi") is not None:
+        assert _fastapi_routes(factory()) == INVENTORY
+        checked.append("FastAPI")
+    problems = []
+    if not checked:
+        problems.append("No route inventory check ran. Provide Handler or FastAPI create_app().routes.")
+    if not available_transports():
+        problems.append(NO_TRANSPORT)
+    if problems:
+        pytest.fail("\n".join(problems), pytrace=False)
 
 
 def test_fastapi_templates():
@@ -343,9 +367,10 @@ def examples(seed=_blocked):
     post("feeds/preview", {"url": FEED})
     post("subscriptions", {"url": FEED}, unknown={"id": "missing"})
     get("subscriptions", setup=subscription)
-    post("subscriptions/<id>/poll", {"dry_run": True}, resource=subscription)
+    post("subscriptions/<id>/poll", {"dry_run": True}, resource=subscription,
+         seeds={"persist": {"dry_run": False}})
     post("subscriptions/poll-all", {"dry_run": True}, setup=subscription)
-    get("releases", invalid_query="since=bad")
+    get("releases", invalid_query="since=bad", setup=lambda: seed("subscriptions/<id>/poll", "persist"))
     add("DELETE", "subscriptions/<id>", resource=subscription)
 
     def jobs(*sources):
@@ -401,22 +426,30 @@ def examples(seed=_blocked):
     post("labels/jobs", {"task": "summary_keypoints", "source_ids": [VIDEO],
                          "language": "en"}, unknown={"source_ids": [MISSING]})
     get("labels/jobs/<id>", resource=lambda: seed("labels/jobs")["job"]["job_id"])
-    def judgment(source_id):
+
+    def judgment(source_id, *, context=False):
         audit = json.loads((FIXTURES / "judgment.json").read_text())
+        if context:
+            del audit["gold_points"]
+            audit.update(kind="faithfulness", decision="supported", window=[
+                {"line": 1, "start": 0, "end": 8, "text": QUERY},
+            ])
         return {"judgments": [{**audit, "source_id": source_id}]}
 
-    post("labels/judge-audits", lambda: judgment(VIDEO), unknown=lambda: judgment(MISSING))
+    post("labels/judge-audits", lambda: judgment(VIDEO), unknown=lambda: judgment(MISSING),
+         seeds={"context": lambda: judgment(VIDEO, context=True)})
 
-    def imported():
-        return seed("labels/judge-audits")["draft"]
+    def imported(case="valid"):
+        return seed("labels/judge-audits", case)["draft"]
 
-    def item():
-        return imported()["items"][0]["id"]
+    def item(case="valid"):
+        return imported(case)["items"][0]["id"]
 
     label = {"resource": lambda: imported()["draft_id"], "missing": "draft_" + "0" * 32}
     get("labels/drafts", setup=imported)
     get("labels/drafts/<id>", **label)
-    get("labels/drafts/<id>/context", query=lambda: "item=" + item(), unknown="item=missing", **label)
+    get("labels/drafts/<id>/context", query=lambda: "item=" + item("context"), unknown="item=missing",
+        resource=lambda: imported("context")["draft_id"], missing=label["missing"])
     post("labels/drafts/<id>/review",
          lambda: {"decisions": [{"id": item(), "decision": "approved"}]}, **label)
     post("labels/drafts/<id>/finalize", {}, setup=lambda: seed("labels/drafts/<id>/review"), **label)
@@ -569,6 +602,8 @@ def capture(send, route, *, bodyless=False):
             return record("valid")
         if only == "unknown_id":
             return record("unknown_id", data={**body, **options["unknown"]})
+        if only in options.get("seeds", {}):
+            return record("valid", data=_resolve(options["seeds"][only]))
         if bodyless:
             record("missing_body", data=None)
             return cases
@@ -616,9 +651,16 @@ def capture(send, route, *, bodyless=False):
 
 
 @pytest.fixture(params=TRANSPORTS)
-def send(request, tmp_path, monkeypatch):
+def adapter(request, tmp_path, monkeypatch):
+    if request.param not in available_transports():
+        pytest.skip("Transport unavailable, see test_route_inventory_and_transport")
+    return partial(_adapter, tmp_path, monkeypatch, request.param)
+
+
+@pytest.fixture
+def send(adapter, route):
     """send(method, path, body=None, headers=None) -> (status, headers, bytes)."""
-    return _adapter(tmp_path, monkeypatch, request.param)
+    return adapter(route)
 
 
 @pytest.fixture(scope="module")
@@ -629,6 +671,20 @@ def expected():
 def test_every_route_exercised(expected):
     assert sorted(examples()) == INVENTORY
     assert set(expected) == set(INVENTORY) | BOUNDARY.keys()
+
+
+def test_seeded_item_contracts(expected):
+    for path, field in (
+        ("releases", "releases"),
+        ("evidence-curation/runs", "runs"),
+        ("evidence-curation/manifest", "rows"),
+        ("evidence-curation/inferences", "inferences"),
+        ("labels/drafts/<id>/context", "context.lines"),
+    ):
+        value = expected["GET /v1/" + path]["valid"]["keys"]
+        for key in field.split("."):
+            value = value[key]
+        assert value["[]"], path
 
 
 def _compare(route, baseline, current):
@@ -678,7 +734,8 @@ def test_nullable_containers():
         _compare("example", baseline, shape({"window": [], "video_ids_filter": None}))
 
 
-def test_worker_start_is_blocked(send):
+def test_worker_start_is_blocked(adapter):
+    adapter()
     worker = threading.Thread(target=lambda: None)
     worker.start()
     assert worker.ident is None
@@ -693,6 +750,28 @@ def test_large_response():
 
     send = _socket_transport(handler, threading.Thread.start)
     assert send("GET", "/large")[2] == payload
+
+
+def test_update_uses_default_temp_directory(tmp_path, monkeypatch):
+    from scripts import update_api_contract as updater
+
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(updater, "available_transports", lambda: ["fixture"])
+    build = Mock()
+    monkeypatch.setattr(updater, "_adapter", build)
+    monkeypatch.setattr(updater, "capture", Mock(return_value={}))
+    updater.collect([])
+    root = build.call_args.args[0]
+    assert root.is_relative_to(tmp_path)
+    assert not root.parent.exists()
+
+
+def test_update_requires_transport(monkeypatch):
+    from scripts import update_api_contract as updater
+
+    monkeypatch.setattr(updater, "available_transports", lambda: [])
+    with pytest.raises(SystemExit, match="TestClient"):
+        updater.collect([])
 
 
 @pytest.mark.parametrize("change", ["route", "key", "type", "status"])
