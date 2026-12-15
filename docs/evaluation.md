@@ -298,7 +298,9 @@ validation defaults for omitted `answerable` and, for `abstain`, empty
 `legacy_adopted: true` and includes review hashes for future freezes.
 
 Run `.venv/bin/python -m evals.summary.answer_runner check --manifest previous.frozen.json --library LIBRARY_DIR`
-to audit either format under current linking rules. It writes only to stdout.
+to audit either format under current linking rules. Every cited or checked
+source must be present in the library. Missing sources invalidate the audit.
+The command writes its JSON report to stdout and errors to stderr.
 The JSON lists each cross-split component, its case IDs and splits, and shared
 names, aliases, source IDs, show IDs or channel IDs. Exit status is 0 for clean splits,
 1 for bridges and 2 for invalid inputs.

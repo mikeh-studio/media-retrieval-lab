@@ -386,6 +386,29 @@ def test_check_links_checked_and_cited_recording(legacy):
     ]
 
 
+@pytest.mark.parametrize("source_id", ["x", "pod_b"])
+def test_check_rejects_missing_audit_source(legacy, capsys, source_id):
+    manifest, _, lib = legacy
+    index = read_json(lib / "library.json")
+    index["videos"].remove(source_id)
+    write_json(lib / "library.json", index)
+    with pytest.raises(SystemExit) as exc:
+        invoke("check", "--manifest", manifest, "--library", lib)
+    assert exc.value.code == 2
+    output = capsys.readouterr()
+    assert f"Missing audit source: {source_id}" in output.err
+    assert not output.out
+
+
+def test_check_identifies_missing_source_record(legacy, capsys):
+    manifest, _, lib = legacy
+    (lib / "videos/x/record.json").unlink()
+    with pytest.raises(SystemExit) as exc:
+        invoke("check", "--manifest", manifest, "--library", lib)
+    assert exc.value.code == 2
+    assert "Cannot load source x" in capsys.readouterr().err
+
+
 def test_check_clean_legacy_is_read_only(legacy, tmp_path, capsys):
     manifest, _, lib = legacy
 

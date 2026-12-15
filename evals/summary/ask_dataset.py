@@ -112,12 +112,18 @@ class LibraryRecords:
         return read_json(self.path / "videos" / source_id / "record.json")
 
 
-def _family_lookup(library_dir):
+def _family_lookup(library_dir, *, require_records=False):
     library = LibraryRecords(library_dir)
 
     @cache
     def lookup(source_id):
-        record = library.get(source_id) or {}
+        try:
+            record = library.get(source_id)
+        except ContractError as exc:
+            raise ContractError(f"Cannot load source {source_id}: {exc}") from exc
+        if require_records and record is None:
+            raise ContractError(f"Missing audit source: {source_id}")
+        record = record or {}
         source = record.get("source") or {}
         names, identities = [], []
         for kind in ("show", "channel"):
@@ -333,7 +339,7 @@ def load_frozen(path: Path):
 def check_frozen(path, library_dir):
     """Report cross-split components and the keys shared by their cases."""
     gold, digest = _read_frozen(path)
-    lookup = _family_lookup(library_dir)
+    lookup = _family_lookup(library_dir, require_records=True)
     case_keys = {
         case_id: _family_keys(*_case_families(row, lookup))
         for case_id, row in sorted(gold.items())
