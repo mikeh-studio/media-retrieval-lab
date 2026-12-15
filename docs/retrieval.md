@@ -17,7 +17,7 @@ dense and lexical scores plus a small bonus for chunks found by both. It is not
 the default. Opt in per request with `"retrieval_profile": "optimized_v1"` or
 globally with `YT_RAG_HYBRID_PROFILE=optimized_v1`. Its min-max normalization
 depends on the candidate pool, so rankings can shift with `candidate_k` or corpus
-scope; see the [benchmark caveats](../evals/README.md#fixture-result).
+scope; see the [benchmark caveats](../evals/README.md#fixture-caveats).
 
 After fusion, results are adjusted by stored relevance feedback (disable with
 `YT_RAG_FEEDBACK_TUNING=0`) and diversified so one passage does not fill the list.
@@ -128,10 +128,9 @@ default. An optional pool gap, `YT_RAG_MULTILINGUAL_POOL_GAP` (for example
 `0.02`), ranks a language after the others under rank merge when its best
 routed source scores more than the gap below the best language's (on the
 routing's pool-relative score, before any translated-query penalty); it then
-only fills the slots they leave. The gap is off by default because the leading
-language always fills every slot: at 0.02, one language got no chunks in 18 of
-32 bilingual dev questions, and cross-language gold passages retrieved fell from
-7 of 10 to 4 of 10. The gap is in relevance units, so it applies to the
+only fills the slots they leave. In bilingual development checks, the gap often
+left one language with no chunks and reduced retrieval of cross-language gold
+passages, so it stays off by default. The gap is in relevance units, so it applies to the
 `percentile` and `median` baselines only; under `zscore` the languages stay
 level. The exception is a trailing language whose evidence passed when no
 leading language's did. Eval runs record the setting as `pool_gap` in their
@@ -189,9 +188,8 @@ effect on the rerank order. A strict cap can return fewer than `k` chunks.
 channel names from the scoring query only. Matching normalizes punctuation and
 Unicode. The original text is used if no name matches or if the remaining
 content has fewer than four characters or falls below 30% of the original.
-`raw` uses the language variant as written. The
-[development study](evaluation-development-study.md) measured sensitivity to
-source framing and the latency of cross-encoder scoring.
+`raw` uses the language variant as written. Use `strip_names` to reduce
+sensitivity to source framing. Cross-encoder scoring adds latency.
 
 `retrieval_details.evidence_selection` records the effective method, checkpoint,
 candidate counts per source, rerank scores, selected source IDs and latency.

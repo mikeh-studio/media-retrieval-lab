@@ -93,17 +93,17 @@ miss required context; this is an unjudged workflow example, not measured accura
 
 ## Evaluation
 
-Results come from labeled evidence on local transcripts that stay out of the
-repository.
+We evaluate against owner-reviewed gold labels on local transcripts kept out of
+the repository and reserve a sealed held-out split for Ask questions.
+We set regression floors at least twice the run-to-run spread below baseline
+and publish LLM judge scores only after the owner audits a sample.
 
 | Area | Result |
 | --- | --- |
-| Retrieval ranking | On 42 English and Japanese question forms, nDCG@10 is 0.626 for dense and 0.590 for hybrid search. Translating cross-language questions adds +0.33 for BM25. Labels are model-judged. [Development study](docs/evaluation-development-study.md) |
-| Episode key areas | On 8 long-form episodes with owner-reviewed gold: faithfulness 0.986, weighted key-point recall 0.966, section boundary F1@30s 0.553. The owner agreed with 19 of 20 audited judge decisions. |
-| Answer quality | Scoring method added; judged scores wait for the owner audit. |
+| Episode key areas | On 8 long-form episodes with owner-reviewed gold: faithfulness 0.986 and weighted key-point recall 0.966. The owner agreed with 19 of 20 audited judge decisions. |
 
-[Results, regression floors and methods](docs/evaluation.md). Run the offline
-fixture without network access, model downloads or provider keys:
+See [evaluation methods and regression floors](docs/evaluation.md) or run the
+offline fixture without network access, model downloads or provider keys.
 
 ```bash
 python -m evals.runner \

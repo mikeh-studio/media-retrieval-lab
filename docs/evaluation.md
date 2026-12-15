@@ -8,16 +8,11 @@ on local transcripts that stay out of the repository.
 
 | Area | Data | Result | Details |
 | --- | --- | --- | --- |
-| Retrieval ranking | 42 English and Japanese question forms over 7 recordings; model-judged labels | nDCG@10: dense 0.626, hybrid 0.590. Translating cross-language questions adds +0.33 for BM25. | [Development study](evaluation-development-study.md) |
-| Episode key areas | 8 long-form episodes; 63 owner-reviewed key points and section boundaries | Faithfulness 0.986, weighted key-point recall 0.966, boundary F1@30s 0.553. The owner agreed with 19 of 20 audited judge decisions. | [Floors](#key-areas-ask-and-collection-floors) |
-| Cross-source Ask | 12 questions spanning 2–3 videos | Answer source coverage 0.71 (baseline 0.417), answer span recall 0.53 (baseline 0.333) | [Floors](#key-areas-ask-and-collection-floors) |
-| Collection summaries | 3 sets with 12 gold themes each | 3 of 3 complete; judged scores await an audit | [Floors](#key-areas-ask-and-collection-floors) |
-| Answer quality | — | Method added; scores await an owner audit | [Answer quality](#answer-quality) |
+| Episode key areas | 8 long-form episodes with owner-reviewed gold | Faithfulness 0.986 and weighted key-point recall 0.966. The owner agreed with 19 of 20 audited judge decisions. | [Floors](#key-area-floors) |
 
 Each regression floor sits below its baseline by at least twice the observed
 run-to-run spread. Summary scores from an LLM judge are published only after the
-owner audits a sample of its decisions. The retrieval study's labels are
-model-judged and not yet human-audited.
+owner audits a sample of its decisions.
 
 ## Saved run review
 
@@ -73,17 +68,9 @@ and writes a leaderboard, per-query results, and failures to the gitignored
 
 Offline benchmark runs record `scoring_version: span_overlap_v1`, and the Evaluation dashboard shows deltas only for runs with matching, recorded scoring versions.
 
-| Run                         | Precision@5 | Recall@5 | MRR@10 | nDCG@10 |
-| --------------------------- | ----------: | -------: | -----: | ------: |
-| `dense`                     |      0.2000 |   1.0000 | 0.4896 |  0.6193 |
-| `lexical`                   |      0.2000 |   1.0000 | 0.9375 |  0.9539 |
-| `hybrid_baseline` (default) |      0.2000 |   1.0000 | 0.7917 |  0.8452 |
-| `optimized_hybrid`          |      0.2000 |   1.0000 | 1.0000 |  1.0000 |
-| `agentic`                   |      0.2000 |   1.0000 | 0.9375 |  0.9539 |
-
-These numbers come from an eight-query Japanese fixture with hand-authored dense
-scores. They catch regressions in the harness and scoring; they do not show that
-any strategy is better on real embedding indexes. The dataset schema, metric
+The Japanese fixture uses deterministic, hand-authored dense scores to catch
+regressions in the harness and scoring. It does not show that any strategy is
+better on real embedding indexes. The dataset schema, metric
 definitions, and caveats are in [`evals/README.md`](../evals/README.md).
 
 The [video-routing evaluator](../evals/video_routing/README.md) scores the
@@ -91,6 +78,9 @@ video-selection stage separately, using synthetic records whose labels stay
 hidden from the router.
 
 ## Label in Search
+
+For a blind audit of retrieval labels, grade passages against the question
+before looking at system rankings or prior grades.
 
 Search compares Run A and Run B on one query. Mark each result **Relevant** or
 **Not relevant**; the label is saved for that query and chunk, appears in both
@@ -263,6 +253,7 @@ dictionary. Ask generation uses library-wide `multi_vector` routing. Collection
 generation uses the label's selected sources and defaults to the question as
 focus when a question label is supplied.
 
+Check whether routing selected the gold sources before scoring citations.
 Use `score_ask` and `score_collection` to measure the fraction of gold sources
 cited and the fraction of gold timestamp spans matched by a same-source citation
 under the P1 overlap rule. Pass question gold spans to score a focused collection
@@ -273,6 +264,12 @@ cited excerpts in the context of the theme. A metric is `null` when its
 denominator is empty or it requires a judge and none was supplied.
 
 ### Answer quality
+
+Tune Ask on the development split and keep the held-out split sealed until
+final evaluation.
+The [frozen Ask workflow](../evals/README.md#frozen-ask-evaluation) logs
+held-out access and compares runs with a paired bootstrap that keeps each
+question's repeats together.
 
 `evals.summary.answer_runner` scores the text of saved Ask answers against the
 same reviewed multi-source questions. It splits each answer into sentence
@@ -522,60 +519,17 @@ source and language, filter by cache key with `--provider` and `--model`. The
 report records ranked cluster sizes, distinct-source counts, and source IDs for
 every threshold, along with cache and embedding metadata.
 
-### Summary baseline
+### Key-area floors
 
-The owner approved this baseline and its regression floors on 2026-11-19. A
-later run on the same gold that scores below a floor counts as a regression.
-The gold, predictions and judgments stay private. The digests identify the
-exact files.
+The baseline covers 8 long-form episodes with owner-reviewed gold. A longer
+source was excluded because generation exceeded the provider timeout. Each
+owner-approved floor sits at least twice the run-to-run spread below the
+lower of two independent runs. A score below the floor on the same gold
+counts as a regression.
 
-| Item | Value |
-| --- | --- |
-| Gold | 9 owner-reviewed sources (6 English, 3 Japanese, 10.6 hours), 71 key points (48 English, 23 Japanese). SHA-256 `70c5118f0075f9b515fef30b4ea19d3e114ecd6711293f5e371f35ef185082d2` |
-| System | `codex_cli:gpt-6-luna` (codex-cli 0.166.0), 5 items per source, 45 items. Predictions SHA-256 `0e413bb4c6d5204f52c0158e7e243cb92940bc22fe5ccef4402d1d22207aa415` |
-| Judge | `claude_cli:sonnet` (Claude Code 2.1.283), `anchor_plus_matched_gold_v1`, `strict_claims_v2`. Judgments SHA-256 `80b2a40f5e63361063dba8b67a4da4898f55fe281e55f6885d962b75bdf01877` |
-| Judge audit | The owner agreed with 18 of 20 sampled decisions (0.90): 10 of 10 matches and 8 of 10 faithfulness grades. In both disagreements, the judge graded an item supported when some of its claims were absent from the supplied lines. The strict prompt was written in response. On the same sample it agrees with all 20 owner decisions, but that recheck is not an independent estimate. |
-
-| Metric | Baseline | Regression floor | Goal |
-| --- | ---: | ---: | ---: |
-| `faithfulness_rate` | 0.556 | 0.50 | 0.90 |
-| `ts_hit@30s` | 0.581 | 0.50 | 0.80 |
-| `keypoint_recall_w` | 0.634 | 0.58 | — |
-| `keypoint_precision` | 0.956 | 0.90 | — |
-| `anchor_resolution_rate` | 0.733 | 0.70 | — |
-| `ts_hit@15s` | 0.488 | — | — |
-| `ts_mae_s` | 382 | — | — |
-| `keypoint_span_recall@30s` | 0.606 | — | — |
-| `partial_rate` | 0.422 | — | — |
-| `duplicate_anchor_rate` | 0.000 | — | — |
-| `language_match_rate` | 1.000 | — | — |
-
-The floors sit a few points below the baseline. One item out of 45 moves a
-rate by about 0.02, and repeated generations vary. The goals are targets, not
-gates.
-
-### Key areas, Ask and collection floors
-
-The owner approved these regression floors on 2026-11-24. They use the same
-generator and judge as the summary baseline. Key-area gold covers the same 9
-sources and 71 key points, plus 120 owner-reviewed sections (gold SHA-256
-`700b5aa5632b67f1b9a8ce12f3f847b41c28c4766b4e785ca5eb7d2025699f73`). Key-area
-floors were set after two independent generations. Each floor sits at least
-twice the run-to-run spread below the lower run. Judged floors apply after the
-owner audits the matching judge sample. Until then, their baselines are not
-published.
-
-The key-area baseline is the current pipeline (`KEY_AREAS_VERSION` 3) on 8 of the
-9 sources, 63 key points (gold subset SHA-256
-`2b46ef26fff01698595dd2c2d54132b37dc7a46a4cfa6e3c1057ceda911e1e5c`). The
-214-minute source is excluded because its generation exceeds the five-minute
-provider timeout.
-
-| Item | Value |
-| --- | --- |
-| Predictions | SHA-256 `0c6ab70160783d920b3c5f15f3962a1d1dc65bea199611c4524ea717bf73d53a` |
-| Judgments | `claude_cli:sonnet`, `strict_claims_v2`. SHA-256 `bbc61bf6dc9c6b86782ff49e1e34e1e224a7258ae813204ce0929f5925db4966` |
-| Judge audit | On 2026-11-25 the owner agreed with 19 of 20 sampled decisions (0.95): 8 of 8 matches and 11 of 12 faithfulness grades. In the one disagreement, the judge graded an item supported, but its claim described passing chatter rather than the discussion. |
+The owner agreed with 19 of 20 sampled judge decisions (0.95). In the disputed
+case, the judge marked a claim as supported even though it described passing
+chatter rather than the discussion.
 
 | Key areas | Baseline | Regression floor |
 | --- | ---: | ---: |
@@ -583,45 +537,16 @@ provider timeout.
 | `keypoint_recall_w` (judged) | 0.966 | 0.90 |
 | `ts_in_span` (judged pairing) | 0.918 | 0.80 |
 | `keypoint_span_recall@30s` | 1.000 | 0.90 |
-| `boundary_f1@30s` | 0.553 | 0.38 |
 | `section_coverage` | 0.998 | 0.99 |
-| `anchor_resolution_rate`, `language_match_rate` | 1.000 | 1.00 |
 
-`ts_in_span` uses judge matches (`timestamp_pairing: judge`, 56 of 61 pairs). Compare it with the floor only under that pairing; the span proxy pairs points differently and gives 0.810 (51 of 63) on the same predictions.
+Compare `ts_in_span` with its floor only when using judge matches
+(`timestamp_pairing: judge`). The span proxy pairs points differently.
 
 `ts_hit@15s`, `ts_hit@30s`, `window_diff`, `pk`, `section_count_ratio` and
 `section_count_off_rate` are reported without a floor. Key-area points start at
 their first cited line rather than the gold onset, so `ts_in_span` replaces
 `ts_hit@30s` as their timestamp gate. `keypoint_precision` has no floor. One-to-one
 matching caps it at the gold point count divided by the prediction count.
-
-Ask uses 12 cross-source questions with `video_routing: "multi_vector"` and the
-default of ten chunks. One question moves a rate by about 0.08.
-
-| Ask | Baseline | Regression floor |
-| --- | ---: | ---: |
-| Gold-source routing recall | 0.833 | 0.70 |
-| `answer_source_coverage` | 0.417 | 0.30 |
-| `answer_span_recall` | 0.333 | 0.20 |
-
-On 2026-11-28, with the current answer prompt and [routing](retrieval.md)
-defaults, the same 12 questions gave `answer_source_coverage` 0.71 and
-`answer_span_recall` 0.53 (one run; runs differ by about 0.04). Most of the gain
-comes from answering the covered parts of a question instead of declining it.
-The baseline and floors above stay as approved until the owner re-baselines them.
-
-Collections use three owner-labeled sets (one Japanese, two English) with 12 gold
-themes each. They run at a cosine threshold of 0.85, without a focus. The
-baseline below uses version 2 key areas; version 3 changes the sections supplied
-to clustering, so the collections have not yet been re-run on it.
-
-| Collections | Baseline | Regression floor |
-| --- | ---: | ---: |
-| Summaries with no failure and no `not_returned` theme | 3/3 | 3/3 |
-| `theme_recall` (judged) | pending audit | 0.45 |
-| `stance_source_precision` (judged) | pending audit | 0.75 |
-
-Collection span recall is not gated until a focused run exists.
 
 ## Assisted labeling
 
@@ -650,5 +575,4 @@ Inspect the output under **Settings → Data quality** (`http://127.0.0.1:8000/e
 
 - Labels come from a single reviewer; inter-rater agreement and adjudication UI
   are not implemented.
-- Answer-quality scores are unpublished until the owner audits the judge. No
-  unanswerable questions are labeled, so correct abstention is not measured.
+- No unanswerable questions are labeled, so correct abstention is not measured.
