@@ -267,14 +267,23 @@ prediction and gold hashes, the prompt version and the exact judge input, so
 `report` rejects stale judgments. `report` without `--judgments` gives only the
 rates that need no judge.
 
+For every expected behavior, Ask freezes group questions by the declared
+`source_family` and by both show and channel names and IDs for every source
+in `gold_spans`, `selected_source_ids`, or `checked_source_ids`. These links
+are transitive. **Unpinned splits may change** where earlier freezes missed
+links, including abstentions with multiple checked sources.
+
 When adding Ask questions, run `evals.summary.answer_runner freeze` with
 `--pin previous.frozen.json`, all original and new `--gold` files, and a fresh
 `--out` path. Existing cases keep their splits. New questions inherit the split
 of any connected pinned family, and independent families are assigned to bring
 the overall dev share as close to three fifths as possible. Renaming a channel
 or show in the library keeps both the frozen and current names as family aliases.
-A link between pinned dev and heldout families through either name stops the
-freeze, as does a missing pinned case or a change to its question or gold.
+Any link between pinned dev and heldout families stops the freeze, as does a
+missing case or an edit to its question or gold, including the declared
+`source_family`. Each case's `reviewed_sha256` covers the original declaration
+before aliases are added. Older manifests without this hash remain readable
+for evaluation but cannot be used with `--pin`.
 The manifest records the previous dataset hash in `pinned_from` and counts
 `pinned` and `new` cases under each split in `balance`.
 

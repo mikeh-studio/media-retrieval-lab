@@ -109,30 +109,23 @@ def _family_lookup(library_dir):
     def lookup(source_id):
         record = library.get(source_id) or {}
         source = record.get("source") or {}
+        names, identities = [], []
         for kind in ("show", "channel"):
             metadata = source.get(kind)
             if isinstance(metadata, dict) and (name := metadata.get("name") or metadata.get("id")):
-                identity = metadata.get("id")
-                return families(name), [(kind, identity)] if identity else []
-        return [], []
+                names.extend(families(name))
+                if identity := metadata.get("id"):
+                    identities.append((kind, identity))
+        return names, identities
 
     return lookup
 
 
 def _case_families(row, lookup):
     declared = set(families(row["source_family"])) if "source_family" in row else set()
-    if row.get("expected_behavior") == "abstain":
-        first = (row.get("checked_source_ids") or row["selected_source_ids"])[0]
-        names, identities = lookup(first)
-        if names:
-            return names, identities
-        if len(declared) == 1:
-            return sorted(declared), []
-        raise ContractError(f"No show or channel family for {first}; supply one source_family")
-
     explicit = bool(declared)
     identities = []
-    ids = gold_source_ids(row) or set(row.get("checked_source_ids") or row["selected_source_ids"])
+    ids = gold_source_ids(row).union(row["selected_source_ids"], row.get("checked_source_ids", []))
     for key in sorted(ids):
         derived, aliases = lookup(key)
         if not derived and not explicit:
@@ -143,10 +136,8 @@ def _case_families(row, lookup):
 
 
 def _reviewed_hash(row):
-    """Exclude the split and family aliases assigned during freezing."""
-    return record_sha256({
-        key: value for key, value in row.items() if key not in ("split", "source_family")
-    })
+    """Hash the reviewer's declaration before replacing it with resolved family aliases."""
+    return record_sha256({key: value for key, value in row.items() if key != "split"})
 
 
 def _split_rows(gold, lookup, *, pinned=None):
@@ -159,7 +150,10 @@ def _split_rows(gold, lookup, *, pinned=None):
     groups, case_keys = {}, {}
     for case_id, row in sorted(gold.items()):
         previous = pinned.get(case_id)
-        if previous is not None and _reviewed_hash(row) != _reviewed_hash(previous):
+        reviewed_hash = _reviewed_hash(row)
+        if previous is not None and "reviewed_sha256" not in previous:
+            raise ContractError(f"Pinned case {case_id} lacks a review hash to verify source_family")
+        if previous is not None and reviewed_hash != previous["reviewed_sha256"]:
             raise ContractError(f"Pinned case {case_id} changed question or gold")
         names, identities = _case_families(row, lookup)
         if previous is not None:
@@ -173,7 +167,10 @@ def _split_rows(gold, lookup, *, pinned=None):
         merged = set().union(*(groups[key] for key in keys))
         for family in merged:
             groups[family] = merged
-        gold[case_id] = {**row, "source_family": names[0] if len(names) == 1 else names}
+        gold[case_id] = {
+            **row, "reviewed_sha256": reviewed_hash,
+            "source_family": names[0] if len(names) == 1 else names,
+        }
 
     components = {}
     for case_id, key in case_keys.items():

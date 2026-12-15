@@ -15,7 +15,7 @@ from evals.summary.answer_quality import (
 )
 from evals.summary.ask_dataset import load_frozen
 from evals.summary.judge import DATA_RULE
-from evals.summary.predictions import encode_rows
+from evals.summary.predictions import encode_rows, record_sha256
 from local_preview.label_drafts import LabelDraftError, LabelDraftService
 from tests.test_label_drafts import wait_for_job
 
@@ -242,6 +242,18 @@ def test_pin_verifies_previous_hash(frozen, tmp_path):
         ask_dataset.freeze(load_qa_gold(paths), lib, tmp_path / "extended.json", pinned=manifest)
 
 
+def test_legacy_manifest_is_readable_but_cannot_verify_declared_families(frozen, tmp_path):
+    manifest, paths, lib = frozen
+    data = read_json(manifest)
+    for row in data["cases"]:
+        del row["reviewed_sha256"]
+    data["dataset_sha256"] = record_sha256(data["cases"])
+    write_json(manifest, data)
+    assert load_frozen(manifest)[1] == data["dataset_sha256"]
+    with pytest.raises(ContractError, match="lacks a review hash"):
+        ask_dataset.freeze(load_qa_gold(paths), lib, tmp_path / "extended.json", pinned=manifest)
+
+
 def test_freeze_uses_explicit_family_when_metadata_is_missing(tmp_path):
     lib = tmp_path / "library"
     library(lib, {"a": "Channel A"})
@@ -251,22 +263,90 @@ def test_freeze_uses_explicit_family_when_metadata_is_missing(tmp_path):
     assert read_json(out)["cases"][0]["source_family"] == "my show"
 
 
-def test_freeze_anchors_abstention_to_first_checked_source(tmp_path):
+@pytest.mark.parametrize("behavior", ["abstain", "correct_premise"])
+@pytest.mark.parametrize("pinned", [True, False], ids=["pinned", "unpinned"])
+def test_checked_sources_join_families_and_refuse_pinned_bridge(tmp_path, behavior, pinned):
     lib = tmp_path / "library"
-    library(lib, {"a": "First Alphabetically", "b": "Another Channel", "z": "Checked First"})
-    gold = gold_file(tmp_path, [
-        label(1, ["z"]), label(2, ["a"]), label(3, ["b"]),
-        label(4, ["a", "b", "z"], expected_behavior="abstain",
-              checked_source_ids=["z", "a", "b"], required_facts=[], gold_spans=[],
-              source_family=["First Alphabetically", "Another Channel", "Checked First"]),
-    ])
-    out = tmp_path / "frozen.json"
-    invoke("freeze", "--gold", gold, "--library", lib, "--out", out)
-    anchor, first, second, abstain = read_json(out)["cases"]
-    assert abstain["source_family"] == "checked first"
-    assert abstain["checked_source_ids"] == ["z", "a", "b"]
-    assert abstain["split"] == anchor["split"]
-    assert first["split"] == second["split"] != abstain["split"]
+    library(lib, {"a": "Channel A", "b": "Channel B", "c": "Independent"})
+    base = gold_file(tmp_path, [label(1, ["a"]), label(2, ["a"]), label(3, ["b"])])
+    bridge = label(4, ["b"], expected_behavior=behavior,
+                   selected_source_ids=["a", "b"], checked_source_ids=["b", "a"])
+    if behavior == "abstain":
+        bridge.update(required_facts=[], gold_spans=[])
+    extra = gold_file(tmp_path, [bridge, label(5, ["c"])], "extra")
+    gold = load_qa_gold([base, extra])
+    out = tmp_path / "extended.json"
+    if pinned:
+        pin = tmp_path / "original.json"
+        original = ask_dataset.freeze(load_qa_gold([base]), lib, pin)
+        assert [row["split"] for row in original["cases"]] == ["dev", "dev", "heldout"]
+        with pytest.raises(ContractError, match="dev and heldout.*extra/item_4"):
+            ask_dataset.freeze(gold, lib, out, pinned=pin)
+        assert not out.exists()
+        return
+
+    rows = ask_dataset.freeze(gold, lib, out)["cases"]
+    assert rows[3]["source_family"] == ["channel a", "channel b"]
+    assert all(row["split"] != rows[4]["split"] for row in rows[:4])
+
+
+@pytest.mark.parametrize("behavior", ["answer", "abstain", "correct_premise"])
+def test_case_families_unions_all_source_fields(behavior):
+    # Isolate each field here. Validated gold requires checked IDs to also be selected.
+    row = label(1, ["span"], expected_behavior=behavior, checked_source_ids=["checked"],
+                selected_source_ids=["selected"])
+
+    def lookup(key):
+        return [key], [("channel", key)]
+
+    names, identities = ask_dataset._case_families(row, lookup)
+    assert names == ["checked", "selected", "span"]
+    assert set(identities) == {("channel", name) for name in names}
+
+
+def test_freeze_links_both_show_and_channel(tmp_path):
+    lib = tmp_path / "library"
+    library(lib, {"a": "Channel", "b": "Channel", "pod_c": "Show", "d": "Independent"})
+    path = lib / "videos" / "a" / "record.json"
+    record = read_json(path)
+    record["source"]["show"] = {"name": "Show"}
+    write_json(path, record)
+    gold = gold_file(tmp_path, [label(i, [key]) for i, key in enumerate(("a", "b", "pod_c", "d"))])
+    rows = ask_dataset.freeze(load_qa_gold([gold]), lib, tmp_path / "frozen.json")["cases"]
+    assert rows[0]["source_family"] == ["channel", "show"]
+    assert all(row["split"] != rows[3]["split"] for row in rows[:3])
+
+
+def test_pin_inherits_by_channel_id_alone_across_videos(tmp_path):
+    lib = tmp_path / "library"
+    library(lib, {"a": "Old", "b": "New", "c": "Independent"})
+    for key in ("a", "b"):
+        path = lib / "videos" / key / "record.json"
+        record = read_json(path)
+        record["source"]["channel"]["id"] = "shared-id"
+        write_json(path, record)
+    base = gold_file(tmp_path, [label(1, ["a"]), label(2, ["a"]), label(3, ["c"])])
+    pin = tmp_path / "original.json"
+    original = ask_dataset.freeze(load_qa_gold([base]), lib, pin)
+    assert original["cases"][0]["split"] == "dev"
+    # A free fourth case would be assigned to heldout for balance.
+    extra = gold_file(tmp_path, [label(4, ["b"])], "extra")
+    result = ask_dataset.freeze(load_qa_gold([base, extra]), lib, tmp_path / "out.json", pinned=pin)
+    assert result["cases"][-1]["split"] == "dev"
+
+
+def test_pin_refuses_declared_family_edit_even_when_aliases_match(tmp_path):
+    lib = tmp_path / "library"
+    library(lib, {"a": "Channel", "b": "Independent"})
+    base = gold_file(tmp_path, [label(1, ["a"], source_family="Channel"), label(2, ["b"])])
+    gold = load_qa_gold([base])
+    pin = tmp_path / "original.json"
+    ask_dataset.freeze(gold, lib, pin)
+    gold["demo/item_1"]["source_family"] = "CHANNEL"
+    out = tmp_path / "extended.json"
+    with pytest.raises(ContractError, match="demo/item_1 changed question or gold"):
+        ask_dataset.freeze(gold, lib, out, pinned=pin)
+    assert not out.exists()
 
 
 def test_freeze_rejects_an_empty_split(tmp_path, capsys):
