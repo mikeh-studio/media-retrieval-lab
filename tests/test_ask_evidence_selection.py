@@ -548,6 +548,19 @@ def test_replay_reports_gold_passages_off_source_chunks_and_latency(service, mon
     assert baseline["ask"]["metrics"]["rerank_latency_ms"]["samples"] == 0
 
 
+def test_answer_eval_ignores_cached_translations_for_other_languages(service):
+    from evals.summary.answer_runner import generate_predictions
+
+    case = {"id": "qa", "question": QUESTION, "language": "en", "selected_source_ids": ["ja1"]}
+    [row] = generate_predictions(
+        service, {"dataset/qa": case}, EvidenceSelection.resolve(),
+        {(QUESTION, "en"): {"fr": "Question en français ?"}}, provider="chatgpt", model=None,
+    )
+    usage = row["prediction"]["usage"]
+    assert usage["translation_calls"] == 0
+    assert usage["translation_cache_hits"] == 0
+
+
 def test_answer_eval_uses_selected_rows_and_production_grounding(service, monkeypatch):
     from evals.summary.answer_runner import generate_predictions
 

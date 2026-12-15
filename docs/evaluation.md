@@ -281,7 +281,7 @@ are zero and `usage_source` is `none`. Otherwise, a counter is null if any call
 omitted it. The source is `provider` if any token total is known and
 `unavailable` if all are unknown. Each prediction's `usage` also records
 `translation_calls` (provider attempts) and `translation_cache_hits` (query
-cache lookups that returned a translation).
+cache lookups that supplied a translation for at least one current target language).
 
 Repeat aggregates pool requests across runs. They report timing distributions
 with p50/p95 (linear interpolation), token sums and means with per-counter

@@ -1273,7 +1273,7 @@ class LocalRAGService:
             except Exception as exc:
                 translations = {}
                 translation_error = str(exc)
-        else:
+        elif any(translations.get(target) for target in target_languages):
             record_translation_cache_hit()
 
         for target_language in target_languages:
