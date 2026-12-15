@@ -24,7 +24,7 @@ import pytest
 from local_preview import catalog_client, environment, feeds
 from multilingual.video_library import VideoLibrary
 from pipelines.curate_evidence import run_curation_pipeline
-from tests.api_contract_shapes import changes, shape
+from tests.api_contract_shapes import changes, preserve_nullable, shape
 from tests.test_catalog_client import page
 from tests.test_feeds import RSS
 
@@ -832,3 +832,31 @@ def test_distinct_item_matches(tmp_path):
     (tmp_path / "shapes.json").write_text(json.dumps({"tasks": baseline}))
     with pytest.raises(SystemExit, match="--allow-breaking"):
         update(tmp_path, ["tasks"], {"tasks": current})
+
+
+def test_refresh_keeps_nullable_items_distinct():
+    row = {"answer_language": None}
+    baseline = shape([row])
+    mixed = shape([row, {"answer_language": "en"}])
+    refreshed = preserve_nullable(baseline, mixed)
+    assert refreshed == baseline
+
+
+def test_update_preserves_nullable_contracts(tmp_path):
+    from scripts.update_api_contract import update
+
+    def sample(language, window, **extra):
+        return shape({"estimate": {"answer_language": language,
+                                   "rows": [{"window": window, **extra}, {"id": 1}]}})
+
+    inventory = ["estimate"]
+    (tmp_path / "routes.json").write_text(json.dumps(inventory))
+    output = tmp_path / "shapes.json"
+    output.write_text(json.dumps(sample(None, None)))
+    concrete = sample("en", {"start": 1}, added=True)
+    nullable = sample(None, None, added=True)
+    update(tmp_path, inventory, concrete)
+    assert json.loads(output.read_text()) == nullable
+    update(tmp_path, inventory, nullable)
+    update(tmp_path, inventory, concrete, allow_breaking=True)
+    assert json.loads(output.read_text()) == concrete

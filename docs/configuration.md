@@ -258,7 +258,9 @@ clear client cookies between requests so omitted credentials stay absent.
 For intentional changes, edit the examples in `tests/test_api_contract.py` and run
 `.venv/bin/python scripts/update_api_contract.py`. The updater uses Python's
 default temporary directory for synthetic state. Review additions and both fixture
-diffs. Use `--allow-breaking` only after reviewing removals, type or status changes.
+diffs. Ordinary refreshes preserve nullable unions and require a distinct current
+match for each baseline array shape. Use `--allow-breaking` only after reviewing
+removals, type or status changes, and any narrowing of nullable fields.
 
 ## Browser defaults
 

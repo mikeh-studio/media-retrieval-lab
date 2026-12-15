@@ -30,14 +30,17 @@ _NULLABLE = {
 }
 
 
+def _array_shape(items):
+    unique = {json.dumps(item, sort_keys=True): item for item in items}
+    return {"[]": [unique[key] for key in sorted(unique)]}
+
+
 def shape(value, field=None):
     """Objects are key maps. The reserved [] key holds distinct array item shapes."""
     if isinstance(value, dict):
         return {key: shape(child, key) for key, child in value.items()}
     if isinstance(value, list):
-        items = [shape(item) for item in value]
-        unique = {json.dumps(item, sort_keys=True): item for item in items}
-        return {"[]": [unique[key] for key in sorted(unique)]}
+        return _array_shape(shape(item) for item in value)
     kind = _TYPES[type(value)]
     if kind == "null":
         for other, fields in _NULLABLE.items():
@@ -112,3 +115,20 @@ def _item_changes(before, after, path):
         errors.update(failures)
         added.update(extras)
     return sorted(errors), sorted(added)
+
+
+def preserve_nullable(before, after):
+    """Keep unions from a compatible baseline while accepting new fields."""
+    if before == after or isinstance(before, list):
+        return before
+    if not isinstance(before, dict):
+        return after
+    if "[]" in before:
+        old, new = before["[]"], after["[]"]
+        comparisons = [[changes(a, b, "[]") for b in new] for a in old]
+        matched = _match_items(comparisons)
+        items = [preserve_nullable(old[matched[i]], item) if i in matched else item
+                 for i, item in enumerate(new)]
+        return _array_shape(items)
+    return {key: preserve_nullable(before[key], value) if key in before else value
+            for key, value in after.items()}

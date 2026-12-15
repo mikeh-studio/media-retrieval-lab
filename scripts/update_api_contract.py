@@ -16,7 +16,7 @@ if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
     os.environ["HF_HUB_OFFLINE"] = "1"
 
-from tests.api_contract_shapes import changes  # noqa: E402
+from tests.api_contract_shapes import changes, preserve_nullable  # noqa: E402
 from tests.test_api_contract import (  # noqa: E402
     BOUNDARY, FIXTURES, NO_TRANSPORT, _adapter, available_transports, capture, examples,
 )
@@ -41,7 +41,8 @@ def update(directory, inventory, shapes, *, allow_breaking=False):
     routes_file = directory / "routes.json"
     shapes_file = directory / "shapes.json"
     old_routes = set(json.loads(routes_file.read_text()))
-    errors, added = changes(json.loads(shapes_file.read_text()), shapes, "responses")
+    baseline = json.loads(shapes_file.read_text())
+    errors, added = changes(baseline, shapes, "responses")
     for route in sorted(old_routes - set(inventory)):
         errors.append(f"route removed: {route}")
     for route in sorted(set(inventory) - old_routes):
@@ -53,6 +54,8 @@ def update(directory, inventory, shapes, *, allow_breaking=False):
             print(message, file=sys.stderr)
         if not allow_breaking:
             raise SystemExit("Breaking API changes. Review before using --allow-breaking.")
+    if not allow_breaking:
+        shapes = preserve_nullable(baseline, shapes)
     for path, data in ((routes_file, inventory), (shapes_file, shapes)):
         path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")
 
