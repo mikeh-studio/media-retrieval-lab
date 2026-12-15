@@ -137,6 +137,7 @@ def _case_families(row, lookup):
     identities = []
     ids = gold_source_ids(row).union(row.get("checked_source_ids", []))
     for key in sorted(ids):
+        identities.append(("source", key))
         derived, aliases = lookup(key)
         if not derived and not explicit:
             raise ContractError(f"No show or channel family for {key}; supply source_family")

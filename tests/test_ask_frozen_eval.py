@@ -360,6 +360,32 @@ def test_pin_refuses_missing_declaration_or_mixed_review_hashes(frozen, tmp_path
         ask_dataset.freeze(load_qa_gold(paths), lib, tmp_path / "extended.json", pinned=manifest)
 
 
+def test_freeze_links_same_recording_across_declared_families(tmp_path):
+    lib = tmp_path / "library"
+    library(lib, {"audio": None})
+    gold = gold_file(tmp_path, [
+        label(1, ["audio"], source_family="First"),
+        label(2, ["audio"], source_family="Second"),
+    ])
+    with pytest.raises(ContractError, match="two independent"):
+        ask_dataset.freeze(load_qa_gold([gold]), lib, tmp_path / "out.json")
+
+
+def test_check_links_checked_and_cited_recording(legacy):
+    manifest, _, lib = legacy
+    data = read_json(manifest)
+    row = data["cases"][2]
+    row["gold_spans"][0]["source_id"] = "x"
+    row["selected_source_ids"] = ["x"]
+    row["source_fingerprints"] = {"x": data["cases"][0]["source_fingerprints"]["x"]}
+    data["dataset_sha256"] = record_sha256(data["cases"])
+    write_json(manifest, data)
+    write_json(lib / "videos/x/record.json", {"source": {}})
+    assert ask_dataset.check_frozen(manifest, lib)["bridges"][0]["linking_keys"] == [
+        {"kind": "source_id", "value": "x", "case_ids": ["demo/item_1", "demo/item_3"]},
+    ]
+
+
 def test_check_clean_legacy_is_read_only(legacy, tmp_path, capsys):
     manifest, _, lib = legacy
 
@@ -509,7 +535,7 @@ def test_case_families_uses_gold_and_checked_sources_only(behavior):
 
     names, identities = ask_dataset._case_families(row, lookup)
     assert names == ["checked", "span"]
-    assert set(identities) == {("channel", name) for name in names}
+    assert set(identities) == {(kind, name) for name in names for kind in ("channel", "source")}
 
 
 def test_freeze_links_both_show_and_channel(tmp_path):

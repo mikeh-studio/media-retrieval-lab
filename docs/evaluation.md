@@ -269,8 +269,8 @@ rates that need no judge.
 
 For every expected behavior, Ask freezes and `check` link questions through
 their declared `source_family`, the evidence in `gold_spans`, and sources
-reviewed for absence in `checked_source_ids`. Links use both show and channel
-names and IDs and are transitive. A held-out question remains unseen when its
+reviewed for absence in `checked_source_ids`. Links are transitive and use
+source IDs plus show and channel names and IDs. A held-out question remains unseen when its
 source appears only as a distractor in a dev question's drafting or Ask scope
 (`selected_source_ids`). If a question has no gold spans or checked sources,
 declare its `source_family`. **Unpinned splits may change** under these rules.
@@ -300,7 +300,7 @@ validation defaults for omitted `answerable` and, for `abstain`, empty
 Run `.venv/bin/python -m evals.summary.answer_runner check --manifest previous.frozen.json --library LIBRARY_DIR`
 to audit either format under current linking rules. It writes only to stdout.
 The JSON lists each cross-split component, its case IDs and splits, and shared
-names, aliases, show IDs or channel IDs. Exit status is 0 for clean splits,
+names, aliases, source IDs, show IDs or channel IDs. Exit status is 0 for clean splits,
 1 for bridges and 2 for invalid inputs.
 
 | Metric | Meaning |
