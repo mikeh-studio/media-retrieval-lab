@@ -814,3 +814,21 @@ def test_update_reports_additions(tmp_path, capsys):
     output = capsys.readouterr().out
     assert "route added: GET /v1/new" in output
     assert "items[].extra added" in output
+
+
+def test_distinct_item_matches(tmp_path):
+    from scripts.update_api_contract import update
+
+    base = {"id": 1}
+    task = {**base, "input": "text"}
+    baseline = shape([base, task])
+    current = shape([task])
+    assert changes(baseline, current, "tasks")[0]
+    # The less specific variant can also match the first candidate.
+    extended = shape([task, {**base, "title": "extra"}])
+    assert changes(baseline, extended, "tasks") == ([], ["tasks[].title added"])
+
+    (tmp_path / "routes.json").write_text('["tasks"]')
+    (tmp_path / "shapes.json").write_text(json.dumps({"tasks": baseline}))
+    with pytest.raises(SystemExit, match="--allow-breaking"):
+        update(tmp_path, ["tasks"], {"tasks": current})

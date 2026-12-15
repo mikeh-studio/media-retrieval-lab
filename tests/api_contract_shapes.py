@@ -71,6 +71,26 @@ def changes(before, after, path):
     return lost, added
 
 
+def _match_items(comparisons):
+    """Assign distinct compatible items, moving earlier matches when necessary."""
+    matched = {}
+
+    def assign(old, seen):
+        candidates = comparisons[old]
+        for new in sorted(range(len(candidates)), key=lambda i: len(candidates[i][1])):
+            if candidates[new][0] or new in seen:
+                continue
+            seen.add(new)
+            if new not in matched or assign(matched[new], seen):
+                matched[new] = old
+                return True
+        return False
+
+    for old in range(len(comparisons)):
+        assign(old, set())
+    return matched
+
+
 def _item_changes(before, after, path):
     # Every observed variant must still occur, and every new item must satisfy
     # a previous variant. An empty fixture provides no item contract yet.
@@ -80,7 +100,14 @@ def _item_changes(before, after, path):
         return [f"{path} lost all item shapes"], []
     comparisons = [[changes(old, new, path) for new in after] for old in before]
     errors, added = set(), set()
-    for candidates in [*comparisons, *zip(*comparisons)]:
+    matched = _match_items(comparisons)
+    for old in set(range(len(before))) - set(matched.values()):
+        failures, _ = min(comparisons[old], key=lambda pair: len(pair[0]))
+        errors.update(failures or [f"{path} lost a distinct item shape"])
+    for new, candidates in enumerate(zip(*comparisons)):
+        if new in matched:
+            added.update(candidates[matched[new]][1])
+            continue
         failures, extras = min(candidates, key=lambda pair: (len(pair[0]), len(pair[1])))
         errors.update(failures)
         added.update(extras)
