@@ -374,3 +374,39 @@ def test_concurrent_grades_in_overlapping_drafts_keep_one_blind_grade(api):
     views = [api.get_draft(d["draft_id"])["items"] for d in drafts]
     first = views[0][1]["review"]["grade"]
     assert views[1][0]["review"]["grade"] == first
+
+
+@pytest.mark.parametrize("batch", [False, True])
+def test_duplicate_passage_keeps_first_blind_grade(api, batch):
+    row = fixture_rows()[0]
+    draft = api.import_retrieval_relevance_audit([row, {**row, "item_id": "copy"}])
+    draft_id = draft["draft_id"]
+    first = {"id": "item_2", "grade": 0}
+    second = {"id": "item_1", "grade": 2}
+    if batch:
+        saved = api.save_review(draft_id, [first, second])
+    else:
+        revealed = api.save_review(draft_id, [first])
+        assert revealed["items"][0]["review"]["grade"] == 0
+        saved = api.save_review(draft_id, [second])
+    for result in (saved, api.get_draft(draft_id)):
+        copy, original = [item["review"] for item in result["items"]]
+        assert copy["grade"] == original["grade"] == 0
+        assert copy["post_reveal_grade"] == 2
+        assert copy["carried_from"] == draft_id
+        assert "carried_from" not in original
+    assert api.finalize(draft_id)["owner_grade_counts"] == {"0": 2, "1": 0, "2": 0}
+
+
+def test_preimported_model_grade_conflict_blocks_carryover(api):
+    row = fixture_rows()[0]
+    first, second = [
+        api.import_retrieval_relevance_audit([{**row, "model_grade": grade}])
+        for grade in (0, 2)
+    ]
+    api.save_review(first["draft_id"], [{"id": "item_1", "grade": 1}])
+    for operation in (api.get_draft, api.finalize):
+        with pytest.raises(LabelDraftError) as error:
+            operation(second["draft_id"])
+        assert error.value.code == "AUDIT_ITEM_CHANGED"
+        assert error.value.status == 409

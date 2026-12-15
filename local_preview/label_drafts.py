@@ -774,23 +774,16 @@ class LabelDraftService:
             for row in rows:
                 key = _content_key(row)
                 known = ledger["by_content"].get(key)
-                if known is not None:
-                    if known[0].get("model_grade") != row.get("model_grade"):
-                        raise LabelDraftError(
-                            "AUDIT_ITEM_CHANGED",
-                            f"Item {row['item_id']} was already graded with a different "
-                            "model_grade; import it with the model grade it was graded under.",
-                            409,
-                        )
-                elif row["item_id"] in ledger["by_id"]:
+                if known is None and row["item_id"] in ledger["by_id"]:
                     raise LabelDraftError(
                         "AUDIT_ITEM_CHANGED",
                         f"Item {row['item_id']} was already graded on a different query or "
                         "passage; import it with the content it was graded on.",
                         409,
                     )
+            revealed = self._overlay_ledger(draft, ledger)
             _write_atomic(self._draft_path(draft_id), _json_bytes(draft))
-            return self._blind(self._with_status(self._overlay_ledger(draft)))
+            return self._blind(self._with_status(revealed))
 
     def _relevance_review(self, previous, grade, has_note, note, seq=None):
         """Next review state. The first blind ``grade`` is write-once.
@@ -850,7 +843,7 @@ class LabelDraftService:
         return {"by_content": by_content, "by_id": by_id, "max_seq": max_seq}
 
     def _overlay_ledger(self, draft, ledger=None):
-        """Show items graded in another draft as revealed and carried over.
+        """Carry the first grade across matching passages within and between drafts.
 
         The earliest blind grade wins everywhere. A review made later in this draft
         for the same content survives only as a post-reveal change.
@@ -862,7 +855,16 @@ class LabelDraftService:
         for item in draft["items"]:
             known = ledger["by_content"].get(_content_key(item["judgment"]))
             own = item["review"]
-            if known is None or known[2] == draft["draft_id"] or (
+            if known is not None and known[0]["model_grade"] != item["judgment"]["model_grade"]:
+                raise LabelDraftError(
+                    "AUDIT_ITEM_CHANGED",
+                    f"Item {item['judgment']['item_id']} was already graded with a different "
+                    "model_grade; import it with the model grade it was graded under.",
+                    409,
+                )
+            if known is None or (
+                known[2] == draft["draft_id"] and known[0]["item_id"] == item["judgment"]["item_id"]
+            ) or (
                 own is not None and own.get("carried_from") == known[2]
             ):
                 items.append(item)
@@ -1089,7 +1091,9 @@ class LabelDraftService:
             sources = {source["source_id"]: source for source in draft["sources"]}
             audit = draft["task"] == "judge_audit"
             relevance = draft["task"] == RELEVANCE_AUDIT
-            next_seq = self._graded_ledger()["max_seq"] + 1 if relevance else 0
+            if relevance:
+                ledger = self._graded_ledger()
+                next_seq = ledger["max_seq"] + 1
             seen = set()
             for row in decisions:
                 item_id = row.get("id") if isinstance(row, dict) else None
@@ -1116,6 +1120,10 @@ class LabelDraftService:
                         items[item_id]["review"], grade, "note" in row, note, next_seq,
                     )
                     if items[item_id]["review"] is None:
+                        judgment = items[item_id]["judgment"]
+                        ledger["by_content"].setdefault(
+                            _content_key(judgment), (judgment, review, draft_id)
+                        )
                         next_seq += 1
                     items[item_id]["review"] = review
                     continue
@@ -1149,6 +1157,8 @@ class LabelDraftService:
                         "INVALID_REVIEW", "Use the edited decision to submit edits."
                     )
                 item["review"] = review
+            if relevance:
+                draft = self._overlay_ledger(draft, ledger)
             draft["updated_at"] = self.clock()
             stored = {
                 key: value

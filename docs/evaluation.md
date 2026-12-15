@@ -185,8 +185,10 @@ judgment, grade a stratified sample blind.
 3. In **Label review**, choose **Retrieval relevance audit**, import
    `sample.jsonl`, and grade each item 0, 1 or 2 (keys `0`, `1`, `2`), with an
    optional note. The model grade, the `flagged` field and the stratum are
-   withheld by the API until you grade that item, so they cannot anchor you.
-   Your first grade is the scored one: after the reveal you may still change it,
+   withheld until you grade the query and passage. Matching copies share the
+   first blind grade within and across drafts, including in one batch. A
+   conflicting model grade blocks carryover and finalization.
+   After the reveal you may still change your grade,
    but the change is stored as `post_reveal_grade` and the report counts it only
    as `revised_after_reveal`. Finalize when every item is graded.
 4. Compare: `python -m evals.label_agreement report --sample sample.jsonl --owner <finalized dataset JSONL> --out report.json`.
