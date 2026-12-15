@@ -842,7 +842,7 @@ class LabelDraftService:
             by_id.setdefault(judgment["item_id"], entry)
         return {"by_content": by_content, "by_id": by_id, "max_seq": max_seq}
 
-    def _overlay_ledger(self, draft, ledger=None):
+    def _overlay_ledger(self, draft, ledger=None, *, listing=False):
         """Carry the first grade across matching passages within and between drafts.
 
         The earliest blind grade wins everywhere. A review made later in this draft
@@ -856,6 +856,10 @@ class LabelDraftService:
             known = ledger["by_content"].get(_content_key(item["judgment"]))
             own = item["review"]
             if known is not None and known[0]["model_grade"] != item["judgment"]["model_grade"]:
+                if listing:
+                    # A blocked draft must not prevent listing the others.
+                    items.append(item)
+                    continue
                 raise LabelDraftError(
                     "AUDIT_ITEM_CHANGED",
                     f"Item {item['judgment']['item_id']} was already graded with a different "
@@ -912,7 +916,7 @@ class LabelDraftService:
             raise LabelDraftError("DRAFT_NOT_FOUND", "Label draft was not found.", 404)
         return self.draft_dir / f"{draft_id}.json"
 
-    def _load_draft(self, draft_id):
+    def _load_draft(self, draft_id, *, listing_ledger=None):
         try:
             draft = json.loads(self._draft_path(draft_id).read_bytes())
         except FileNotFoundError as exc:
@@ -920,7 +924,9 @@ class LabelDraftService:
                 "DRAFT_NOT_FOUND", "Label draft was not found.", 404
             ) from exc
         if draft.get("task") == RELEVANCE_AUDIT:
-            draft = self._overlay_ledger(draft)
+            draft = self._overlay_ledger(
+                draft, listing_ledger, listing=listing_ledger is not None
+            )
         if draft.get("task") == "judge_audit":
             # Sources indexed after the import (or drafts saved before titles and
             # playback were resolved) pick up library metadata when reopened.
@@ -959,8 +965,9 @@ class LabelDraftService:
     def list_drafts(self):
         with self._lock:
             rows = []
+            ledger = self._graded_ledger()
             for path in self.draft_dir.glob("draft_*.json"):
-                draft = self._with_status(self._load_draft(path.stem))
+                draft = self._with_status(self._load_draft(path.stem, listing_ledger=ledger))
                 rows.append(
                     {
                         **{

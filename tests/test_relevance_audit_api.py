@@ -405,8 +405,23 @@ def test_preimported_model_grade_conflict_blocks_carryover(api):
         for grade in (0, 2)
     ]
     api.save_review(first["draft_id"], [{"id": "item_1", "grade": 1}])
+    counts = {draft["draft_id"]: draft["decided_count"] for draft in api.list_drafts()}
+    assert counts == {first["draft_id"]: 1, second["draft_id"]: 0}
     for operation in (api.get_draft, api.finalize):
         with pytest.raises(LabelDraftError) as error:
             operation(second["draft_id"])
         assert error.value.code == "AUDIT_ITEM_CHANGED"
         assert error.value.status == 409
+
+
+def test_listing_builds_one_ledger(api, monkeypatch):
+    from unittest.mock import Mock
+
+    rows = fixture_rows()
+    first = api.import_retrieval_relevance_audit(rows[:1])
+    api.import_retrieval_relevance_audit(rows[:2])
+    api.save_review(first["draft_id"], [{"id": "item_1", "grade": 1}])
+    ledger = Mock(wraps=api._graded_ledger)
+    monkeypatch.setattr(api, "_graded_ledger", ledger)
+    assert [row["decided_count"] for row in api.list_drafts()] == [1, 1]
+    ledger.assert_called_once_with()
