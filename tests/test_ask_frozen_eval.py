@@ -409,6 +409,16 @@ def test_check_identifies_missing_source_record(legacy, capsys):
     assert "Cannot load source x" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("index", [{}, [], {"videos": "x"}, {"videos": [{}]}])
+def test_check_rejects_malformed_library_manifest(legacy, capsys, index):
+    manifest, _, lib = legacy
+    write_json(lib / "library.json", index)
+    with pytest.raises(SystemExit) as exc:
+        invoke("check", "--manifest", manifest, "--library", lib)
+    assert exc.value.code == 2
+    assert "library.json" in capsys.readouterr().err
+
+
 def test_check_clean_legacy_is_read_only(legacy, tmp_path, capsys):
     manifest, _, lib = legacy
 

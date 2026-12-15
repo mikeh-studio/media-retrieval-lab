@@ -299,7 +299,8 @@ validation defaults for omitted `answerable` and, for `abstain`, empty
 
 Run `.venv/bin/python -m evals.summary.answer_runner check --manifest previous.frozen.json --library LIBRARY_DIR`
 to audit either format under current linking rules. Every cited or checked
-source must be present in the library. Missing sources invalidate the audit.
+source must be present in the library. The `library.json` object must list
+distinct source IDs in `videos`. Missing sources invalidate the audit.
 The command writes its JSON report to stdout and errors to stderr.
 The JSON lists each cross-split component, its case IDs and splits, and shared
 names, aliases, source IDs, show IDs or channel IDs. Exit status is 0 for clean splits,

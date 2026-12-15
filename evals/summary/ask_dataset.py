@@ -104,7 +104,8 @@ class LibraryRecords:
     def __init__(self, library_dir):
         self.path = library_dir
         manifest = read_json(self.path / "library.json")
-        self.source_ids = set(manifest["videos"])
+        videos = manifest.get("videos") if isinstance(manifest, dict) else None
+        self.source_ids = set(source_ids(videos, "library.json videos", nonempty=False))
 
     def get(self, source_id):
         if source_id not in self.source_ids or not SOURCE_ID_RE.fullmatch(source_id):
