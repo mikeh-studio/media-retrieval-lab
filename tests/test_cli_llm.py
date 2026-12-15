@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from local_preview.ask_telemetry import AskTelemetry
 from local_preview.cli_llm import ClaudeRunner, CliLLM
 from local_preview.codex_runner import CodexRunner, CodexRunnerError
 from tests.test_eval_generator_api import _request
@@ -130,6 +131,7 @@ def test_claude_safe_subscription_mode_and_schema(monkeypatch, tmp_path):
                     "is_error": False,
                     "result": "plain",
                     "structured_output": {"a": "invented"},
+                    "usage": {"input_tokens": 13, "output_tokens": 7, "cache_read_input_tokens": 2},
                 }
             )
         return subprocess.CompletedProcess(command, 0, output, "")
@@ -145,7 +147,12 @@ def test_claude_safe_subscription_mode_and_schema(monkeypatch, tmp_path):
         "system_prompt": "Test",
         "user_message": "Invented transcript",
     }
-    result = cli.text_response(**prompts, schema_path=schema)
+    with AskTelemetry() as trace:
+        result = cli.text_response(**prompts, schema_path=schema)
+        assert trace.finish({}, trace.started)["usage"] == {
+            "input_tokens": 15, "output_tokens": 7, "cached_input_tokens": 2, "usage_source": "provider",
+            "translation_calls": 0, "translation_cache_hits": 0,
+        }
     assert result["cli_version"] == "1.2.3 (Claude Code)"
     assert result["model"] == "opus"
     assert json.loads(result["text"]) == {"a": "invented"}
@@ -212,6 +219,31 @@ def test_claude_rejects_unsafe_or_failed_requests(failure, code, status):
     assert (len(calls) == 2) == (failure == "old")
 
 
+@pytest.mark.parametrize("is_error", [False, True])
+def test_claude_ask_tracks_usage_independently_of_success(monkeypatch, is_error):
+    envelope = {"is_error": is_error, "result": "plain"}
+    if is_error:
+        envelope["usage"] = {"input_tokens": 5, "output_tokens": 1}
+
+    def run(command, **kwargs):
+        return subprocess.CompletedProcess(command, 0, json.dumps(envelope), "")
+
+    claude = ClaudeRunner(command_runner=run, path_getter=lambda: "/fake/claude")
+    monkeypatch.setattr(claude, "capabilities", lambda _: ("fixture", set()))
+    with AskTelemetry() as trace:
+        if is_error:
+            with pytest.raises(CodexRunnerError) as exc:
+                claude.run_text("prompt", "sonnet")
+            assert exc.value.code == "INVALID_CLAUDE_OUTPUT"
+        else:
+            assert claude.run_text("prompt", "sonnet") == ("plain", "fixture")
+    assert trace.finish({}, trace.started)["usage"] == {
+        "input_tokens": 5 if is_error else None, "output_tokens": 1 if is_error else None,
+        "cached_input_tokens": None, "usage_source": "provider" if is_error else "unavailable",
+        "translation_calls": 0, "translation_cache_hits": 0,
+    }
+
+
 def test_claude_env_keeps_account_name_for_keychain_login(monkeypatch):
     monkeypatch.setenv("USER", "someone")
     monkeypatch.setenv("LOGNAME", "someone")
@@ -219,3 +251,43 @@ def test_claude_env_keeps_account_name_for_keychain_login(monkeypatch):
     env = ClaudeRunner._env()
     assert env["USER"] == "someone" and env["LOGNAME"] == "someone"
     assert "ANTHROPIC_API_KEY" not in env
+
+
+@pytest.mark.parametrize("runner", [ClaudeRunner, CodexRunner])
+def test_missing_cli_does_not_count_as_provider_dispatch(runner):
+    with AskTelemetry() as trace, pytest.raises(CodexRunnerError):
+        runner(path_getter=lambda: None).run_text("prompt", "fixture")
+    assert trace.finish({}, trace.started)["usage"]["usage_source"] == "none"
+
+
+@pytest.mark.parametrize("event_type, trailing", [
+    ("usage", "\n"), ("missing_usage", ""), ("no_turn", "\n\n"),
+])
+def test_codex_ask_reads_turn_usage_and_keeps_final_answer(event_type, trailing):
+    answer = '  {"answer":"最終"} ' + trailing
+    report_usage = event_type == "usage"
+
+    def run(command, **kwargs):
+        if command[1] != "exec":
+            return subprocess.CompletedProcess(command, 0, "codex-cli 1.2.3", "")
+        if "--json" not in command:
+            return subprocess.CompletedProcess(command, 0, answer, "")
+        Path(command[command.index("--output-last-message") + 1]).write_text(answer, encoding="utf-8")
+        event = {"type": "turn.started" if event_type == "no_turn" else "turn.completed"}
+        if report_usage:
+            event["usage"] = {"input_tokens": 8, "output_tokens": 3, "cached_input_tokens": 0}
+        return subprocess.CompletedProcess(command, 0, json.dumps(event), "")
+
+    cli = CliLLM(codex=CodexRunner(command_runner=run, path_getter=lambda: "/fake/codex"))
+    prompts = dict(provider="codex_cli", system_prompt="system", user_message="user")
+    plain = cli.text_response(**prompts)
+    with AskTelemetry() as trace:
+        result = cli.text_response(**prompts)
+        usage = trace.finish({}, trace.started)["usage"]
+    assert result["text"] == plain["text"] == answer
+    assert usage == {
+        "input_tokens": 8 if report_usage else None, "output_tokens": 3 if report_usage else None,
+        "cached_input_tokens": 0 if report_usage else None,
+        "usage_source": "provider" if report_usage else "unavailable",
+        "translation_calls": 0, "translation_cache_hits": 0,
+    }

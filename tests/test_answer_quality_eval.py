@@ -155,7 +155,7 @@ def test_gold_loading_checks_manifest_and_skips_rejected(inputs):
 def test_judge_scores_claims_citations_facts_and_abstention(inputs):
     _, gold_path, predictions_path = inputs
     gold = load_qa_gold([gold_path])
-    predictions = load_ask_predictions(predictions_path, gold)
+    predictions = load_ask_predictions(predictions_path, gold, audit=None)
     llm = _judge_from(REPLIES)
     judgments = {
         case_id: judge_case(gold[case_id], predictions[case_id], llm)
@@ -194,7 +194,7 @@ def test_judge_scores_claims_citations_facts_and_abstention(inputs):
 def test_judge_rejects_inconsistent_decisions(inputs, bad_claim):
     _, gold_path, predictions_path = inputs
     gold = load_qa_gold([gold_path])
-    predictions = load_ask_predictions(predictions_path, gold)
+    predictions = load_ask_predictions(predictions_path, gold, audit=None)
     replies = {**REPLIES, "item_1": {**REPLIES["item_1"],
                                      "claims": [bad_claim, REPLIES["item_1"]["claims"][1]]}}
     with pytest.raises(ContractError, match="Answer judge failed"):
@@ -205,7 +205,7 @@ def test_judge_rejects_inconsistent_decisions(inputs, bad_claim):
 def test_judge_retries_once_after_invalid_reply(inputs):
     _, gold_path, predictions_path = inputs
     gold = load_qa_gold([gold_path])
-    predictions = load_ask_predictions(predictions_path, gold)
+    predictions = load_ask_predictions(predictions_path, gold, audit=None)
     replies = iter(["not json", json.dumps(REPLIES["item_2"])])
 
     def llm(**_):
@@ -215,6 +215,12 @@ def test_judge_retries_once_after_invalid_reply(inputs):
     assert row["claims"]["C1"]["decision"] == "no_claim"
 
 
+def test_predictions_require_explicit_audit(inputs):
+    _, gold_path, predictions_path = inputs
+    with pytest.raises(TypeError, match="audit"):
+        load_ask_predictions(predictions_path, load_qa_gold([gold_path]))
+
+
 def test_predictions_must_match_gold_question(inputs):
     _, gold_path, predictions_path = inputs
     gold = load_qa_gold([gold_path])
@@ -222,7 +228,7 @@ def test_predictions_must_match_gold_question(inputs):
         "How do the cork", "Why do the cork")
     predictions_path.write_text(text, encoding="utf-8")
     with pytest.raises(ContractError, match="different question"):
-        load_ask_predictions(predictions_path, gold)
+        load_ask_predictions(predictions_path, gold, audit=None)
 
 
 def test_runner_judges_then_reports_and_rejects_stale_judgments(inputs, monkeypatch):
@@ -252,7 +258,7 @@ def test_runner_judges_then_reports_and_rejects_stale_judgments(inputs, monkeypa
     rows[0]["prediction_sha256"] = "0" * 64
     judgments_path.write_text("".join(json.dumps(r) + "\n" for r in rows))
     with pytest.raises(ContractError, match="stale"):
-        load_judgments(judgments_path, gold, load_ask_predictions(predictions_path, gold))
+        load_judgments(judgments_path, gold, load_ask_predictions(predictions_path, gold, audit=None))
 
 
 def test_list_items_keep_their_own_citations():
@@ -263,3 +269,57 @@ def test_list_items_keep_their_own_citations():
     ]
     numbered = answer_claims("1. First point [1]\n2. Second point [2]\n\nA closing note [3]")
     assert [c["citation_ids"] for c in numbered] == [[1], [2], [3]]
+
+
+@pytest.mark.parametrize("provider,reported,expected", [
+    ("chatgpt", True, (24, 6, 0)),
+    ("claude", True, (31, 6, 5)),
+    ("chatgpt", False, (None, None, None)),
+])
+def test_in_process_ask_provider_telemetry(provider, reported, expected):
+    from types import SimpleNamespace as NS
+    from tests.test_local_api_summary_and_retrieval import _make_answer_sources, _make_service
+
+    service = _make_service(enabled=False)
+    question = "Does the app run locally and present itself as a portfolio-friendly demo?"
+    rows = _make_answer_sources()
+    service.retrieve = lambda *args, **kwargs: {
+        "results": rows, "retrieval_mode": "hybrid", "details": {"duration_ms": 0.1},
+    }
+    text = json.dumps({"answer": "The app runs locally [1].", "status": "answered",
+                       "confidence": "high", "citations": [{"citation_id": 1, "reason": "Local."}]})
+    if provider == "claude":
+        response = NS(content=[NS(type="text", text=text)], usage=NS(
+            input_tokens=24, output_tokens=6, cache_read_input_tokens=5, cache_creation_input_tokens=2,
+        ))
+        service.engine = NS(model="test", client=NS(messages=NS(create=lambda **kw: response)))
+    else:
+        response = NS(choices=[NS(message=NS(content=text), finish_reason="stop")])
+        if reported:
+            response.usage = NS(prompt_tokens=24, completion_tokens=6,
+                                prompt_tokens_details=NS(cached_tokens=0))
+        service._openai_client = NS(chat=NS(completions=NS(create=lambda **kw: response)))
+
+    def ask():
+        return answer_runner._in_process_ask(service, None, {}, question, "en", provider=provider,
+                                             model=None, video_routing="none")
+
+    answer = ask()
+    assert answer["status"] == "answered"
+    timings = answer["timings"]
+    assert timings["total_ms"] >= timings["generate_ms"] >= 0
+    assert timings["retrieve_ms"] == 0.1
+    assert timings["route_ms"] is timings["rerank_ms"] is None
+    assert answer["usage"] == {
+        "input_tokens": expected[0], "output_tokens": expected[1], "cached_input_tokens": expected[2],
+        "usage_source": "provider" if reported else "unavailable",
+        "translation_calls": 0, "translation_cache_hits": 0,
+    }
+    rows.clear()
+    abstention = ask()
+    assert abstention["status"] == "insufficient_evidence"
+    assert abstention["timings"]["generate_ms"] is None
+    assert abstention["usage"] == {
+        "input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0,
+        "usage_source": "none", "translation_calls": 0, "translation_cache_hits": 0,
+    }

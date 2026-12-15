@@ -233,26 +233,24 @@ def _in_process_ask(
     agentic=False, **retrieval_settings,
 ):
     """Run the production retrieval and grounding methods without HTTP."""
-    from local_preview.local_api import answer_grounding_kwargs
+    from local_preview.local_api import answer_retrieval
 
-    if video_routing == "multi_vector":
-        if video_top_k is not None:
-            retrieval_settings["video_top_k"] = video_top_k
-        retrieval = retrieve_case(
-            service, {"question": question, "language": language}, options, translations,
-            offline=False, provider=provider, model=model, k=top_k, agentic=agentic,
-            **retrieval_settings,
-        )
-    elif agentic:
-        retrieval = service.retrieve_agentic(
-            question, k=top_k, language=language, **retrieval_settings,
-        )["retrieval"]
-    else:
-        retrieval = service.retrieve(question, k=top_k, language=language, **retrieval_settings)
-    answer = service.ask_with_sources(
-        question, retrieval["results"], retrieval_mode=retrieval["retrieval_mode"],
-        provider=provider, model=model, **answer_grounding_kwargs(retrieval),
-    )
+    def retrieve():
+        if video_routing == "multi_vector":
+            if video_top_k is not None:
+                retrieval_settings["video_top_k"] = video_top_k
+            return retrieve_case(
+                service, {"question": question, "language": language}, options, translations,
+                offline=False, provider=provider, model=model, k=top_k, agentic=agentic,
+                **retrieval_settings,
+            )
+        if agentic:
+            return service.retrieve_agentic(
+                question, k=top_k, language=language, **retrieval_settings,
+            )["retrieval"]
+        return service.retrieve(question, k=top_k, language=language, **retrieval_settings)
+
+    retrieval, answer = answer_retrieval(service, question, retrieve, provider=provider, model=model)
     return {
         "ok": True, "question": question, "k": top_k,
         "retrieval_mode": retrieval["retrieval_mode"],
@@ -406,22 +404,22 @@ def main(argv=None):
         if args.command == "run":
             _run(args, all_gold, gold, digest, split)
             return
-        predictions = load_ask_predictions(args.predictions, all_gold, selected=gold)
-        if not predictions:
-            raise ContractError(f"No predictions for the {split} split")
+        if args.command == "judge":
+            require_private(args.out)
+            if args.out.exists() or args.out.is_symlink():
+                raise ContractError("Refusing to overwrite existing JSONL output")
         audit_path = (
             args.out.with_suffix(".heldout-access.jsonl")
             if args.command == "judge" else args.out / "heldout-access.jsonl"
         )
         audit = HeldoutAudit(audit_path, split, digest, args.command, validate_output=require_private)
+        predictions = load_ask_predictions(args.predictions, all_gold, selected=gold, audit=audit)
+        if not predictions:
+            raise ContractError(f"No predictions for the {split} split")
         if args.command == "judge":
-            require_private(args.out)
-            if args.out.exists() or args.out.is_symlink():
-                raise ContractError("Refusing to overwrite existing JSONL output")
             llm = _llm(args)
             rows = []
             for case_id in sorted(predictions):
-                audit.record(case_id, 1)
                 rows.append(judge_case(gold[case_id], predictions[case_id], llm))
             with _output_lock(args.out.parent):
                 if args.out.exists() or args.out.is_symlink():
@@ -429,8 +427,6 @@ def main(argv=None):
                 write_atomic(args.out, encode_rows(rows))
             return
         require_private(args.out / "results.json")
-        for case_id in sorted(predictions):
-            audit.record(case_id, 1)
         judgments = (
             load_judgments(args.judgments, gold, predictions) if args.judgments else None
         )

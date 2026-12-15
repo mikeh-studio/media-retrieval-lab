@@ -968,7 +968,9 @@ def test_retrieve_rerank_happens_before_topk_cut():
         }
     )
 
-    result = service.retrieve("python list sort", k=3, retrieval_mode="dense")
+    with local_api.AskTelemetry() as trace:
+        result = service.retrieve("python list sort", k=3, retrieval_mode="dense")
+        assert 0 <= trace.stages["rerank_ms"] <= result["details"]["duration_ms"]
     chunk_ids = [row["chunk_index"] for row in result["results"]]
 
     assert 9 in chunk_ids

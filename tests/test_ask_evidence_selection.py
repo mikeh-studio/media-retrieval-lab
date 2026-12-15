@@ -3,12 +3,14 @@
 import hashlib
 import json
 import os
-from itertools import cycle
+from concurrent.futures import ThreadPoolExecutor
+from itertools import count
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
 
-from local_preview import evidence_selection
+from local_preview import ask_telemetry, evidence_selection
 from local_preview.evidence_selection import EvidenceSelection, name_pattern, select_evidence, strip_names
 from local_preview.grounded_answer import assess_grounded_answer_evidence
 from multilingual.reranker import (
@@ -30,8 +32,23 @@ def service(monkeypatch):
     monkeypatch.delenv("YT_RAG_EVIDENCE_SELECTION", raising=False)
     monkeypatch.delenv("YT_RAG_MULTILINGUAL_CHUNK_MERGE", raising=False)
     monkeypatch.delenv("YT_RAG_MULTILINGUAL_POOL_GAP", raising=False)
-    monkeypatch.setattr(local_api.time, "perf_counter", lambda: 0.0)
-    monkeypatch.setattr(evidence_selection, "perf_counter", cycle((0.0, 0.025)).__next__)
+    elapsed = 0.0
+
+    def timed_pattern(videos):
+        nonlocal elapsed
+        elapsed += 0.010
+        return name_pattern(videos)
+
+    def timed_selection(*args, **kwargs):
+        nonlocal elapsed
+        result = select_evidence(*args, **kwargs)
+        elapsed += 0.040  # Pool construction, scoring and final selection.
+        return result
+
+    monkeypatch.setattr(local_api, "name_pattern", timed_pattern)
+    monkeypatch.setattr(local_api, "select_evidence", timed_selection)
+    monkeypatch.setattr(local_api.time, "perf_counter", lambda: elapsed)
+    monkeypatch.setattr(evidence_selection, "perf_counter", count(0.0, 0.025).__next__)
     monkeypatch.setattr(
         local_api, "assess_grounded_answer_evidence",
         lambda **kwargs: {"sufficient": bool(kwargs["rows"]), "reason_code": "fixture"},
@@ -108,10 +125,14 @@ def test_merge_ask_matches_origin_main(service, monkeypatch, chunk_merge, origin
     monkeypatch.setenv("YT_RAG_MULTILINGUAL_CHUNK_MERGE", chunk_merge)
     monkeypatch.setenv("YT_RAG_MULTILINGUAL_POOL_GAP", "0.02")
     monkeypatch.setattr(service, "_get_evidence_reranker", lambda *args: pytest.fail("scorer loaded"))
+    _ask()  # Compare both modes with a warm translation cache.
     status, default = _ask()
     assert status == 200
-    assert hashlib.sha256(json.dumps(default, sort_keys=True).encode()).hexdigest() == origin_digest
     assert _ask(evidence_selection="merge") == (status, default)
+    timings = default.pop("timings")
+    assert timings["route_ms"] == 1 and timings["rerank_ms"] is None
+    assert default.pop("usage")["usage_source"] == "none"
+    assert hashlib.sha256(json.dumps(default, sort_keys=True).encode()).hexdigest() == origin_digest
 
 
 def test_cross_encoder_api_scores_one_pool_in_the_chunk_language(service, monkeypatch):
@@ -154,6 +175,16 @@ def test_cross_encoder_api_scores_one_pool_in_the_chunk_language(service, monkey
     }
     assert trace["candidates"][1]["language"] == "ja"
     assert trace["latency_ms"] == trace["total_latency_ms"] == 25
+
+
+def test_routed_ask_charges_full_selection_to_reranking(service, monkeypatch):
+    scorer = CrossEncoderReranker(score_fn=lambda pairs: [0.9] * len(pairs))
+    monkeypatch.setattr(service, "_get_evidence_reranker", lambda options: scorer)
+    status, result = _ask(evidence_selection="cross_encoder")
+    assert status == 200
+    assert result["retrieval_details"]["evidence_selection"]["latency_ms"] == 25
+    assert result["timings"]["rerank_ms"] == 40
+    assert result["timings"]["retrieve_ms"] == 0
 
 
 def test_candidate_budget_is_balanced_across_sources_not_languages(service, monkeypatch):
@@ -361,15 +392,34 @@ def test_reranker_failure_has_visible_merge_fallback(service, monkeypatch):
     assert trace["effective_mode"] == "merge"
     assert trace["candidate_count"] == 50
     assert trace["scored_count"] == 0
+    assert result["timings"]["rerank_ms"] == 40
     assert "non-finite" in trace["error"]
     assert len(trace["selected"]) == 10
 
 
-def test_routing_rechecks_selected_chunks_before_expanding(service, monkeypatch):
+@pytest.mark.parametrize("query_mode", ["raw", "strip_names"])
+def test_empty_routed_pools_skip_rerank_timing(service, monkeypatch, query_mode):
+    monkeypatch.setattr(service, "_dense_search", lambda *args, **kwargs: [])
+    scorer = CrossEncoderReranker(score_fn=lambda pairs: pytest.fail("Empty pool scored"))
+    monkeypatch.setattr(service, "_get_evidence_reranker", lambda options: scorer)
+    status, result = _ask(evidence_selection="cross_encoder", rerank_query_mode=query_mode)
+    assert status == 200
+    assert result["retrieval_details"]["evidence_selection"]["candidate_count"] == 0
+    assert result["timings"]["rerank_ms"] is None
+
+
+@pytest.mark.parametrize("query_mode, empty_first, rerank_ms", [
+    ("raw", False, 80), ("strip_names", False, 90), ("strip_names", True, 50),
+])
+def test_routing_rechecks_selected_chunks_before_expanding(
+    service, monkeypatch, query_mode, empty_first, rerank_ms,
+):
     def route(expansion, *, top_k):
-        return {"video_ids": ["en1"] if top_k == 1 else ["en1", "en2", "ja1"]}
+        return {"video_ids": ["en1"] if top_k == 1 else ["en1", "en2", "ja1"], "latency_ms": top_k}
 
     monkeypatch.setattr(service, "_route_query_variants", route)
+    if empty_first:
+        service.engine.library.videos["en1"]["chunks"] = []
     monkeypatch.setattr(
         local_api, "assess_grounded_answer_evidence",
         lambda **kw: {"sufficient": any(row["video_id"] == "en2" for row in kw["rows"])},
@@ -378,13 +428,19 @@ def test_routing_rechecks_selected_chunks_before_expanding(service, monkeypatch)
         score_fn=lambda pairs: [0.9 if passage.startswith("en2:") else 0.1 for _, passage in pairs]
     )
     monkeypatch.setattr(service, "_get_evidence_reranker", lambda options: scorer)
-    status, result = _ask(evidence_selection="cross_encoder", video_top_k=1, k=1)
+    status, result = _ask(
+        evidence_selection="cross_encoder", video_top_k=1, k=1, rerank_query_mode=query_mode,
+    )
     assert status == 200
     details = result["retrieval_details"]
     stages = details["video_routing"]["stages"]
     assert [stage["scope"] for stage in stages] == ["routed_top_k", "routed_expanded"]
     assert [stage["sufficient"] for stage in stages] == [False, True]
-    assert details["evidence_selection"]["total_latency_ms"] == 50
+    assert result["timings"]["route_ms"] == 3
+    assert details["evidence_selection"]["total_latency_ms"] == (25 if empty_first else 50)
+    assert result["timings"]["rerank_ms"] == pytest.approx(rerank_ms)
+    if not empty_first:
+        assert result["timings"]["retrieve_ms"] == 0
     assert result["retrieved_chunks"][0]["video_id"] == "en2"
 
 
@@ -435,6 +491,7 @@ def test_environment_options_and_request_overrides(service, monkeypatch):
 
 
 def test_merge_does_not_validate_rerank_options(service, monkeypatch):
+    _ask()  # Keep cache-hit telemetry identical across requests.
     baseline = _ask()
     monkeypatch.setenv("YT_RAG_RERANK_CANDIDATES", "invalid")
     monkeypatch.setenv("YT_RAG_RERANKER_REVISION", "invalid")
@@ -491,6 +548,19 @@ def test_replay_reports_gold_passages_off_source_chunks_and_latency(service, mon
     assert baseline["ask"]["metrics"]["rerank_latency_ms"]["samples"] == 0
 
 
+def test_answer_eval_ignores_cached_translations_for_other_languages(service):
+    from evals.summary.answer_runner import generate_predictions
+
+    case = {"id": "qa", "question": QUESTION, "language": "en", "selected_source_ids": ["ja1"]}
+    [row] = generate_predictions(
+        service, {"dataset/qa": case}, EvidenceSelection.resolve(),
+        {(QUESTION, "en"): {"fr": "Question en français ?"}}, provider="chatgpt", model=None,
+    )
+    usage = row["prediction"]["usage"]
+    assert usage["translation_calls"] == 0
+    assert usage["translation_cache_hits"] == 0
+
+
 def test_answer_eval_uses_selected_rows_and_production_grounding(service, monkeypatch):
     from evals.summary.answer_runner import generate_predictions
 
@@ -507,6 +577,8 @@ def test_answer_eval_uses_selected_rows_and_production_grounding(service, monkey
     assert row["label_id"] == "qa" and row["case_id"] == "dataset/qa"
     assert row["selection"]["rerank_max_per_source"] == 1
     assert row["prediction"]["result_count"] == 3
+    assert row["prediction"]["usage"]["translation_cache_hits"] == 1
+    assert row["prediction"]["usage"]["translation_calls"] == 0
     assert row["prediction"]["retrieved_chunks"][0]["rerank_score"] == 0.7
 
 
@@ -526,3 +598,74 @@ def test_replay_routed_recall_counts_sources_added_by_expansion():
     }
     row = _replay_row("qa", case, retrieval)
     assert row["routed_gold_source_recall"] == row["top10_gold_source_recall"] == 1
+
+
+@pytest.mark.parametrize("translation_reports_usage", [True, False])
+def test_ask_counts_translation_once_and_keeps_usage_on_invalid_answer(
+    service, monkeypatch, translation_reports_usage,
+):
+    monkeypatch.delattr(service, "_llm_text_response")
+    monkeypatch.delattr(service, "ask_with_sources")
+    service.openai_model = "test-model"
+    translation = SimpleNamespace(choices=[SimpleNamespace(
+        message=SimpleNamespace(content=json.dumps({"translations": {"ja": TRANSLATION}})),
+        finish_reason="stop",
+    )])
+    if translation_reports_usage:
+        translation.usage = SimpleNamespace(prompt_tokens=7, completion_tokens=2)
+    invalid_answer = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="invalid JSON"), finish_reason="stop")],
+        usage=SimpleNamespace(prompt_tokens=12, completion_tokens=3,
+                              prompt_tokens_details=SimpleNamespace(cached_tokens=4)),
+    )
+    replies = iter([translation, invalid_answer, invalid_answer])
+    service._openai_client = SimpleNamespace(chat=SimpleNamespace(
+        completions=SimpleNamespace(create=lambda **kwargs: next(replies)),
+    ))
+    status, first = _ask(provider="chatgpt")
+    assert status == 200 and first["status"] == "error"
+    assert first["usage"] == {
+        "input_tokens": 19 if translation_reports_usage else None,
+        "output_tokens": 5 if translation_reports_usage else None,
+        "cached_input_tokens": None,
+        "usage_source": "provider" if translation_reports_usage else "unavailable",
+        "translation_calls": 1, "translation_cache_hits": 0,
+    }
+    status, second = _ask(provider="chatgpt")
+    assert status == 200 and second["status"] == "error"
+    assert second["usage"] == {
+        "input_tokens": 12, "output_tokens": 3, "cached_input_tokens": 4, "usage_source": "provider",
+        "translation_calls": 0, "translation_cache_hits": 1,
+    }
+
+    service._dense_search = lambda *args, **kwargs: []
+    status, abstention = _ask(provider="chatgpt")
+    assert status == 200 and abstention["status"] == "insufficient_evidence"
+    assert abstention["usage"] == {
+        "input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0, "usage_source": "none",
+        "translation_calls": 0, "translation_cache_hits": 1,
+    }
+
+
+def test_concurrent_ask_telemetry_is_request_local():
+    barrier = Barrier(2, timeout=5)
+
+    def measure(tokens):
+        with ask_telemetry.AskTelemetry() as trace:
+            barrier.wait()
+            ask_telemetry.record_stage("generate_ms", tokens)
+            if tokens:
+                with ask_telemetry.track_translation_calls():
+                    ask_telemetry.begin_provider_call()["input_tokens"] = tokens
+            else:
+                ask_telemetry.record_translation_cache_hit()
+            barrier.wait()
+            return trace.finish({}, trace.started)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        translated, cached = pool.map(measure, [7, 0])
+    for result, tokens, calls, hits in [(translated, 7, 1, 0), (cached, 0, 0, 1)]:
+        assert result["timings"]["generate_ms"] == tokens
+        assert result["usage"]["input_tokens"] == tokens
+        assert result["usage"]["translation_calls"] == calls
+        assert result["usage"]["translation_cache_hits"] == hits

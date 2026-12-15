@@ -9,9 +9,9 @@ from types import SimpleNamespace
 import pytest
 
 from evals.contracts import ContractError, file_sha256
-from evals.summary import answer_runner, ask_dataset, ask_repeats
+from evals.summary import answer_quality, answer_runner, ask_dataset, ask_repeats
 from evals.summary.answer_quality import (
-    JUDGE_TASK, aggregate, judge_case, load_judgments, load_qa_gold, score,
+    JUDGE_TASK, aggregate, judge_case, load_judgments, load_qa_gold, score, validate_prediction,
 )
 from evals.summary.ask_dataset import load_frozen
 from evals.summary.judge import DATA_RULE
@@ -816,7 +816,14 @@ def test_repeats_keep_raw_outputs_and_pooled_routing_metrics(frozen, tmp_path, m
     def ask(port, settings, question):
         calls.append((port, settings, question))
         hit = (len(calls) - 1) // 3 != 1
-        return {**mock_prediction(question), "retrieval_details": {"video_routing": {
+        telemetry = {
+            "timings": {"total_ms": len(calls), "rerank_ms": 0 if hit else None},
+            "usage": {
+                "input_tokens": len(calls) if hit else None, "cached_input_tokens": 0 if hit else None,
+                "translation_calls": int(len(calls) <= 3), "translation_cache_hits": int(len(calls) > 3),
+            },
+        }
+        return {**mock_prediction(question), **telemetry, "retrieval_details": {"video_routing": {
             "selected_video_ids": ["off"],
             "stages": [{"video_ids": ["off"]},
                        {"video_ids": ["a", "a", "b", "pod_c", "off"] if hit else ["off"]},
@@ -837,12 +844,37 @@ def test_repeats_keep_raw_outputs_and_pooled_routing_metrics(frozen, tmp_path, m
     assert precision == pytest.approx({"mean": 2 / 9, "min": 0, "max": 1 / 3,
                                        "stdev": 1 / (3 * 3**0.5), "n": 3})
     assert aggregate["metrics"]["all"]["off_source_chunks"]["mean"] == pytest.approx(8 / 3)
+    assert aggregate["timings"]["total_ms"] == pytest.approx({
+        "mean": 5, "min": 1, "max": 9, "stdev": 7.5**0.5, "p50": 5, "p95": 8.6, "n": 9,
+    })
+    assert aggregate["timings"]["rerank_ms"]["n"] == 6
+    assert aggregate["timings"]["generate_ms"]["p95"] is None
+    assert aggregate["usage"] == {
+        "known_cases": 6, "input_tokens": {"sum": 30, "mean": 5, "n": 6},
+        "output_tokens": {"sum": None, "mean": None, "n": 0},
+        "cached_input_tokens": {"sum": 0, "mean": 0, "n": 6},
+    }
+    groups = aggregate["by_translation"]
+    assert {key: group["cases"] for key, group in groups.items()} == {
+        "with_call": 3, "without_call": 6, "unknown": 0,
+    }
+    assert groups["with_call"]["timings"]["total_ms"]["p50"] == 2
+    assert groups["with_call"]["usage"]["input_tokens"]["p95"] == pytest.approx(2.9)
+    assert groups["without_call"]["timings"]["total_ms"]["p50"] == 6.5
+    assert groups["without_call"]["usage"]["known_cases"] == 3
+    assert groups["without_call"]["usage"]["input_tokens"]["sum"] == 24
+    assert groups["without_call"]["usage"]["input_tokens"]["n"] == 3
     assert aggregate["heldout_accesses"] == []
     for number in range(1, 4):
         directory = out / f"run-{number:03}"
         assert {path.name for path in directory.iterdir()} == {
             "predictions.jsonl", "judgments.jsonl", "judge_audit_sample.jsonl", "results.json"
         }
+        prediction = json.loads((directory / "predictions.jsonl").read_text().splitlines()[0])["prediction"]
+        assert prediction["timings"]["total_ms"] == 3 * number - 2
+        assert prediction["usage"]["input_tokens"] == (None if number == 2 else 3 * number - 2)
+        assert prediction["usage"]["translation_calls"] == int(number == 1)
+        assert prediction["usage"]["translation_cache_hits"] == int(number > 1)
         result = read_json(directory / "results.json")
         assert result["repeat"] == number
         assert result["cases"][0]["routing_precision"] == (0 if number == 2 else 0.5)
@@ -1090,6 +1122,79 @@ def test_failed_heldout_ask_leaves_a_durable_event(frozen, tmp_path, monkeypatch
     assert not (out / "aggregate.json").exists()
 
 
+@pytest.mark.parametrize("invalid_second", [True, False])
+def test_saved_heldout_audit_precedes_validation(tmp_path, monkeypatch, invalid_second):
+    gold = _split_gold(tmp_path)
+    out = tmp_path / "saved"
+    audit = out / "heldout-access.jsonl"
+    paths = [tmp_path / "one.jsonl", tmp_path / "two.jsonl"]
+    for number, path in enumerate(paths, 1):
+        prediction = mock_prediction("Question 2?")
+        if invalid_second and number == 2:
+            prediction["usage"] = {"output_tokens": -1}
+        path.write_bytes(encode_rows([
+            {"label_id": "item_1", "selected_source_ids": ["a"], "prediction": mock_prediction("Question 1?")},
+            {"label_id": "item_2", "selected_source_ids": ["a"], "prediction": prediction},
+        ]))
+
+    checked = []
+
+    def check_audit(case, row):
+        checked.append((case["case_id"], len(checked) + 1))
+        events = [json.loads(line) for line in audit.read_text().splitlines()]
+        assert [(event["case_id"], event["repeat"]) for event in events] == checked
+        validate_prediction(case, row)
+
+    monkeypatch.setattr(answer_quality, "validate_prediction", check_audit)
+    args = ("run", "--gold", gold, "--split", "heldout", "--confirm-heldout",
+            "--out", out, "--repeats", 2, "--predictions", *paths)
+    if invalid_second:
+        monkeypatch.setattr(answer_runner, "_llm", lambda _: lambda **kw: pytest.fail("Unexpected judge"))
+        with pytest.raises(SystemExit):
+            invoke(*args, "--judge", "codex_cli", "--model", "fake")
+        assert list(out.iterdir()) == [audit]
+    else:
+        invoke(*args)
+        events = [json.loads(line) for line in audit.read_text().splitlines()]
+        assert len(events) == 2
+        assert read_json(out / "aggregate.json")["heldout_accesses"] == events
+        for number, event in enumerate(events, 1):
+            result = read_json(out / f"run-{number:03}" / "results.json")
+            assert result["heldout_accesses"] == [event]
+    assert checked == [("split/item_2", 1), ("split/item_2", 2)]
+
+
+def test_judge_rejects_existing_output_before_heldout_audit(tmp_path, capsys):
+    path = tmp_path / "predictions.jsonl"
+    path.write_bytes(encode_rows([{
+        "label_id": "item_2", "selected_source_ids": ["a"], "prediction": mock_prediction("Wrong?"),
+    }]))
+    out = tmp_path / "judgments.jsonl"
+    out.write_text("existing")
+    with pytest.raises(SystemExit):
+        invoke("judge", "--gold", _split_gold(tmp_path), "--split", "heldout", "--confirm-heldout",
+               "--predictions", path, "--out", out, "--judge", "codex_cli")
+    assert not out.with_suffix(".heldout-access.jsonl").exists()
+    assert "Refusing to overwrite" in capsys.readouterr().err
+    assert out.read_text() == "existing"
+
+
+@pytest.mark.parametrize("command", ["judge", "report"])
+def test_standalone_heldout_audits_question_mismatch(tmp_path, command, capsys):
+    path = tmp_path / "predictions.jsonl"
+    path.write_bytes(encode_rows([{
+        "label_id": "item_2", "selected_source_ids": ["a"], "prediction": mock_prediction("Wrong?"),
+    }]))
+    out = tmp_path / command
+    flags = ("--judge", "codex_cli") if command == "judge" else ()
+    with pytest.raises(SystemExit):
+        invoke(command, "--gold", _split_gold(tmp_path), "--split", "heldout", "--confirm-heldout",
+               "--predictions", path, "--out", out, *flags)
+    assert "different question" in capsys.readouterr().err
+    audit = out.with_suffix(".heldout-access.jsonl") if flags else out / "heldout-access.jsonl"
+    assert json.loads(audit.read_text())["case_id"] == "split/item_2"
+
+
 def test_compare_bootstraps_pooled_rates_and_checks_dataset_hash(tmp_path):
     def make(path, rows, digest="a" * 64, *, judged=False):
         write_json(path, {
@@ -1134,6 +1239,83 @@ def test_freeze_keeps_renamed_channels_with_the_same_id_together(tmp_path):
     assert other["split"] == "heldout"
 
 
+@pytest.mark.parametrize("telemetry, field", [
+    ({"usage": []}, "usage"),
+    ({"timings": False}, "timings"),
+    ({"usage": {"cached_input_tokens": True}}, "usage.cached_input_tokens"),
+    ({"usage": {"output_tokens": -1}}, "usage.output_tokens"),
+    ({"usage": {"translation_calls": 1.0}}, "usage.translation_calls"),
+    ({"usage": {"translation_cache_hits": -1}}, "usage.translation_cache_hits"),
+    ({"timings": {"retrieve_ms": -0.5}}, "timings.retrieve_ms"),
+    ({"timings": {"total_ms": float("inf")}}, "timings.total_ms"),
+    ({"timings": {"rerank_ms": float("nan")}}, "timings.rerank_ms"),
+])
+def test_prediction_rejects_invalid_telemetry(telemetry, field):
+    case = {"case_id": "demo", "question": "How?"}
+    with pytest.raises(ContractError, match=field):
+        validate_prediction(case, {"prediction": {**mock_prediction("How?"), **telemetry}})
+
+
+def test_no_provider_calls_count_as_known_zero_usage():
+    summary = ask_repeats._pooled_telemetry([
+        {"usage": {
+            "input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0,
+            "usage_source": "none", "translation_calls": 0, "translation_cache_hits": 1,
+        }},
+        {"usage": {"usage_source": "unavailable", "translation_calls": 0}},
+    ])
+    assert summary["usage"]["known_cases"] == 1
+    assert summary["usage"]["output_tokens"] == {"n": 1, "mean": 0, "sum": 0}
+    group = summary["by_translation"]["without_call"]
+    assert group["cases"] == 2 and group["usage"]["known_cases"] == 1
+    assert group["usage"]["input_tokens"]["p95"] == 0
+
+
+def test_saved_repeats_validate_telemetry_before_judging_or_writing(tmp_path, monkeypatch, capsys):
+    gold = gold_file(tmp_path, [label(1, ["a"])])
+    row = {"label_id": "item_1", "selected_source_ids": ["a"],
+           "prediction": {**mock_prediction("Question 1?"), "timings": None, "usage": None}}
+    first, second = tmp_path / "one.jsonl", tmp_path / "two.jsonl"
+    first.write_bytes(encode_rows([row]))
+    out = tmp_path / "saved"
+    args = ("run", "--gold", gold, "--out", out, "--repeats", 2, "--predictions", first, second)
+    monkeypatch.setattr(answer_runner, "_llm", lambda _: lambda **kw: pytest.fail("Unexpected judge"))
+    for invalid in ("8", 8.0):
+        row["prediction"].update(timings={"total_ms": 1.5}, usage={"input_tokens": invalid})
+        second.write_bytes(encode_rows([row]))
+        with pytest.raises(SystemExit):
+            invoke(*args, "--judge", "codex_cli", "--model", "fake")
+        assert "usage.input_tokens" in capsys.readouterr().err
+        assert not out.exists() or not list(out.iterdir())
+
+    row["prediction"]["usage"]["input_tokens"] = 8
+    second.write_bytes(encode_rows([row]))
+    invoke(*args)
+    aggregate = read_json(out / "aggregate.json")
+    assert aggregate["usage"]["input_tokens"] == {"sum": 8, "mean": 8, "n": 1}
+    assert aggregate["timings"]["total_ms"]["mean"] == 1.5
+    assert aggregate["by_translation"]["unknown"]["cases"] == 2
+    assert aggregate["by_translation"]["without_call"]["cases"] == 0
+
+
+def test_saved_repeats_reject_pooled_overflow_before_judging_or_writing(tmp_path, monkeypatch, capsys):
+    gold = gold_file(tmp_path, [label(1, ["a"])])
+    paths = [tmp_path / "one.jsonl", tmp_path / "two.jsonl"]
+    # Each counter is a valid integer, but their fractional mean overflows.
+    for path, tokens in zip(paths, (10**400, 1)):
+        path.write_bytes(encode_rows([{
+            "label_id": "item_1", "selected_source_ids": ["a"],
+            "prediction": {**mock_prediction("Question 1?"), "usage": {"output_tokens": tokens}},
+        }]))
+    out = tmp_path / "saved"
+    monkeypatch.setattr(answer_runner, "_llm", lambda _: lambda **kw: pytest.fail("Unexpected judge"))
+    with pytest.raises(SystemExit):
+        invoke("run", "--gold", gold, "--out", out, "--repeats", 2, "--predictions", *paths,
+               "--judge", "codex_cli", "--model", "fake")
+    assert "pooled telemetry" in capsys.readouterr().err
+    assert not out.exists() or not list(out.iterdir())
+
+
 def test_saved_repeats_use_no_provider_and_require_complete_distinct_exports(
     frozen, tmp_path, monkeypatch, capsys,
 ):
@@ -1159,6 +1341,8 @@ def test_saved_repeats_use_no_provider_and_require_complete_distinct_exports(
     second.write_bytes(encode_rows(rows[:3]))
     invoke(*common, first, second)
     aggregate = read_json(out / "aggregate.json")
+    assert aggregate["usage"]["known_cases"] == 0
+    assert all(field["n"] == 0 for field in aggregate["timings"].values())
     assert aggregate["config"]["ask"] is None
     assert aggregate["config"]["saved_prediction_sha256"] == [file_sha256(first), file_sha256(second)]
     assert aggregate["metrics"]["all"]["cases"]["mean"] == 3
@@ -1166,6 +1350,12 @@ def test_saved_repeats_use_no_provider_and_require_complete_distinct_exports(
 
 
 def test_loopback_ask_uses_same_origin_and_sends_only_request_fields(monkeypatch):
+    prediction = {
+        **mock_prediction("How?"),
+        "timings": {"total_ms": 9.2, "rerank_ms": None},
+        "usage": {"input_tokens": 8, "output_tokens": 3, "cached_input_tokens": 0, "usage_source": "provider"},
+    }
+
     class Response:
         status = 200
 
@@ -1182,7 +1372,7 @@ def test_loopback_ask_uses_same_origin_and_sends_only_request_fields(monkeypatch
         def __init__(self, addr, port, timeout):
             assert (addr, port) == ("127.0.0.1", 8000)
             self.requests = []
-            self.responses = iter([Response({"csrf_token": "token"}), Response(mock_prediction("How?"))])
+            self.responses = iter([Response({"csrf_token": "token"}), Response(prediction)])
 
         def request(self, method, path, **kwargs):
             self.requests.append((method, path))
@@ -1200,7 +1390,7 @@ def test_loopback_ask_uses_same_origin_and_sends_only_request_fields(monkeypatch
             assert self.requests == [("GET", "/browser-session"), ("POST", "/v1/ask")]
 
     monkeypatch.setattr(ask_repeats, "HTTPConnection", Connection)
-    assert ask_repeats.local_ask(8000, {"video_routing": "multi_vector"}, "How?")["status"] == "answered"
+    assert ask_repeats.local_ask(8000, {"video_routing": "multi_vector"}, "How?") == prediction
 
 
 @contextmanager
@@ -1240,7 +1430,7 @@ def test_predict_uses_the_split_and_audits_heldout_first(tmp_path, monkeypatch, 
     # The export loads back even when another dataset reuses the same item ID.
     other = gold_file(tmp_path / "other", [label(1, ["a"]), label(2, ["a"], split="heldout")], "other")
     all_gold = load_qa_gold([gold, other])
-    assert ask_repeats.load_ask_predictions(out, all_gold).keys() == expected
+    assert ask_repeats.load_ask_predictions(out, all_gold, audit=None).keys() == expected
 
 
 def test_predict_rejects_one_heldout_flag_without_the_other(tmp_path, monkeypatch):

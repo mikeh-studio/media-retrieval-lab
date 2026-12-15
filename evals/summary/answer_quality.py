@@ -1,6 +1,7 @@
 """Score grounded Ask answers: claim support, citation precision, facts and abstention."""
 
 import json
+import math
 import random
 import re
 
@@ -9,6 +10,7 @@ from evals.summary.ask_dataset import gold_source_ids, validate_gold_row
 from evals.summary.dataset import by_key, objects, read_jsonl, require_input_path, text
 from evals.summary.judge import DATA_RULE, decode_judge_reply
 from evals.summary.predictions import record_sha256
+from local_preview.ask_telemetry import TIMING_FIELDS, TOKEN_FIELDS, TRANSLATION_FIELDS
 
 
 PROMPT_VERSION = "answer_quality_v1"
@@ -104,7 +106,7 @@ def _gold_index(gold):
     return index
 
 
-def load_ask_predictions(path, gold, *, selected=None):
+def load_ask_predictions(path, gold, *, audit, selected=None, repeat=1):
     """Load saved Ask rows and bind each one to exactly one gold case."""
     predictions = {}
     index = None
@@ -122,6 +124,8 @@ def load_ask_predictions(path, gold, *, selected=None):
             continue
         if case_id in predictions:
             raise ContractError(f"Duplicate prediction for {case_id}")
+        if audit is not None:
+            audit.record(case_id, repeat)
         validate_prediction(case, row)
         predictions[case_id] = row
     return predictions
@@ -139,6 +143,23 @@ def validate_prediction(case, row):
         raise ContractError(f"Prediction for {case_id} answers a different question")
     text(prediction.get("answer"), f"{case_id} answer")
     objects(prediction.get("citations"), f"{case_id} citations")
+    for group, fields in (("timings", TIMING_FIELDS), ("usage", TOKEN_FIELDS + TRANSLATION_FIELDS)):
+        telemetry = prediction.get(group)
+        if telemetry is None:
+            continue
+        if not isinstance(telemetry, dict):
+            raise ContractError(f"{case_id} {group} must be an object or null")
+        for field in fields:
+            value = telemetry.get(field)
+            if value is None:
+                continue
+            if group == "usage":
+                if type(value) is not int or value < 0:
+                    raise ContractError(f"{case_id} usage.{field} must be a non-negative integer or null")
+            elif type(value) not in (int, float) or not 0 <= value < math.inf:
+                raise ContractError(
+                    f"{case_id} {group}.{field} must be a finite non-negative number or null"
+                )
 
 
 def _sentences(text_value):
@@ -427,6 +448,8 @@ def score_case(case, row, judgment=None):
         "markers": len(markers),
         "resolved_markers": sum(i in resolved for i in markers),
         "facts": len(case["required_facts"]),
+        "timings": prediction.get("timings"),
+        "usage": prediction.get("usage"),
         **_routing_counts(case, prediction),
     }
     behavior = case.get("expected_behavior")

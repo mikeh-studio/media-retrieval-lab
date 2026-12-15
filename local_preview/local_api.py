@@ -54,6 +54,10 @@ _SKIP_GLOBAL_SERVICE = os.environ.get("YT_RAG_SKIP_GLOBAL_SERVICE", "").strip().
 load_app_environment(ROOT_DIR)
 
 from browser_boundary import BrowserBoundary  # noqa: E402
+from local_preview.ask_telemetry import (  # noqa: E402
+    AskTelemetry, begin_provider_call, provider_usage, record_translation_cache_hit,
+    time_stage, track_translation_calls,
+)
 from local_preview.audio_ingest import AudioIngestQueue, IngestJob  # noqa: E402
 from local_preview.audio_media import VIDEO_TYPES, serve_media  # noqa: E402
 from local_preview.collection_summary import (  # noqa: E402
@@ -508,6 +512,19 @@ def answer_grounding_kwargs(retrieval: dict) -> dict:
     if grounding.get("evidence"):
         kwargs["evidence_assessment"] = grounding["evidence"]
     return kwargs
+
+
+def answer_retrieval(service, question, retrieve, *, provider, model):
+    """Run retrieval and grounding with one request-local telemetry scope."""
+    with AskTelemetry() as trace:
+        retrieval = retrieve()
+        retrieved_at = time.perf_counter()
+        answer = service.ask_with_sources(
+            question, retrieval["results"], retrieval_mode=retrieval["retrieval_mode"],
+            provider=provider, model=model, **answer_grounding_kwargs(retrieval),
+        )
+        answer.update(trace.finish(retrieval["details"], retrieved_at))
+    return retrieval, answer
 
 
 class SummaryGenerationError(RuntimeError):
@@ -1164,6 +1181,7 @@ class LocalRAGService:
             grouped.setdefault(video_language, []).append(video_id)
         return grouped
 
+    @track_translation_calls()
     def _expand_query_for_video_languages(
         self,
         question: str,
@@ -1255,6 +1273,8 @@ class LocalRAGService:
             except Exception as exc:
                 translations = {}
                 translation_error = str(exc)
+        elif any(translations.get(target) for target in target_languages):
+            record_translation_cache_hit()
 
         for target_language in target_languages:
             translated = translations.get(target_language)
@@ -3402,9 +3422,10 @@ class LocalRAGService:
             "error": None,
         }
         if reranker_mode == "cross_encoder" and candidate_rows:
-            rerank_outcome = self._get_reranker().rerank(
-                query, candidate_rows, top_n=DEFAULT_RERANK_CANDIDATES
-            )
+            with time_stage("rerank_ms"):
+                rerank_outcome = self._get_reranker().rerank(
+                    query, candidate_rows, top_n=DEFAULT_RERANK_CANDIDATES
+                )
             candidate_rows = rerank_outcome["rows"]
             reranker_details.update(
                 {
@@ -3421,9 +3442,10 @@ class LocalRAGService:
             if feedback_tuning is None
             else bool(feedback_tuning)
         )
-        reranked = self._apply_feedback_rerank(
-            query=query, rows=candidate_rows, enabled=tuning_enabled
-        )
+        with time_stage("rerank_ms", enabled=tuning_enabled and bool(candidate_rows)):
+            reranked = self._apply_feedback_rerank(
+                query=query, rows=candidate_rows, enabled=tuning_enabled
+            )
         reranked_rows = reranked["results"]
         post_feedback_count = len(reranked_rows)
 
@@ -3634,12 +3656,13 @@ class LocalRAGService:
             1,
             min(int(video_top_k), MAX_VIDEO_ROUTING_TOP_K),
         )
-        expansion = self._expand_query_for_video_languages(
-            question,
-            provider=provider,
-            model=model,
-            language=language,
-        )
+        with time_stage("route_ms"):
+            expansion = self._expand_query_for_video_languages(
+                question,
+                provider=provider,
+                model=model,
+                language=language,
+            )
         initial_route = self._route_query_variants(
             expansion,
             top_k=video_top_k,
@@ -3665,11 +3688,8 @@ class LocalRAGService:
              if variant["kind"] == "untranslated_fallback"}
             if cross_encoder else set()
         )
-        pattern = (
-            name_pattern(self.engine.library.videos)
-            if cross_encoder and evidence_options.rerank_query_mode == "strip_names"
-            else None
-        )
+        pattern = None
+        prepare_pattern = cross_encoder and evidence_options.rerank_query_mode == "strip_names"
 
         chunk_merge = (
             os.environ.get(MULTILINGUAL_CHUNK_MERGE_ENV, "").strip().lower()
@@ -3874,7 +3894,7 @@ class LocalRAGService:
 
         def run_scope(scope_ids, scope_label, route=None):
             """Retrieve inside one scope; ``route`` is the routing that chose it."""
-            nonlocal final_outcome
+            nonlocal final_outcome, pattern, prepare_pattern
             # Only shift-based pool scores compare across languages on the gap's
             # scale; z-scores are in standard deviations.
             route_scores = (
@@ -4130,16 +4150,21 @@ class LocalRAGService:
             selection_trace = None
             rerank_applied = False
             if cross_encoder:
-                selected_rows, selection_trace = select_evidence(
-                    candidate_scopes,
-                    source_ids=all_video_ids if scope_ids is None else scope_ids,
-                    options=evidence_options,
-                    k=k,
-                    reranker=self._get_evidence_reranker(evidence_options),
-                    chunk_identity=self._chunk_identity,
-                    pattern=pattern,
-                    untranslated_languages=untranslated_languages,
-                )
+                has_candidates = any(candidate_scopes)
+                with time_stage("rerank_ms", enabled=has_candidates):
+                    if has_candidates and prepare_pattern:
+                        pattern = name_pattern(self.engine.library.videos)
+                        prepare_pattern = False
+                    selected_rows, selection_trace = select_evidence(
+                        candidate_scopes,
+                        source_ids=all_video_ids if scope_ids is None else scope_ids,
+                        options=evidence_options,
+                        k=k,
+                        reranker=self._get_evidence_reranker(evidence_options),
+                        chunk_identity=self._chunk_identity,
+                        pattern=pattern,
+                        untranslated_languages=untranslated_languages,
+                    )
                 rerank_applied = selection_trace["effective_mode"] == "cross_encoder"
                 if rerank_applied:
                     retrieval = {**retrieval, "results": selected_rows}
@@ -4545,7 +4570,10 @@ class LocalRAGService:
             }
             if supports_temperature:
                 request_kwargs["temperature"] = temperature
+            usage = begin_provider_call()
             response = self.engine.client.messages.create(**request_kwargs)
+            if usage is not None:
+                usage.update(provider_usage(getattr(response, "usage", None), scoped_provider))
             text = "".join(
                 block.text
                 for block in (response.content or [])
@@ -4576,7 +4604,10 @@ class LocalRAGService:
                 request_kwargs["temperature"] = temperature
             if scoped_provider == "sakana":
                 request_kwargs["response_format"] = {"type": "json_object"}
+            usage = begin_provider_call()
             response = client.chat.completions.create(**request_kwargs)
+            if usage is not None:
+                usage.update(provider_usage(getattr(response, "usage", None), scoped_provider))
             text = ""
             finish_reason = ""
             if response.choices:
@@ -8581,14 +8612,15 @@ class LocalRAGService:
             system_prompt += "\nUse only the selected excerpts. Return insufficient_evidence if they do not answer the question. Do not infer a speaker from the video title. If speaker attribution is not explicit in the selected evidence, state that it is unknown."
 
         try:
-            llm = self._llm_text_response(
-                provider=scoped_provider,
-                system_prompt=system_prompt,
-                user_message=user_message,
-                max_tokens=max_output_tokens,
-                temperature=ASK_TEMPERATURE,
-                model=selected_model,
-            )
+            with time_stage("generate_ms"):
+                llm = self._llm_text_response(
+                    provider=scoped_provider,
+                    system_prompt=system_prompt,
+                    user_message=user_message,
+                    max_tokens=max_output_tokens,
+                    temperature=ASK_TEMPERATURE,
+                    model=selected_model,
+                )
             parsed = _extract_json_payload(llm["text"])
             if not isinstance(parsed, dict):
                 raise ValueError("Grounded answer response must be a JSON object.")
@@ -10111,6 +10143,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                 return
 
             if path in {"/v1/ask", "/v1/answer"}:
+                ask_started = time.perf_counter()
                 question = (body.get("question") or body.get("query") or "").strip()
                 if not question:
                     self._json(
@@ -10185,65 +10218,30 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                     body.get("agentic", body.get("agentic_retrieval")),
                     default=_env_flag(AGENTIC_RETRIEVAL_ENV),
                 )
-                if use_video_routing:
-                    evidence_options = EvidenceSelection.resolve(body)
-                    video_top_k = max(
-                        1,
-                        min(
-                            int(
-                                body.get(
-                                    "video_top_k",
-                                    DEFAULT_VIDEO_ROUTING_TOP_K,
-                                )
-                            ),
-                            MAX_VIDEO_ROUTING_TOP_K,
-                        ),
-                    )
-                    routed_outcome = SERVICE.retrieve_video_first(
-                        question,
-                        k=k,
-                        language=normalize_language(language) if language else None,
-                        retrieval_mode=retrieval_mode,
-                        retrieval_profile=retrieval_profile,
-                        reranker=body.get("reranker"),
-                        video_top_k=video_top_k,
-                        agentic=agentic,
-                        provider=provider,
-                        model=model_override,
-                        evidence_options=evidence_options,
-                    )
-                    retrieval = routed_outcome["retrieval"]
-                elif agentic:
-                    agentic_outcome = SERVICE.retrieve_agentic(
-                        question,
-                        k=k,
-                        language=normalize_language(language) if language else None,
-                        retrieval_mode=retrieval_mode,
-                        retrieval_profile=retrieval_profile,
-                        video_id=video_id,
-                        reranker=body.get("reranker"),
-                    )
-                    retrieval = agentic_outcome["retrieval"]
-                else:
-                    retrieval = SERVICE.retrieve(
-                        question,
-                        k=k,
-                        language=normalize_language(language) if language else None,
-                        retrieval_mode=retrieval_mode,
-                        retrieval_profile=retrieval_profile,
-                        video_id=video_id,
-                        reranker=body.get("reranker"),
-                    )
-                ask_kwargs = {
-                    "provider": provider,
-                    "retrieval_mode": retrieval["retrieval_mode"],
-                    "model": model_override,
-                }
-                ask_kwargs.update(answer_grounding_kwargs(retrieval))
-                result = SERVICE.ask_with_sources(
-                    question,
-                    retrieval["results"],
-                    **ask_kwargs,
+
+                def retrieve():
+                    options = {
+                        "k": k,
+                        "language": normalize_language(language) if language else None,
+                        "retrieval_mode": retrieval_mode,
+                        "retrieval_profile": retrieval_profile,
+                        "reranker": body.get("reranker"),
+                    }
+                    if use_video_routing:
+                        evidence_options = EvidenceSelection.resolve(body)
+                        video_top_k = int(body.get("video_top_k", DEFAULT_VIDEO_ROUTING_TOP_K))
+                        return SERVICE.retrieve_video_first(
+                            question, **options,
+                            video_top_k=max(1, min(video_top_k, MAX_VIDEO_ROUTING_TOP_K)),
+                            agentic=agentic, provider=provider, model=model_override,
+                            evidence_options=evidence_options,
+                        )["retrieval"]
+                    if agentic:
+                        return SERVICE.retrieve_agentic(question, video_id=video_id, **options)["retrieval"]
+                    return SERVICE.retrieve(question, video_id=video_id, **options)
+
+                retrieval, result = answer_retrieval(
+                    SERVICE, question, retrieve, provider=provider, model=model_override,
                 )
                 if video_id:
                     SERVICE.save_ask_history(
@@ -10265,18 +10263,18 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                             "retrieval_details": retrieval["details"],
                         }
                     )
-                self._json(
-                    {
-                        "ok": True,
-                        "question": question,
-                        "k": k,
-                        "video_id": video_id,
-                        "retrieval_mode": retrieval["retrieval_mode"],
-                        "retrieval_details": retrieval["details"],
-                        "result_count": len(retrieval["results"]),
-                        **result,
-                    }
-                )
+                response = {
+                    "ok": True,
+                    "question": question,
+                    "k": k,
+                    "video_id": video_id,
+                    "retrieval_mode": retrieval["retrieval_mode"],
+                    "retrieval_details": retrieval["details"],
+                    "result_count": len(retrieval["results"]),
+                    **result,
+                }
+                response["timings"]["total_ms"] = (time.perf_counter() - ask_started) * 1000
+                self._json(response)
                 return
 
             self._json(
