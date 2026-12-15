@@ -237,6 +237,34 @@ Unit tests and browser fixtures do not establish live ingestion or answer
 quality. For real-backend checks, see
 [ingestion verification](../local_preview/README.md#ingestion-verification).
 
+### API contract tests
+
+Run `HF_HUB_OFFLINE=1 .venv/bin/python -m pytest tests/test_api_contract.py -q`
+to check the routes in `tests/fixtures/api_contract/routes.json` plus session,
+OPTIONS and unknown-path behavior. Each route gets a synthetic library. Bodyless
+POSTs run separately. The suite checks browser rejections, status codes, nested
+keys and distinct array item shapes. Added keys warn. Removed keys and changed
+types fail. Nullable fields can allow both `null` and a concrete type.
+
+The suite requires a working transport and at least one route inventory scan.
+It scans `local_api.Handler` when present and `local_api.create_app().routes`
+when FastAPI and the factory are available, mapping `{id}` to `<id>`.
+To register FastAPI, define `create_app`, add `fastapi` to `TRANSPORTS` and
+return a `send` wrapper from `_adapter` using
+`TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000))`.
+Attach the pipeline seed as `send.seed_curation` for the summary cases.
+Allow the client's own event loop thread, keep service workers disabled, and
+clear client cookies between requests so omitted credentials stay absent.
+
+For intentional changes, edit the examples in `tests/test_api_contract.py` and run
+`.venv/bin/python scripts/update_api_contract.py`. The updater uses Python's
+default temporary directory for synthetic state. Review additions and both fixture
+diffs. Ordinary refreshes preserve nullable unions and require a distinct current
+match for each baseline array shape. If restoring nullable fields would merge
+variants or drop an observed row, the previous array contract stays. Use
+`--allow-breaking` only after reviewing removals, type or status changes, and
+any narrowing of nullable fields.
+
 ## Browser defaults
 
 Settings stores provider/model, answer language and response length defaults in
