@@ -111,15 +111,25 @@ def _handler_routes(source):
         if not method.name.startswith("do_"):
             continue
         for node in ast.walk(method):
-            if not isinstance(node, ast.If):
+            if isinstance(node, ast.Match) and ast.unparse(node.subject) == "path":
+                paths = [
+                    pattern.value.value
+                    for case in node.cases
+                    for pattern in ast.walk(case.pattern)
+                    if isinstance(pattern, ast.MatchValue)
+                    and isinstance(pattern.value, ast.Constant)
+                    and isinstance(pattern.value.value, str)
+                ]
+            elif isinstance(node, ast.If):
+                # Size checks before POST dispatch do not register routes.
+                condition = ast.unparse(node.test)
+                if "Content-Length" in condition and isinstance(node.body[0], ast.Raise):
+                    continue
+                paths = list(_paths(node.test))
+                if not paths and "/v1/" in condition:
+                    assert condition == "path.startswith('/v1/')", f"Unhandled route: {condition}"
+            else:
                 continue
-            # Size checks before POST dispatch do not register routes.
-            condition = ast.unparse(node.test)
-            if "Content-Length" in condition and isinstance(node.body[0], ast.Raise):
-                continue
-            paths = list(_paths(node.test))
-            if not paths and "/v1/" in condition:
-                assert condition == "path.startswith('/v1/')", f"Unhandled route: {condition}"
             for path in paths:
                 if path == "/v1" or path.startswith("/v1/"):
                     found.add(f"{method.name[3:]} {path}")
@@ -880,3 +890,17 @@ def test_curation_summary_contracts(expected):
     empty = cases["empty"]["keys"]
     assert empty["report"] == {}
     assert empty["latest_run"] == ["null", "object"]
+
+
+def test_handler_match_routes():
+    assert _handler_routes("""
+class Handler:
+    def do_GET(self):
+        match path:
+            case "/v1/new":
+                pass
+            case "/v1/items" | "/v10/items" | "/health":
+                pass
+            case _:
+                pass
+""") == ["GET /v1/items", "GET /v1/new"]
