@@ -260,8 +260,10 @@ For intentional changes, edit the examples in `tests/test_api_contract.py` and r
 `.venv/bin/python scripts/update_api_contract.py`. The updater uses Python's
 default temporary directory for synthetic state. Review additions and both fixture
 diffs. Ordinary refreshes preserve nullable unions and require a distinct current
-match for each baseline array shape. Use `--allow-breaking` only after reviewing
-removals, type or status changes, and any narrowing of nullable fields.
+match for each baseline array shape. If restoring nullable fields would merge
+variants or drop an observed row, the previous array contract stays. Use
+`--allow-breaking` only after reviewing removals, type or status changes, and
+any narrowing of nullable fields.
 
 ## Browser defaults
 
