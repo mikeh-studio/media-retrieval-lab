@@ -109,20 +109,10 @@ The implementation is intentionally narrow:
 - no replacement of the existing dense, lexical, feedback, or diversity stages
 - no default production flip away from RRF
 
-## Fixture Result
+## Fixture caveats
 
-The latest local fixture run selected `optimized_hybrid` as the best benchmark
-candidate, while the app default remains `baseline_rrf`.
-
-| Run | Strategy | Precision@5 | Recall@5 | MRR@10 | nDCG@10 |
-| --- | --- | ---: | ---: | ---: | ---: |
-| `dense` | retrieval | 0.2000 | 1.0000 | 0.4896 | 0.6193 |
-| `lexical` | retrieval | 0.2000 | 1.0000 | 0.9375 | 0.9539 |
-| `hybrid_baseline` | retrieval | 0.2000 | 1.0000 | 0.7917 | 0.8452 |
-| `optimized_hybrid` | retrieval | 0.2000 | 1.0000 | 1.0000 | 1.0000 |
-| `agentic` | agentic | 0.2000 | 1.0000 | 0.9375 | 0.9539 |
-
-The fixture has only 8 queries, so the runner reports small-sample mode and
+The runner compares dense, lexical, baseline hybrid, optimized hybrid, and
+agentic retrieval. On the small fixture it reports small-sample mode and
 uses absolute pass/fail checks instead of claiming stable relative percentages.
 Use a larger project-specific dataset before making production-quality
 percentage claims.
