@@ -59,8 +59,8 @@ BEHAVIOR_PROMPTS = {
 BEHAVIOR_PROMPT_VERSION = "answer_behavior_v1"
 
 
-def load_qa_gold(paths):
-    """Load approved multi-source QA labels after verifying each manifest digest."""
+def read_qa_gold(paths):
+    """Read approved labels with verified digests, before applying validation defaults."""
     gold = {}
     for path in paths:
         require_input_path(path)
@@ -80,13 +80,18 @@ def load_qa_gold(paths):
             if case_id in gold:
                 raise ContractError(f"Duplicate gold case {case_id}")
             gold[case_id] = {
-                **validate_gold_row(row),
+                **row,
                 "dataset_id": dataset_id,
                 "case_id": case_id,
             }
     if not gold:
         raise ContractError("No approved multi-source QA labels were supplied")
     return gold
+
+
+def load_qa_gold(paths):
+    """Load and validate approved multi-source QA labels for evaluation."""
+    return {key: validate_gold_row(row) for key, row in read_qa_gold(paths).items()}
 
 
 def _gold_index(gold):

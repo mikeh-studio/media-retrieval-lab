@@ -9,7 +9,9 @@ from pathlib import Path
 import time
 
 from evals.contracts import ROOT, ContractError, file_sha256, require_private
-from evals.summary.ask_dataset import LibraryRecords, freeze, load_frozen, require_ask_output
+from evals.summary.ask_dataset import (
+    LibraryRecords, check_frozen, freeze, load_frozen, require_ask_output,
+)
 from evals.summary.ask_repeats import HeldoutAudit, compare, local_ask, run_repeats
 from evals.summary.answer_quality import (
     AUDIT_SEED,
@@ -21,6 +23,7 @@ from evals.summary.answer_quality import (
     load_ask_predictions,
     load_judgments,
     load_qa_gold,
+    read_qa_gold,
     score,
 )
 from evals.summary.predictions import encode_rows, record_sha256
@@ -143,7 +146,12 @@ def _parser():
     frozen = commands.add_parser("freeze")
     frozen.add_argument("--gold", type=Path, nargs="+", required=True)
     frozen.add_argument("--library", type=Path, default=ROOT / "data" / "library")
+    frozen.add_argument("--pin", type=Path, help="Keep splits from a previous frozen Ask manifest")
     frozen.add_argument("--out", type=Path, required=True)
+
+    check = commands.add_parser("check", help="Audit frozen splits against current library families")
+    check.add_argument("--manifest", type=Path, required=True)
+    check.add_argument("--library", type=Path, required=True)
 
     comparison = commands.add_parser("compare")
     comparison.add_argument("baseline", type=Path)
@@ -374,8 +382,15 @@ def main(argv=None):
             _draft(args)
             return
         if args.command == "freeze":
-            manifest = freeze(load_qa_gold(args.gold), args.library, args.out)
-            print(json.dumps({key: manifest[key] for key in ("dataset_sha256", "balance")}, indent=2))
+            manifest = freeze(read_qa_gold(args.gold), args.library, args.out, pinned=args.pin)
+            keys = ("dataset_sha256", "balance", "pinned_from", "legacy_adopted")
+            print(json.dumps({key: manifest[key] for key in keys if key in manifest}, indent=2))
+            return
+        if args.command == "check":
+            result = check_frozen(args.manifest, args.library)
+            print(json.dumps(result, indent=2, ensure_ascii=False))
+            if result["bridges"]:
+                parser.exit(1)
             return
         if args.command == "compare":
             if args.samples < 1:

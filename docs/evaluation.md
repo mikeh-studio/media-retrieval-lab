@@ -267,6 +267,45 @@ prediction and gold hashes, the prompt version and the exact judge input, so
 `report` rejects stale judgments. `report` without `--judgments` gives only the
 rates that need no judge.
 
+For every expected behavior, Ask freezes and `check` link questions through
+their declared `source_family`, the evidence in `gold_spans`, and sources
+reviewed for absence in `checked_source_ids`. Links are transitive and use
+source IDs plus show and channel names and IDs. A held-out question remains unseen when its
+source appears only as a distractor in a dev question's drafting or Ask scope
+(`selected_source_ids`). If a question has no gold spans or checked sources,
+declare its `source_family`. **Unpinned splits may change** under these rules.
+
+When adding Ask questions, run `evals.summary.answer_runner freeze` with
+`--pin previous.frozen.json`, all original and new `--gold` files, and a fresh
+`--out` path. Existing cases keep their splits. New questions inherit the split
+of any connected pinned family, and independent families are assigned to bring
+the overall dev share as close to three fifths as possible. Renaming a channel
+or show in the library keeps both the frozen and current names as family aliases.
+Any link between pinned dev and heldout families stops the freeze, as does a
+missing case or an edit to its question or gold, including the declared
+`source_family`. Each case's `reviewed_sha256` covers the original declaration
+before aliases are added.
+The manifest records the previous dataset hash in `pinned_from` and counts
+`pinned` and `new` cases under each split in `balance`.
+
+For a legacy manifest without review hashes, `--pin` verifies `dataset_sha256`
+over the original `cases` array. It rejects any added, removed or changed field
+by case ID and field name, including changes to list order. Only `split` and
+`reviewed_sha256` are excluded. The recorded `source_family` is the declaration
+for this comparison. Both legacy adoption and review hashes apply the same
+validation defaults for omitted `answerable` and, for `abstain`, empty
+`required_facts` and `gold_spans`. The new manifest marks this adoption with
+`legacy_adopted: true` and includes review hashes for future freezes.
+
+Run `.venv/bin/python -m evals.summary.answer_runner check --manifest previous.frozen.json --library LIBRARY_DIR`
+to audit either format under current linking rules. Every cited or checked
+source must be present in the library. The `library.json` object must list
+distinct source IDs in `videos`. Missing sources invalidate the audit.
+The command writes its JSON report to stdout and errors to stderr.
+The JSON lists each cross-split component, its case IDs and splits, and shared
+names, aliases, source IDs, show IDs or channel IDs. Exit status is 0 for clean splits,
+1 for bridges and 2 for invalid inputs.
+
 | Metric | Meaning |
 | --- | --- |
 | `required_fact_recall` | Required facts conveyed, pooled over answerable questions, whatever the status |
