@@ -125,10 +125,14 @@ def preserve_nullable(before, after):
         return after
     if "[]" in before:
         old, new = before["[]"], after["[]"]
+        if not old:
+            return after
         comparisons = [[changes(a, b, "[]") for b in new] for a in old]
         matched = _match_items(comparisons)
-        items = [preserve_nullable(old[matched[i]], item) if i in matched else item
-                 for i, item in enumerate(new)]
-        return _array_shape(items)
+        # Unmatched observations are already covered, not additional requirements.
+        refreshed = _array_shape(preserve_nullable(old[j], new[i]) for i, j in matched.items())
+        if len(refreshed["[]"]) != len(old) or changes(refreshed, after, "[]")[0]:
+            return before
+        return refreshed
     return {key: preserve_nullable(before[key], value) if key in before else value
             for key, value in after.items()}

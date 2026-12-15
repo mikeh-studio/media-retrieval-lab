@@ -862,6 +862,32 @@ def test_refresh_keeps_nullable_items_distinct():
     assert refreshed == baseline
 
 
+def test_refresh_preserves_distinct_variants_after_restoring_unions():
+    baseline = shape([{"id": 1, "window": None}, {"title": "x", "window": None}])
+    rows = [{"id": 1, "title": "x", "window": {key: 1}} for key in ("start", "end")]
+    current = shape(rows)
+    assert not changes(baseline, current, "rows")[0]
+    refreshed = preserve_nullable(baseline, current)
+    assert refreshed == baseline
+    assert changes(refreshed, shape(rows[:1]), "rows")[0] == ["rows[] lost a distinct item shape"]
+
+
+def test_refresh_does_not_require_populated_nullable_object():
+    empty = {"window": None}
+    populated = {"window": {"start": 1}}
+    baseline = shape([empty])
+    refreshed = preserve_nullable(baseline, shape([empty, populated]))
+    assert refreshed == baseline
+    assert changes(refreshed, shape([populated]), "rows") == ([], [])
+
+
+def test_refresh_keeps_coverage_of_unmatched_rows():
+    baseline = shape([{"window": None}])
+    current = shape([{"window": None, "id": 1}, {"window": {"start": 1}, "title": "x"}])
+    assert preserve_nullable(baseline, current) == baseline
+    assert preserve_nullable(shape([]), current) == current
+
+
 def test_update_preserves_nullable_contracts(tmp_path):
     from scripts.update_api_contract import update
 

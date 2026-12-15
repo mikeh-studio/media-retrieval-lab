@@ -639,6 +639,9 @@ eligibility, and a quality report. It calls no external services.
 The [API contract tests](configuration.md#api-contract-tests) check
 `GET /v1/evidence-curation/summary` before and after a synthetic pipeline run,
 including the report timestamp and latest run ID.
+Ordinary fixture refreshes keep one match per existing array variant. If
+restoring nullable fields merges variants or excludes an observed row, the
+previous array contract stays in place.
 
 ```bash
 python pipelines/curate_evidence.py \
