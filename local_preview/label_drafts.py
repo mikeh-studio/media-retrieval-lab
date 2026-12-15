@@ -874,6 +874,7 @@ class LabelDraftService:
                 items.append(item)
                 continue
             earliest = {**known[1], "carried_from": known[2]}
+            earliest.pop("note", None)
             if own is not None:
                 own_grade = own.get("post_reveal_grade", own["grade"])
                 if own_grade != earliest.get("post_reveal_grade", earliest["grade"]):
@@ -881,7 +882,7 @@ class LabelDraftService:
                         revised=True, post_reveal_grade=own_grade,
                         post_reveal_at=own.get("post_reveal_at") or own.get("graded_at"),
                     )
-                if own.get("note") and "note" not in earliest:
+                if "note" in own:
                     earliest["note"] = own["note"]
             items.append({**item, "review": earliest})
         return {**draft, "items": items}

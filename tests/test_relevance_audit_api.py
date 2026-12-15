@@ -398,6 +398,32 @@ def test_duplicate_passage_keeps_first_blind_grade(api, batch):
     assert api.finalize(draft_id)["owner_grade_counts"] == {"0": 2, "1": 0, "2": 0}
 
 
+@pytest.mark.parametrize("batch", [False, True])
+def test_duplicate_passage_keeps_notes_per_item(api, batch):
+    row = fixture_rows()[0]
+    draft = api.import_retrieval_relevance_audit([
+        row, {**row, "item_id": "copy"}, {**row, "item_id": "unannotated"},
+    ])
+    draft_id = draft["draft_id"]
+    first = {"id": "item_1", "grade": 1, "note": "first note"}
+    second = {"id": "item_2", "grade": 2, "note": "second note"}
+    if batch:
+        saved = api.save_review(draft_id, [first, second])
+    else:
+        revealed = api.save_review(draft_id, [first])
+        assert "note" not in revealed["items"][1]["review"]
+        saved = api.save_review(draft_id, [second])
+
+    expected = ["first note", "second note", None]
+    assert [item["review"].get("note") for item in saved["items"]] == expected
+    api.save_review(draft_id, [{"id": "item_2", "grade": 2}])
+    api.finalize(draft_id)
+    data_path, _ = api._dataset_paths(draft)
+    rows = [json.loads(line) for line in data_path.read_bytes().splitlines()]
+    assert [r["owner_grade"] for r in rows] == [1, 1, 1]
+    assert [r.get("review_note") for r in rows] == expected
+
+
 def test_preimported_model_grade_conflict_blocks_carryover(api):
     row = fixture_rows()[0]
     first, second = [

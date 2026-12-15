@@ -188,8 +188,9 @@ judgment, grade a stratified sample blind.
    `sample.jsonl`, and grade each item 0, 1 or 2 (keys `0`, `1`, `2`), with an
    optional note. The model grade, the `flagged` field and the stratum are
    withheld until you grade the query and passage. Matching copies share the
-   first blind grade within and across drafts, including in one batch. A
-   conflicting model grade blocks carryover and finalization.
+   first blind grade within and across drafts, including in one batch. Notes
+   stay with each item. Omitting a note preserves that item's existing note.
+   A conflicting model grade blocks carryover and finalization.
    After the reveal you may still change your grade,
    but the change is stored as `post_reveal_grade` and the report counts it only
    as `revised_after_reveal`. Finalize when every item is graded.
