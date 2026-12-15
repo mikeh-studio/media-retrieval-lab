@@ -93,10 +93,10 @@ miss required context; this is an unjudged workflow example, not measured accura
 
 ## Evaluation
 
-We evaluate against owner-reviewed gold labels on local transcripts kept out of
-the repository and reserve a sealed held-out split for Ask questions.
-We set regression floors at least twice the run-to-run spread below baseline
-and publish LLM judge scores only after the owner audits a sample.
+Quality is measured against owner-reviewed gold labels on local transcripts
+that stay out of the repository, with a sealed held-out split for Ask questions.
+Regression floors sit at least twice the run-to-run spread below the baseline,
+and LLM judge scores are published only after the owner audits a sample.
 
 | Area | Result |
 | --- | --- |

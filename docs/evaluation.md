@@ -79,9 +79,6 @@ hidden from the router.
 
 ## Label in Search
 
-For a blind audit of retrieval labels, grade passages against the question
-before looking at system rankings or prior grades.
-
 Search compares Run A and Run B on one query. Mark each result **Relevant** or
 **Not relevant**; the label is saved for that query and chunk, appears in both
 columns, and updates the per-query Precision@K and nDCG@K for both runs. Both
@@ -398,8 +395,8 @@ names, aliases, source IDs, show IDs or channel IDs. Exit status is 0 for clean 
 The report breaks the rates down by status and language. `insufficient_evidence`
 responses can still carry a cited partial answer, so their claims and facts are
 scored too. A label is answerable unless it sets `"answerable": false`. The
-current labels are all answerable, so `correct_abstention_rate` is unavailable
-until unanswerable questions are reviewed. `report` writes
+frozen Ask set includes unanswerable and false-premise questions;
+unanswerable questions report `correct_abstention_rate`. `report` writes
 `judge_audit_sample.jsonl` with 20 fact and claim decisions (seed 42). Publish
 judged rates only after the owner agrees with at least 0.85 of them.
 
@@ -575,4 +572,3 @@ Inspect the output under **Settings → Data quality** (`http://127.0.0.1:8000/e
 
 - Labels come from a single reviewer; inter-rater agreement and adjudication UI
   are not implemented.
-- No unanswerable questions are labeled, so correct abstention is not measured.
