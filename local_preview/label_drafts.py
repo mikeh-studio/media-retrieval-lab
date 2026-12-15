@@ -19,6 +19,8 @@ from local_preview.codex_runner import CodexRunnerError
 from evals.summary.predictions import record_sha256
 from local_preview import audio_labels, cross_source_labels
 from local_preview.digest import DigestNotFound, REVIEW_RELATIONS
+from evals import label_agreement
+from evals.contracts import ContractError
 from local_preview.judge_audit import validate_sample
 from local_preview.local_files import json_bytes as _json_bytes, write_atomic as _write_atomic
 from local_preview.section_rule import NO_SECTION_TARGET, SECTION_RULE
@@ -31,6 +33,14 @@ from multilingual.source_model import canonical_url, playback_target
 MAX_CONTEXT_CHARS = 150_000
 MAX_LABEL_TEXT = 4_000
 DECISIONS = ("approved", "edited", "rejected")
+RELEVANCE_AUDIT = "retrieval_relevance_audit"
+
+
+def _content_key(judgment):
+    """Identity of a passage to grade: its query and chunk text, whatever its item_id."""
+    return hashlib.sha256(
+        json.dumps([judgment["query"], judgment["chunk_text"]], ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
 
 
 class LabelDraftError(RuntimeError):
@@ -358,6 +368,9 @@ class LabelDraftService:
         ] + [{
             "task": "judge_audit", "title": "Judge audit", "input": "judge_audit_sample",
             "min_sources": 0, "max_sources": 0,
+        }, {
+            "task": RELEVANCE_AUDIT, "title": "Retrieval relevance audit",
+            "input": "retrieval_relevance_audit_sample", "min_sources": 0, "max_sources": 0,
         }]
 
     def _source(self, source_id, *, audio_language=None, include_language=False):
@@ -707,6 +720,187 @@ class LabelDraftService:
             _write_atomic(self._draft_path(draft_id), _json_bytes(draft))
             return self._with_status(draft)
 
+    def import_retrieval_relevance_audit(self, rows=None, jsonl=None):
+        """Import an audit sample; model grades stay hidden until the owner grades.
+
+        The draft identity is the hash of the canonical parsed rows, so the same rows
+        in a different key order or spacing resume the same draft. ``jsonl`` is the
+        file text; its own hash is stored for provenance only. The text is limited to
+        10 MB (UTF-8 bytes) after decoding.
+        """
+        file_hash = None
+        try:
+            if jsonl is not None:
+                if not isinstance(jsonl, str):
+                    raise ContractError("jsonl must be text")
+                if len(jsonl.encode("utf-8")) > label_agreement.MAX_SAMPLE_BYTES:
+                    raise ContractError("Audit sample exceeds the 10 MB limit.")
+                file_hash = label_agreement.file_sha256(jsonl)
+                rows = label_agreement.parse_jsonl(jsonl)
+            elif len(json.dumps(rows, ensure_ascii=False).encode("utf-8")) > label_agreement.MAX_SAMPLE_BYTES:
+                raise ContractError("Audit sample exceeds the 10 MB limit.")
+            sample_hash = label_agreement.sample_sha256(rows)
+            rows = label_agreement.validate_rows(rows)
+        except (ContractError, TypeError) as exc:
+            raise LabelDraftError("INVALID_AUDIT_SAMPLE", str(exc)) from exc
+        rows = [label_agreement.strip_reserved(row) for row in rows]
+        draft_id = f"draft_{sample_hash[:32]}"
+        now = self.clock()
+        languages = {row["language"] for row in rows}
+        draft = {
+            "version": 1,
+            "draft_id": draft_id,
+            "task": RELEVANCE_AUDIT,
+            "language": next(iter(languages)) if len(languages) == 1 else "mixed",
+            "created_at": now,
+            "updated_at": now,
+            "sources": [],
+            "notes": "",
+            "label_provenance": {
+                "audit_sample_sha256": sample_hash, "blind_review": True,
+                **({"audit_file_sha256": file_hash} if file_hash else {}),
+            },
+            "items": [
+                {"id": f"item_{index}", "source_id": "", "review": None, "judgment": row}
+                for index, row in enumerate(rows, start=1)
+            ],
+        }
+        # One lock spans the ledger read and the draft write, so concurrent imports
+        # and grades cannot interleave.
+        with self._lock:
+            if self._draft_path(draft_id).exists():
+                return self._blind(self._with_status(self._load_draft(draft_id)))
+            ledger = self._graded_ledger()
+            for row in rows:
+                key = _content_key(row)
+                known = ledger["by_content"].get(key)
+                if known is None and row["item_id"] in ledger["by_id"]:
+                    raise LabelDraftError(
+                        "AUDIT_ITEM_CHANGED",
+                        f"Item {row['item_id']} was already graded on a different query or "
+                        "passage; import it with the content it was graded on.",
+                        409,
+                    )
+            revealed = self._overlay_ledger(draft, ledger)
+            _write_atomic(self._draft_path(draft_id), _json_bytes(draft))
+            return self._blind(self._with_status(revealed))
+
+    def _relevance_review(self, previous, grade, has_note, note, seq=None):
+        """Next review state. The first blind ``grade`` is write-once.
+
+        Nothing below assigns ``grade`` on an existing review: a same-grade resubmit
+        only touches the note, and a different grade only sets the post-reveal fields.
+        """
+        text = (note or "").strip() if has_note else None
+        if previous is None:
+            return {
+                "decision": "graded", "grade": grade,
+                "graded_at": self.clock(), "graded_seq": seq,
+                **({"note": text} if text else {}),
+            }
+        review = dict(previous)
+        if has_note:
+            review.pop("note", None)
+            if text:
+                review["note"] = text
+        if grade != review.get("post_reveal_grade", review["grade"]):
+            review["revised"] = True
+            review["post_reveal_grade"] = grade
+            review["post_reveal_at"] = self.clock()
+        return review
+
+    def _graded_ledger(self):
+        """The earliest blind grade of each item across all relevance-audit drafts.
+
+        Entries are ``(judgment, review, draft_id)``, keyed by content (query and
+        passage) and by item_id. Order is ``graded_seq`` (a global counter stored on
+        each review); carried-over reviews are skipped so the origin always wins.
+        """
+        found = []
+        max_seq = 0
+        for path in self.draft_dir.glob("draft_*.json"):
+            try:
+                draft = json.loads(path.read_bytes())
+            except (OSError, ValueError):
+                continue
+            if draft.get("task") != RELEVANCE_AUDIT:
+                continue
+            for item in draft["items"]:
+                review = item.get("review")
+                if review is None or "carried_from" in review:
+                    continue
+                seq = review.get("graded_seq") or 0
+                max_seq = max(max_seq, seq)
+                found.append((
+                    seq, review.get("graded_at") or draft["created_at"], draft["draft_id"],
+                    item["judgment"], review,
+                ))
+        by_content, by_id = {}, {}
+        for _, _, draft_id, judgment, review in sorted(found, key=lambda entry: entry[:3]):
+            entry = (judgment, review, draft_id)
+            by_content.setdefault(_content_key(judgment), entry)
+            by_id.setdefault(judgment["item_id"], entry)
+        return {"by_content": by_content, "by_id": by_id, "max_seq": max_seq}
+
+    def _overlay_ledger(self, draft, ledger=None, *, listing=False):
+        """Carry the first grade across matching passages within and between drafts.
+
+        The earliest blind grade wins everywhere. A review made later in this draft
+        for the same content survives only as a post-reveal change.
+        """
+        if draft.get("task") != RELEVANCE_AUDIT:
+            return draft
+        ledger = ledger or self._graded_ledger()
+        items = []
+        for item in draft["items"]:
+            known = ledger["by_content"].get(_content_key(item["judgment"]))
+            own = item["review"]
+            if known is not None and known[0]["model_grade"] != item["judgment"]["model_grade"]:
+                if listing:
+                    # A blocked draft must not prevent listing the others.
+                    items.append(item)
+                    continue
+                raise LabelDraftError(
+                    "AUDIT_ITEM_CHANGED",
+                    f"Item {item['judgment']['item_id']} was already graded with a different "
+                    "model_grade; import it with the model grade it was graded under.",
+                    409,
+                )
+            if known is None or (
+                known[2] == draft["draft_id"] and known[0]["item_id"] == item["judgment"]["item_id"]
+            ) or (
+                own is not None and own.get("carried_from") == known[2]
+            ):
+                items.append(item)
+                continue
+            earliest = {**known[1], "carried_from": known[2]}
+            earliest.pop("note", None)
+            if own is not None:
+                own_grade = own.get("post_reveal_grade", own["grade"])
+                if own_grade != earliest.get("post_reveal_grade", earliest["grade"]):
+                    earliest.update(
+                        revised=True, post_reveal_grade=own_grade,
+                        post_reveal_at=own.get("post_reveal_at") or own.get("graded_at"),
+                    )
+                if "note" in own:
+                    earliest["note"] = own["note"]
+            items.append({**item, "review": earliest})
+        return {**draft, "items": items}
+
+    @staticmethod
+    def _blind(draft):
+        """Hide model judgments of relevance-audit items the owner has not graded."""
+        if draft.get("task") != RELEVANCE_AUDIT:
+            return draft
+        return {
+            **draft,
+            "items": [
+                item if item["review"] is not None
+                else {**item, "judgment": label_agreement.blind_view(item["judgment"])}
+                for item in draft["items"]
+            ],
+        }
+
     def _audit_source(self, source_id):
         """Title and playback for a library source; the audit works without them."""
         source = self.source_getter(source_id)
@@ -723,13 +917,17 @@ class LabelDraftService:
             raise LabelDraftError("DRAFT_NOT_FOUND", "Label draft was not found.", 404)
         return self.draft_dir / f"{draft_id}.json"
 
-    def _load_draft(self, draft_id):
+    def _load_draft(self, draft_id, *, listing_ledger=None):
         try:
             draft = json.loads(self._draft_path(draft_id).read_bytes())
         except FileNotFoundError as exc:
             raise LabelDraftError(
                 "DRAFT_NOT_FOUND", "Label draft was not found.", 404
             ) from exc
+        if draft.get("task") == RELEVANCE_AUDIT:
+            draft = self._overlay_ledger(
+                draft, listing_ledger, listing=listing_ledger is not None
+            )
         if draft.get("task") == "judge_audit":
             # Sources indexed after the import (or drafts saved before titles and
             # playback were resolved) pick up library metadata when reopened.
@@ -763,13 +961,14 @@ class LabelDraftService:
 
     def get_draft(self, draft_id):
         with self._lock:
-            return self._with_status(self._load_draft(draft_id))
+            return self._blind(self._with_status(self._load_draft(draft_id)))
 
     def list_drafts(self):
         with self._lock:
             rows = []
+            ledger = self._graded_ledger()
             for path in self.draft_dir.glob("draft_*.json"):
-                draft = self._with_status(self._load_draft(path.stem))
+                draft = self._with_status(self._load_draft(path.stem, listing_ledger=ledger))
                 rows.append(
                     {
                         **{
@@ -801,6 +1000,8 @@ class LabelDraftService:
             raise LabelDraftError(
                 "ITEM_NOT_FOUND", "Label draft item was not found.", 404
             )
+        if draft["task"] == RELEVANCE_AUDIT:
+            return {"item_id": item_id, "source_id": "", "lines": []}
         if draft["task"] == "judge_audit":
             judgment = item["judgment"]
             return {
@@ -897,6 +1098,10 @@ class LabelDraftService:
             items = {item["id"]: item for item in draft["items"]}
             sources = {source["source_id"]: source for source in draft["sources"]}
             audit = draft["task"] == "judge_audit"
+            relevance = draft["task"] == RELEVANCE_AUDIT
+            if relevance:
+                ledger = self._graded_ledger()
+                next_seq = ledger["max_seq"] + 1
             seen = set()
             for row in decisions:
                 item_id = row.get("id") if isinstance(row, dict) else None
@@ -910,6 +1115,26 @@ class LabelDraftService:
                         "Each decision must identify a distinct draft item.",
                     )
                 seen.add(item_id)
+                if relevance:
+                    grade = row.get("grade")
+                    if type(grade) is not int or grade not in label_agreement.GRADES:
+                        raise LabelDraftError("INVALID_REVIEW", "Grade must be 0, 1, or 2.")
+                    note = row.get("note")
+                    if note is not None and (not isinstance(note, str) or len(note) > MAX_LABEL_TEXT):
+                        raise LabelDraftError(
+                            "INVALID_REVIEW", "A note may contain up to 4000 characters."
+                        )
+                    review = self._relevance_review(
+                        items[item_id]["review"], grade, "note" in row, note, next_seq,
+                    )
+                    if items[item_id]["review"] is None:
+                        judgment = items[item_id]["judgment"]
+                        ledger["by_content"].setdefault(
+                            _content_key(judgment), (judgment, review, draft_id)
+                        )
+                        next_seq += 1
+                    items[item_id]["review"] = review
+                    continue
                 decision = row.get("decision")
                 if decision not in DECISIONS:
                     raise LabelDraftError(
@@ -940,6 +1165,8 @@ class LabelDraftService:
                         "INVALID_REVIEW", "Use the edited decision to submit edits."
                     )
                 item["review"] = review
+            if relevance:
+                draft = self._overlay_ledger(draft, ledger)
             draft["updated_at"] = self.clock()
             stored = {
                 key: value
@@ -947,7 +1174,7 @@ class LabelDraftService:
                 if key not in {"status", "dataset_id"}
             }
             _write_atomic(self._draft_path(draft_id), _json_bytes(stored))
-            return draft
+            return self._blind(draft)
 
     def finalize(self, draft_id):
         """Publish accepted items, with the manifest as the atomic commit marker."""
@@ -960,6 +1187,8 @@ class LabelDraftService:
                 raise LabelDraftError(
                     "REVIEW_INCOMPLETE", "Decide every item before finalizing.", 409
                 )
+            if draft["task"] == RELEVANCE_AUDIT:
+                return self._finalize_relevance(draft, data_path, manifest_path)
             audit = draft["task"] == "judge_audit"
             novelty = draft["task"] == "digest_novelty"
             multi_source = not audit and TASKS[draft["task"]].min_sources > 1
@@ -1031,11 +1260,47 @@ class LabelDraftService:
             _write_atomic(manifest_path, encoded_manifest)
             return manifest
 
+    def _finalize_relevance(self, draft, data_path, manifest_path):
+        """Write owner grades next to the model grades they were blind to."""
+        counts = dict.fromkeys(map(str, label_agreement.GRADES), 0)
+        rows = []
+        for item in draft["items"]:
+            review = item["review"]
+            counts[str(review["grade"])] += 1
+            rows.append({
+                **label_agreement.strip_reserved(item["judgment"]),
+                "owner_grade": review["grade"],
+                **({"review_note": review["note"]} if "note" in review else {}),
+                **({"revised": True, "post_reveal_grade": review["post_reveal_grade"],
+                    "post_reveal_at": review["post_reveal_at"]} if review.get("revised") else {}),
+                "review_decision": review["decision"],
+                "task": draft["task"],
+                "label_provenance": draft["label_provenance"],
+            })
+        content = b"".join(_json_bytes(row) for row in rows)
+        manifest = {
+            "version": 1,
+            "dataset_id": data_path.stem,
+            "draft_id": draft["draft_id"],
+            "task": draft["task"],
+            "language": draft["language"],
+            "created_at": self.clock(),
+            "row_count": len(rows),
+            "sha256": _sha256(content),
+            "source_fingerprints": {},
+            "owner_grade_counts": counts,
+            "label_provenance": draft["label_provenance"],
+        }
+        encoded_manifest = _json_bytes(manifest)
+        _write_atomic(data_path, content)
+        _write_atomic(manifest_path, encoded_manifest)
+        return manifest
+
     def list_datasets(self):
         with self._lock:
             manifests = [
                 json.loads(path.read_bytes())
-                for task in (*TASKS, "judge_audit")
+                for task in (*TASKS, "judge_audit", RELEVANCE_AUDIT)
                 for path in (self.labels_dir / task).glob("dataset_*.manifest.json")
             ]
         return sorted(manifests, key=lambda row: row["created_at"], reverse=True)

@@ -527,6 +527,9 @@ def answer_retrieval(service, question, retrieve, *, provider, model):
     return retrieval, answer
 
 
+RELEVANCE_AUDIT_TRANSPORT_LIMIT = 64_000_000
+
+
 class SummaryGenerationError(RuntimeError):
     """Raised when transcript summarization repeatedly fails to produce valid output."""
 
@@ -9582,6 +9585,10 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
         try:
             if path in {"/v1/evaluation/reports", "/v1/labels/judge-audits"} and int(self.headers.get("Content-Length", "0") or "0") > 10_000_000:
                 raise ValueError("Report exceeds the 10 MB limit")
+            # The 10 MB sample limit applies to the decoded text; JSON escaping can
+            # expand it up to about 6x, so the request body gets a larger transport cap.
+            if path == "/v1/labels/retrieval-relevance-audits" and int(self.headers.get("Content-Length", "0") or "0") > RELEVANCE_AUDIT_TRANSPORT_LIMIT:
+                raise ValueError("Audit sample request is too large")
             if path.startswith("/v1/evidence/") and int(self.headers.get("Content-Length", "0") or "0") > 2_500_000:
                 raise ValueError("Evidence request is too large")
             body = self._read_json_body()
@@ -9684,6 +9691,13 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                 self._label_json(
                     "draft", SERVICE._label_draft_service().import_judge_audit,
                     body.get("judgments"), status=201,
+                )
+                return
+
+            if path == "/v1/labels/retrieval-relevance-audits":
+                self._label_json(
+                    "draft", SERVICE._label_draft_service().import_retrieval_relevance_audit,
+                    body.get("rows"), body.get("jsonl"), status=201,
                 )
                 return
 

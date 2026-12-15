@@ -214,6 +214,59 @@ test("imports a judge audit and records a disagreement with a note", async ({ pa
   ]);
 });
 
+test("hides the model grade until the owner grades a relevance audit item", async ({ page }) => {
+  const reviews: unknown[] = [];
+  const row = { item_id: "syn-1", query: "Where is the gate?", language: "en", chunk_text: "The gate is by the barn." };
+  const draft = {
+    draft_id: draftId, task: "retrieval_relevance_audit", language: "en", status: "pending_review",
+    sources: [], items: [{
+      id: "item_1", source_id: "", judgment: row as Record<string, unknown>,
+      review: null as null | { decision: string; grade: number },
+    }],
+  };
+  await page.route("**/v1/videos", (route) => route.fulfill({ json: { videos: [] } }));
+  await page.route("**/v1/labels/**", (route) => {
+    switch (new URL(route.request().url()).pathname) {
+      case "/v1/labels/tasks":
+        return route.fulfill({ json: { tasks: [{
+          task: "retrieval_relevance_audit", title: "Retrieval relevance audit",
+          input: "retrieval_relevance_audit_sample",
+        }] } });
+      case "/v1/labels/retrieval-relevance-audits":
+        // The raw file text is sent, so values such as 1.0 are not re-serialized.
+        expect(route.request().postDataJSON().jsonl).toContain('"confidence": 1.0');
+        return route.fulfill({ status: 201, json: { draft } });
+      case "/v1/labels/drafts":
+        return route.fulfill({ json: { drafts: [] } });
+      case draftPath:
+        return route.fulfill({ json: { draft } });
+      case `${draftPath}/review`: {
+        const { decisions: [decision] } = route.request().postDataJSON();
+        reviews.push(decision);
+        draft.items[0].review = { decision: "graded", grade: decision.grade };
+        draft.items[0].judgment = { ...row, model_grade: 1 };
+        return route.fulfill({ json: { draft } });
+      }
+      default:
+        return route.fulfill({ status: 404, json: { error: { message: "Unexpected mock request" } } });
+    }
+  });
+  await page.goto("/labels.html");
+  await page.getByLabel("Relevance audit sample").setInputFiles({
+    name: "sample.jsonl", mimeType: "application/x-ndjson",
+    buffer: Buffer.from(JSON.stringify({ ...row, model_grade: 1 }).replace(/}$/, ', "confidence": 1.0}') + "\n"),
+  });
+  await page.getByRole("button", { name: "Import audit sample" }).click();
+  await expect(page.getByText("Query: Where is the gate?")).toBeVisible();
+  await expect(page.getByText(/Model grade/)).toBeHidden();
+  await page.getByLabel("Optional note").fill("Names the place.");
+  await page.getByRole("button", { name: "2 · Sufficient" }).click();
+  await expect(page.getByText("Your blind grade 2")).toBeVisible();
+  await expect(page.getByText(/will not change the blind score/)).toBeVisible();
+  await expect(page.getByText("Model grade 1")).toBeVisible();
+  expect(reviews).toEqual([{ id: "item_1", grade: 2, note: "Names the place." }]);
+});
+
 test("opens retained podcast audio at the label onset and omits legacy enclosure links", async ({ page }) => {
   const enclosure = "https://radio.example/boat.mp3";
   const mediaPath = "/v1/sources/pod_0123456789abcdef/media";

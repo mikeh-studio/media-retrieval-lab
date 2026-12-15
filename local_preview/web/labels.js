@@ -22,6 +22,7 @@ const draftPath = (id) => `${apiRoot}/drafts/${encodeURIComponent(id)}`;
 const currentItem = () => state.draft?.items[state.index];
 const effectiveItem = (item) => ({ ...item, ...item.review?.edits });
 const isAudit = () => state.draft?.task === "judge_audit";
+const isRelevance = () => state.draft?.task === "retrieval_relevance_audit";
 const isSections = () => state.draft?.task === "sections";
 const isMultiSourceQA = () => state.draft?.task === "multi_source_qa";
 const isCollectionThemes = () => state.draft?.task === "collection_themes";
@@ -77,7 +78,9 @@ function timestampUrl(source, onset) {
 function populateDrafts(selected) {
   $("drafts").replaceChildren(new Option("Choose a draft", ""));
   for (const draft of state.drafts) {
-    const title = draft.sources.map((source) => source.title).join(", ");
+    const title = draft.task === "retrieval_relevance_audit"
+      ? `Relevance audit ${draft.draft_id.slice(6, 12)} (${draft.item_count} items)`
+      : draft.sources.map((source) => source.title).join(", ");
     const status = draft.status === "finalized" ? "finalized" : `${draft.decided_count}/${draft.item_count} decided`;
     $("drafts").add(new Option(`${title} · ${draft.language} · ${status}`, draft.draft_id));
   }
@@ -165,19 +168,24 @@ function updateControls() {
   const final = draft.status === "finalized";
   const audit = isAudit();
   const decided = draft.items.filter((item) => item.review).length;
-  const accepted = audit || isNovelty() || draft.items.some((item) => item.review && item.review.decision !== "rejected");
+  const accepted = audit || isNovelty() || isRelevance() || draft.items.some((item) => item.review && item.review.decision !== "rejected");
   const editing = !$("editForm").hidden;
   $("progress").textContent = `${decided} of ${draft.items.length} decided`;
   $("previous").disabled = saving || editing || index === 0;
   $("next").disabled = saving || editing || index === draft.items.length - 1;
-  $("decisionActions").hidden = final || editing;
+  $("decisionActions").hidden = final || editing || isRelevance();
+  $("relevanceActions").hidden = final || !isRelevance();
+  $("relevanceNote").disabled = saving || final;
   $("auditNote").disabled = saving || final;
+  for (const id of ["grade0", "grade1", "grade2"]) $(id).disabled = saving;
   for (const id of ["approve", "edit", "reject", "saveEdit", "cancelEdit"]) $(id).disabled = saving;
   $("drafts").disabled = saving;
   $("finalize").hidden = final;
   $("finalize").disabled = saving || editing || decided !== draft.items.length || !accepted;
   $("finalizeStatus").textContent = final
-    ? audit
+    ? isRelevance()
+      ? `Dataset saved as ${draft.dataset_id}. Run the agreement report from the command line.`
+    : audit
       ? `Owner agreement ${(draft.agreement_rate * 100).toFixed(1)}%`
       : `Dataset saved as ${draft.dataset_id}`
     : !accepted && decided === draft.items.length
@@ -270,9 +278,36 @@ function renderReviewAudio(source, label) {
   play(local || remote, !local);
 }
 
+function renderRelevanceItem() {
+  const { draft, index } = state;
+  const item = currentItem();
+  const row = item.judgment;
+  $("review").hidden = false;
+  $("editForm").hidden = true;
+  $("itemHeading").textContent = `Item ${index + 1} of ${draft.items.length}`;
+  const review = item.review;
+  $("decisionStatus").textContent = review ? `Your blind grade ${review.grade}${review.revised ? ` (changed to ${review.post_reveal_grade} after reveal; not scored)` : ""}` : "Pending";
+  $("itemText").textContent = `Query: ${row.query}`;
+  $("itemTiming").textContent = `Passage (${row.language}${row.language_direction ? ` · ${row.language_direction}` : ""}): ${row.chunk_text}`;
+  // The model grade is only present in the payload once this item has been graded.
+  $("relevanceModel").textContent = review && row.model_grade !== undefined ? `Model grade ${row.model_grade}` : "";
+  $("relevanceModel").hidden = !$("relevanceModel").textContent;
+  $("relevanceNoteField").hidden = false;
+  $("relevanceNote").value = review?.note ?? "";
+  for (const id of ["rationale", "auditGoldPoints", "crossSourceDetails", "priorEvidence", "auditNoteField",
+    "timestamp", "reviewKeys", "noveltyKeys", "contextSection", "reviewAudio", "audioNote"]) $(id).hidden = true;
+  $("relevanceKeys").hidden = false;
+  $("notes").hidden = true;
+  ++state.contextRequest;
+  updateControls();
+}
+
 function renderItem() {
   const { draft, index } = state;
   const item = currentItem();
+  $("relevanceModel").hidden = $("relevanceNoteField").hidden = $("relevanceKeys").hidden = true;
+  $("relevanceActions").hidden = true;
+  if (isRelevance()) return renderRelevanceItem();
   const label = effectiveItem(item);
   const audit = isAudit();
   const section = isSections();
@@ -438,8 +473,11 @@ async function mutate(action, body) {
     if (action === "review") {
       state.draft = result.draft;
       const nextPending = state.draft.items.findIndex((item, index) => index > state.index && !item.review);
-      if (nextPending !== -1) state.index = nextPending;
-      $("reviewStatus").textContent = "Decision saved.";
+      // For the relevance audit, stay on the item so the model grade can be read.
+      if (nextPending !== -1 && !isRelevance()) state.index = nextPending;
+      $("reviewStatus").textContent = isRelevance()
+        ? "Grade saved. Your first grade is the one scored; changing it now will not change the blind score. Use Next to continue."
+        : "Decision saved.";
     } else {
       state.draft = { ...state.draft, status: "finalized", dataset_id: result.dataset.dataset_id,
         agreement_rate: result.dataset.agreement_rate };
@@ -461,6 +499,14 @@ async function mutate(action, body) {
   }
 }
 
+function grade(value) {
+  if (!state.draft || state.saving || state.draft.status === "finalized") return;
+  const row = { id: currentItem().id, grade: value };
+  // Always send the note so clearing it is stored; the server treats "" as clear.
+  row.note = $("relevanceNote").value.trim();
+  void mutate("review", { decisions: [row] });
+}
+
 function decide(decision, edits) {
   if (!state.draft || state.saving || state.draft.status === "finalized") return;
   const row = { id: currentItem().id, decision };
@@ -474,20 +520,24 @@ function decide(decision, edits) {
 function setSourceCount() {
   const task = state.tasks.find((entry) => entry.task === $("task").value);
   const audit = task?.input === "judge_audit_sample";
+  const relevance = task?.input === "retrieval_relevance_audit_sample";
   const audio = task?.input === "stt_segments";
   const digest = task?.input === "digest";
   $("sources").multiple = task?.max_sources > 1;
-  $("sourceField").hidden = $("languageField").hidden = audit || digest;
-  $("sources").disabled = $("language").disabled = audit || digest;
+  $("sourceField").hidden = $("languageField").hidden = audit || relevance || digest;
+  $("sources").disabled = $("language").disabled = audit || relevance || digest;
+  $("relevanceFileField").hidden = !relevance;
+  $("relevanceFile").disabled = !relevance;
+  $("relevanceFile").required = relevance;
   $("digestField").hidden = $("digests").disabled = !digest;
   $("auditFileField").hidden = !audit;
   $("auditFile").disabled = !audit;
   $("auditFile").required = audit;
   $("seedField").hidden = $("seed").disabled = !audio;
   $("language").readOnly = audio;
-  $("startJob").textContent = audit ? "Import audit sample" : "Start draft";
+  $("startJob").textContent = audit || relevance ? "Import audit sample" : "Start draft";
   $("startJob").disabled = state.starting || !task ||
-    (digest ? !$("digests").value : !audit && !$("sources").options.length);
+    (digest ? !$("digests").value : !audit && !relevance && !$("sources").options.length);
 }
 
 async function loadDigests() {
@@ -549,7 +599,14 @@ $("startForm").addEventListener("submit", async (event) => {
   try {
     const audit = $("task").value === "judge_audit";
     let draftID;
-    if (audit) {
+    if ($("task").value === "retrieval_relevance_audit") {
+      $("jobStatus").textContent = "Importing audit sample…";
+      const file = $("relevanceFile").files[0];
+      if (file.size > 10_000_000) throw new Error("Audit sample exceeds the 10 MB limit.");
+      // Send the file text as written so the server hashes the same bytes the report does.
+      const { draft } = await api(`${apiRoot}/retrieval-relevance-audits`, { jsonl: await file.text() });
+      draftID = draft.draft_id;
+    } else if (audit) {
       $("jobStatus").textContent = "Importing audit sample…";
       const file = $("auditFile").files[0];
       if (file.size > 10_000_000) throw new Error("Audit sample exceeds the 10 MB limit.");
@@ -608,6 +665,7 @@ $("next").addEventListener("click", () => move(1));
 $("approve").addEventListener("click", () => decide("approved"));
 $("reject").addEventListener("click", () => decide("rejected"));
 $("edit").addEventListener("click", startEdit);
+[0, 1, 2].forEach((value) => $(`grade${value}`).addEventListener("click", () => grade(value)));
 $("cancelEdit").addEventListener("click", () => {
   $("editForm").hidden = true;
   updateControls();
@@ -670,7 +728,9 @@ $("review").addEventListener("keydown", (event) => {
     event.altKey || event.ctrlKey || event.metaKey || event.target.isContentEditable ||
     event.target.matches("input, select, textarea, audio")
   ) return;
-  const buttons = { a: "approve", e: "edit", r: "reject", j: "next", k: "previous" };
+  const buttons = isRelevance()
+    ? { 0: "grade0", 1: "grade1", 2: "grade2", j: "next", k: "previous" }
+    : { a: "approve", e: "edit", r: "reject", j: "next", k: "previous" };
   const button = $(buttons[event.key.toLowerCase()]);
   if (!button || button.disabled || button.closest("[hidden]")) return;
   event.preventDefault();

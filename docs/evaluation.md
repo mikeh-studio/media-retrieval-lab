@@ -167,6 +167,45 @@ multi-source tasks default to `codex_cli` with its usual model. An explicit
 unless `YT_RAG_LABEL_DRAFTER_MODEL` names another model. To keep the gold
 independent, use a drafter that is not the system under evaluation.
 
+### Audit retrieval labels
+
+Retrieval relevance labels (0 = no answer support, 1 = partial, 2 = sufficient
+standalone support) are judged by models. To check them against your own
+judgment, grade a stratified sample blind.
+
+1. Export the labels to JSONL outside any tracked path (or a gitignored one),
+   one object per line: `item_id` (unique), `query`, `language`, `chunk_text`,
+   `model_grade` (0, 1 or 2), and optional stratum fields such as
+   `language_direction` and `flagged` (boolean).
+2. Draw the sample:
+   `python -m evals.label_agreement sample --labels labels.jsonl --n 100 --strata language_direction,model_grade,flagged --seed 42 --out sample.jsonl`.
+   Every non-empty stratum gets at least one row when `n` allows, the rest is
+   allocated in proportion to stratum size, and the same input and seed always
+   give the same sample. Each shuffled row carries a stratum label encoded
+   as a JSON array of strings. The sampler rejects UTF-8
+   JSONL over the 10 MB import limit before writing the output.
+3. In **Label review**, choose **Retrieval relevance audit**, import
+   `sample.jsonl`, and grade each item 0, 1 or 2 (keys `0`, `1`, `2`), with an
+   optional note. The model grade, the `flagged` field and the stratum are
+   withheld until you grade the query and passage. Matching copies share the
+   first blind grade within and across drafts, including in one batch. Notes
+   stay with each item. Omitting a note preserves that item's existing note.
+   A conflicting model grade blocks carryover and finalization.
+   After the reveal you may still change your grade,
+   but the change is stored as `post_reveal_grade` and the report counts it only
+   as `revised_after_reveal`. Finalize when every item is graded.
+4. Compare: `python -m evals.label_agreement report --sample sample.jsonl --owner <finalized dataset JSONL> --out report.json`.
+   `--owner` also accepts any JSON or JSONL of `{item_id, owner_grade}` rows.
+
+The report gives exact agreement, Cohen's kappa with a seeded 95% bootstrap
+interval over items, linearly weighted kappa (a 0 vs 2 miss costs twice a
+one-step miss), the 3x3 confusion matrix (rows are model grades, columns are
+owner grades), agreement within each model grade, and two binary views: positive
+(grade >= 1) and sufficient (grade == 2), each with its own kappa. Kappa is
+reported as null when chance agreement leaves it undefined, for example when
+every grade in a view is the same. Both commands refuse paths inside the
+repository that are tracked or not gitignored.
+
 ### Speech-to-text evaluation
 
 In **Label review**, choose **STT reference excerpts** or **Timestamp landing**
