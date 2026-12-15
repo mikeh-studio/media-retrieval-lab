@@ -529,6 +529,7 @@ def answer_retrieval(service, question, retrieve, *, provider, model):
 
 RELEVANCE_AUDIT_TRANSPORT_LIMIT = 64_000_000
 
+
 class SummaryGenerationError(RuntimeError):
     """Raised when transcript summarization repeatedly fails to produce valid output."""
 
