@@ -1,0 +1,126 @@
+{
+  "schema": "ask-frozen-dataset/v1",
+  "dataset_sha256": "5c557e8b0f715cce053bc6385dc2df1134d13acea338e0f9b00a095445ed2cd5",
+  "balance": {
+    "dev": {
+      "questions": 2,
+      "language": {
+        "en": 2
+      },
+      "question_type": {
+        "unanswerable": 1,
+        "single_source": 1
+      }
+    },
+    "heldout": {
+      "questions": 1,
+      "language": {
+        "en": 1
+      },
+      "question_type": {
+        "single_source": 1
+      }
+    }
+  },
+  "cases": [
+    {
+      "id": "item_1",
+      "case_id": "demo/item_1",
+      "question": "When did the shop open?",
+      "required_facts": [],
+      "gold_spans": [],
+      "question_type": "unanswerable",
+      "expected_behavior": "abstain",
+      "checked_source_ids": [
+        "a",
+        "x"
+      ],
+      "selected_source_ids": [
+        "a",
+        "x"
+      ],
+      "source_fingerprints": {
+        "a": "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb",
+        "x": "2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881"
+      },
+      "source_family": "atlas",
+      "split": "dev",
+      "review_decision": "approved",
+      "task": "multi_source_qa",
+      "language": "en",
+      "label_provenance": {
+        "drafter": "synthetic"
+      },
+      "answerable": false,
+      "dataset_id": "demo"
+    },
+    {
+      "id": "item_2",
+      "case_id": "demo/item_2",
+      "question": "What shape is the lid?",
+      "required_facts": [
+        "The lid is round."
+      ],
+      "gold_spans": [
+        {
+          "source_id": "pod_b",
+          "start": 2,
+          "end": 4
+        }
+      ],
+      "question_type": "single_source",
+      "expected_behavior": "answer",
+      "checked_source_ids": [],
+      "selected_source_ids": [
+        "pod_b"
+      ],
+      "source_fingerprints": {
+        "pod_b": "a2afeb0ba138c769950c9cf1dd0e36c9bc5df157ba708d33cbcfa854d83f0f99"
+      },
+      "source_family": "beacon",
+      "split": "dev",
+      "review_decision": "approved",
+      "task": "multi_source_qa",
+      "language": "en",
+      "label_provenance": {
+        "drafter": "synthetic"
+      },
+      "answerable": true,
+      "dataset_id": "demo"
+    },
+    {
+      "id": "item_3",
+      "case_id": "demo/item_3",
+      "question": "What color is the bag?",
+      "required_facts": [
+        "The bag is blue."
+      ],
+      "gold_spans": [
+        {
+          "source_id": "c",
+          "start": 2,
+          "end": 4
+        }
+      ],
+      "question_type": "single_source",
+      "expected_behavior": "answer",
+      "checked_source_ids": [],
+      "selected_source_ids": [
+        "c"
+      ],
+      "source_fingerprints": {
+        "c": "2e7d2c03a9507ae265ecf5b5356885a53393a2029d241394997265a1a25aefc6"
+      },
+      "source_family": "coast",
+      "split": "heldout",
+      "review_decision": "approved",
+      "task": "multi_source_qa",
+      "language": "en",
+      "label_provenance": {
+        "drafter": "synthetic"
+      },
+      "answerable": true,
+      "dataset_id": "demo"
+    }
+  ]
+}

@@ -1,6 +1,7 @@
 """Freeze reviewed Ask questions into reproducible source-family splits."""
 
 from collections import Counter
+from functools import cache
 import logging
 from pathlib import Path
 import unicodedata
@@ -14,6 +15,10 @@ from multilingual.source_model import SOURCE_ID_RE
 
 
 SCHEMA = "ask-frozen-dataset/v1"
+LEGACY_REVIEW_FIELDS = (
+    "question", "required_facts", "gold_spans", "expected_behavior",
+    "checked_source_ids", "selected_source_ids", "source_family",
+)
 
 
 def require_ask_output(path):
@@ -106,6 +111,7 @@ class LibraryRecords:
 def _family_lookup(library_dir):
     library = LibraryRecords(library_dir)
 
+    @cache
     def lookup(source_id):
         record = library.get(source_id) or {}
         source = record.get("source") or {}
@@ -140,43 +146,66 @@ def _reviewed_hash(row):
     return record_sha256({key: value for key, value in row.items() if key != "split"})
 
 
-def _split_rows(gold, lookup, *, pinned=None):
-    pinned = pinned or {}
-    missing = pinned.keys() - gold.keys()
-    if missing:
-        raise ContractError(f"Pinned case missing from gold: {min(missing)}")
+def _verify_legacy_case(case_id, row, previous):
+    # Compare the recorded declaration before normalization, defaults or alias expansion.
+    for field in LEGACY_REVIEW_FIELDS:
+        if (field in previous) != (field in row) or (
+            field in row and record_sha256(row[field]) != record_sha256(previous[field])
+        ):
+            raise ContractError(f"Pinned case {case_id} changed {field}")
 
-    # A multi-family question connects every question in those families.
-    groups, case_keys = {}, {}
-    for case_id, row in sorted(gold.items()):
-        previous = pinned.get(case_id)
-        reviewed_hash = _reviewed_hash(row)
-        if previous is not None and "reviewed_sha256" not in previous:
-            raise ContractError(f"Pinned case {case_id} lacks a review hash to verify source_family")
-        if previous is not None and reviewed_hash != previous["reviewed_sha256"]:
-            raise ContractError(f"Pinned case {case_id} changed question or gold")
-        names, identities = _case_families(row, lookup)
-        if previous is not None:
-            # Carry old aliases forward so later extensions also detect bridges.
-            names = sorted(set(names).union(families(previous["source_family"])))
-        keys = [("name", name) for name in names] + identities
-        case_keys[case_id] = keys[0]
+
+def _family_keys(names, identities):
+    return [("name", name) for name in names] + identities
+
+
+def _family_components(case_keys):
+    """Group cases transitively by every name, alias and typed identity they touch."""
+    groups = {}
+    for keys in case_keys.values():
         for family in keys:
             if family not in groups:
                 groups[family] = {family}
         merged = set().union(*(groups[key] for key in keys))
         for family in merged:
             groups[family] = merged
+
+    components = {}
+    for case_id, keys in case_keys.items():
+        component = tuple(sorted(groups[keys[0]]))
+        components.setdefault(component, []).append(case_id)
+    return components
+
+
+def _split_rows(gold, lookup, *, pinned=None):
+    pinned = pinned or {}
+    missing = pinned.keys() - gold.keys()
+    if missing:
+        raise ContractError(f"Pinned case missing from gold: {min(missing)}")
+
+    case_keys = {}
+    for case_id, row in sorted(gold.items()):
+        previous = pinned.get(case_id)
+        if previous is not None and "reviewed_sha256" not in previous:
+            _verify_legacy_case(case_id, row, previous)
+        row = validate_gold_row(row)
+        reviewed_hash = _reviewed_hash(row)
+        if (
+            previous is not None and "reviewed_sha256" in previous
+            and reviewed_hash != previous["reviewed_sha256"]
+        ):
+            raise ContractError(f"Pinned case {case_id} changed question or gold")
+        names, identities = _case_families(row, lookup)
+        if previous is not None:
+            # Carry old aliases forward so later extensions also detect bridges.
+            names = sorted(set(names).union(families(previous["source_family"])))
+        case_keys[case_id] = _family_keys(names, identities)
         gold[case_id] = {
             **row, "reviewed_sha256": reviewed_hash,
             "source_family": names[0] if len(names) == 1 else names,
         }
 
-    components = {}
-    for case_id, key in case_keys.items():
-        component = tuple(sorted(groups[key]))
-        components.setdefault(component, []).append(case_id)
-
+    components = _family_components(case_keys)
     dev, free = set(), []
     for key, cases in components.items():
         splits = {pinned[case_id]["split"] for case_id in cases if case_id in pinned}
@@ -230,15 +259,10 @@ def freeze(gold, library_dir, output, *, pinned=None):
     """Freeze connected families, optionally preserving a previous manifest's splits."""
     require_ask_output(output)
     previous, digest = load_frozen(pinned) if pinned is not None else ({}, None)
-    lookup = _family_lookup(library_dir)
-    cache = {}
-
-    def family_for(source_id):
-        if source_id not in cache:
-            cache[source_id] = lookup(source_id)
-        return cache[source_id]
-
-    rows = _split_rows(dict(gold), family_for, pinned=previous)
+    legacy = [key for key, row in previous.items() if "reviewed_sha256" not in row]
+    if legacy and len(legacy) != len(previous):
+        raise ContractError(f"Pinned case {legacy[0]} lacks reviewed_sha256 in a mixed manifest")
+    rows = _split_rows(dict(gold), _family_lookup(library_dir), pinned=previous)
     manifest = {
         "schema": SCHEMA,
         "dataset_sha256": record_sha256(rows),
@@ -247,6 +271,8 @@ def freeze(gold, library_dir, output, *, pinned=None):
     }
     if digest is not None:
         manifest["pinned_from"] = digest
+    if legacy:
+        manifest["legacy_adopted"] = True
     write_atomic(output, json_bytes(manifest), overwrite=False)
     balance = manifest["balance"]
     dev_share = balance["dev"]["questions"] / len(rows)
@@ -261,8 +287,8 @@ def freeze(gold, library_dir, output, *, pinned=None):
     return manifest
 
 
-def load_frozen(path: Path):
-    """Verify the dataset hash and return the frozen, reviewed rows by case ID."""
+def _read_frozen(path: Path):
+    """Verify the original cases digest and validate each row before checking links."""
     require_private(path)
     manifest = read_json(path)
     if not isinstance(manifest, dict) or manifest.get("schema") != SCHEMA:
@@ -270,7 +296,7 @@ def load_frozen(path: Path):
     rows = objects(manifest.get("cases"), "frozen.cases", nonempty=True)
     if manifest.get("dataset_sha256") != record_sha256(rows):
         raise ContractError("Frozen dataset content hash mismatch")
-    gold, splits = {}, {}
+    gold = {}
     for row in rows:
         case_id = text(row.get("case_id"), "gold.case_id")
         if (
@@ -279,8 +305,48 @@ def load_frozen(path: Path):
             or case_id in gold
         ):
             raise ContractError("Frozen cases must be unique, reviewed and assigned to a split")
-        for family in families(row.get("source_family")):
-            if splits.setdefault(family, row["split"]) != row["split"]:
-                raise ContractError("A source family appears in both frozen splits")
+        if "source_family" not in row:
+            raise ContractError(f"Frozen case {case_id} lacks source_family")
         gold[case_id] = validate_gold_row(row)
     return gold, manifest["dataset_sha256"]
+
+
+def load_frozen(path: Path):
+    """Verify the dataset hash and return the frozen, reviewed rows by case ID."""
+    gold, digest = _read_frozen(path)
+    splits = {}
+    for row in gold.values():
+        for family in families(row["source_family"]):
+            if splits.setdefault(family, row["split"]) != row["split"]:
+                raise ContractError("A source family appears in both frozen splits")
+    return gold, digest
+
+
+def check_frozen(path, library_dir):
+    """Report cross-split components and the keys shared by their cases."""
+    gold, digest = _read_frozen(path)
+    lookup = _family_lookup(library_dir)
+    case_keys = {
+        case_id: _family_keys(*_case_families(row, lookup))
+        for case_id, row in sorted(gold.items())
+    }
+    bridges = []
+    for keys, cases in _family_components(case_keys).items():
+        if len({gold[case_id]["split"] for case_id in cases}) < 2:
+            continue
+        members = {key: [] for key in keys}
+        for case_id in cases:
+            for key in set(case_keys[case_id]):
+                members[key].append(case_id)
+        links = []
+        for (kind, value), linked in members.items():
+            if len(linked) > 1:
+                links.append({
+                    "kind": "name" if kind == "name" else f"{kind}_id",
+                    "value": value, "case_ids": linked,
+                })
+        bridges.append({
+            "cases": [{"case_id": key, "split": gold[key]["split"]} for key in cases],
+            "linking_keys": links,
+        })
+    return {"dataset_sha256": digest, "bridge_count": len(bridges), "bridges": bridges}

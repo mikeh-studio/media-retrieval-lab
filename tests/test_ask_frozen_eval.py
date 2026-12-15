@@ -242,16 +242,168 @@ def test_pin_verifies_previous_hash(frozen, tmp_path):
         ask_dataset.freeze(load_qa_gold(paths), lib, tmp_path / "extended.json", pinned=manifest)
 
 
-def test_legacy_manifest_is_readable_but_cannot_verify_declared_families(frozen, tmp_path):
+@pytest.fixture
+def legacy(tmp_path):
+    manifest = tmp_path / "legacy.json"
+    data = read_json(ROOT / "tests/fixtures/ask_legacy.frozen.json")
+    write_json(manifest, data)
+    labels = [
+        {k: v for k, v in row.items() if k not in ("case_id", "dataset_id", "split")}
+        for row in data["cases"]
+    ]
+    lib = tmp_path / "library"
+    library(lib, {"a": "Atlas", "x": "Extra", "pod_b": "Beacon", "c": "Coast"})
+    return manifest, labels, lib
+
+
+def test_pin_adopts_verified_legacy_declarations(legacy, tmp_path, capsys):
+    manifest, labels, lib = legacy
+    original, digest = load_frozen(manifest)
+    gold = gold_file(tmp_path, labels)
+    out = tmp_path / "adopted.json"
+    invoke("freeze", "--gold", gold, "--library", lib, "--pin", manifest, "--out", out)
+    for result in (read_json(out), json.loads(capsys.readouterr().out)):
+        assert result["pinned_from"] == digest
+        assert result["legacy_adopted"] is True
+    rows, _ = load_frozen(out)
+    assert all(rows[key]["split"] == row["split"] for key, row in original.items())
+    assert rows["demo/item_1"]["source_family"] == ["atlas", "extra"]
+    assert all(row["reviewed_sha256"] for row in rows.values())
+    repeat = ask_dataset.freeze(load_qa_gold([gold]), lib, tmp_path / "again.json", pinned=out)
+    assert "legacy_adopted" not in repeat
+    assert repeat["cases"] == list(rows.values())
+
+
+@pytest.mark.parametrize("item, field, value", [
+    (2, "question", "What shape is the lid? "),
+    (2, "required_facts", ["The lid is square."]),
+    (2, "gold_spans", [{"source_id": "pod_b", "start": 1, "end": 4}]),
+    (2, "expected_behavior", "abstain"),
+    (1, "checked_source_ids", ["x", "a"]),
+    (1, "selected_source_ids", ["x", "a"]),
+    (1, "source_family", "ATLAS"),
+    (1, "source_family", ["atlas", "extra"]),
+    (1, "gold_spans", None),
+])
+def test_pin_legacy_requires_exact_gold(legacy, tmp_path, capsys, item, field, value):
+    manifest, labels, lib = legacy
+    if value is None:
+        del labels[item - 1][field]
+    else:
+        labels[item - 1][field] = value
+    out = tmp_path / "adopted.json"
+    with pytest.raises(SystemExit) as exc:
+        invoke("freeze", "--gold", gold_file(tmp_path, labels), "--library", lib,
+               "--pin", manifest, "--out", out)
+    assert exc.value.code == 2
+    assert f"demo/item_{item} changed {field}" in capsys.readouterr().err
+    assert not out.exists()
+
+
+def test_pin_and_check_verify_original_legacy_digest(legacy, tmp_path):
+    manifest, labels, lib = legacy
+    data = read_json(manifest)
+    data["cases"][0]["label_provenance"] = {}
+    write_json(manifest, data)
+    out = tmp_path / "adopted.json"
+    with pytest.raises(ContractError, match="hash mismatch"):
+        ask_dataset.freeze(load_qa_gold([gold_file(tmp_path, labels)]), lib, out, pinned=manifest)
+    with pytest.raises(ContractError, match="hash mismatch"):
+        ask_dataset.check_frozen(manifest, lib)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_pin_refuses_missing_declaration_or_mixed_review_hashes(frozen, tmp_path, mixed):
     manifest, paths, lib = frozen
     data = read_json(manifest)
-    for row in data["cases"]:
+    for row in data["cases"][:1] if mixed else data["cases"]:
         del row["reviewed_sha256"]
     data["dataset_sha256"] = record_sha256(data["cases"])
     write_json(manifest, data)
     assert load_frozen(manifest)[1] == data["dataset_sha256"]
-    with pytest.raises(ContractError, match="lacks a review hash"):
+    field = "reviewed_sha256" if mixed else "source_family"
+    with pytest.raises(ContractError, match=f"first/item_1.*{field}"):
         ask_dataset.freeze(load_qa_gold(paths), lib, tmp_path / "extended.json", pinned=manifest)
+
+
+def test_check_clean_legacy_is_read_only(legacy, tmp_path, capsys):
+    manifest, _, lib = legacy
+
+    def snapshot():
+        return {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    invoke("check", "--manifest", manifest, "--library", lib)
+    assert json.loads(capsys.readouterr().out) == {
+        "dataset_sha256": read_json(manifest)["dataset_sha256"], "bridge_count": 0, "bridges": [],
+    }
+    assert snapshot() == before
+
+
+@pytest.mark.parametrize("identity", [False, True])
+def test_check_legacy_abstention_links_second_source(legacy, tmp_path, capsys, identity):
+    manifest, labels, lib = legacy
+    # The old abstention rule inspected only the first checked source, a.
+    if identity:
+        for key in ("x", "c"):
+            write_json(lib / "videos" / key / "record.json", {
+                "source": {"show": {"id": "shared", "name": key}},
+            })
+    else:
+        # Only the frozen alias still matches after a channel rename.
+        library(lib, {"a": "Atlas", "x": "Coast", "pod_b": "Beacon", "c": "Renamed"})
+    with pytest.raises(SystemExit) as exc:
+        invoke("check", "--manifest", manifest, "--library", lib)
+    assert exc.value.code == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["bridge_count"] == 1
+    assert report["bridges"] == [{
+        "cases": [{"case_id": "demo/item_1", "split": "dev"},
+                  {"case_id": "demo/item_3", "split": "heldout"}],
+        "linking_keys": [{
+            "kind": "show_id" if identity else "name", "value": "shared" if identity else "coast",
+            "case_ids": ["demo/item_1", "demo/item_3"],
+        }],
+    }]
+    with pytest.raises(ContractError, match="bridge pinned dev and heldout"):
+        ask_dataset.freeze(load_qa_gold([gold_file(tmp_path, labels)]), lib,
+                           tmp_path / "adopted.json", pinned=manifest)
+
+
+def test_check_reports_transitive_show_channel_bridge(legacy, capsys):
+    manifest, _, lib = legacy
+    # The old show-first lookup missed the channel shared with c.
+    library(lib, {"a": "Atlas", "x": "Beacon", "pod_b": "Beacon", "c": "Coast"})
+    write_json(lib / "videos/pod_b/record.json", {"source": {
+        "show": {"name": "Beacon"}, "channel": {"name": "Other", "id": "station"},
+    }})
+    write_json(lib / "videos/c/record.json", {"source": {
+        "channel": {"name": "Coast", "id": "station"},
+    }})
+    with pytest.raises(SystemExit) as exc:
+        invoke("check", "--manifest", manifest, "--library", lib)
+    assert exc.value.code == 1
+    assert json.loads(capsys.readouterr().out)["bridges"] == [{
+        "cases": [{"case_id": "demo/item_1", "split": "dev"},
+                  {"case_id": "demo/item_2", "split": "dev"},
+                  {"case_id": "demo/item_3", "split": "heldout"}],
+        "linking_keys": [
+            {"kind": "channel_id", "value": "station", "case_ids": ["demo/item_2", "demo/item_3"]},
+            {"kind": "name", "value": "beacon", "case_ids": ["demo/item_1", "demo/item_2"]},
+        ],
+    }]
+
+
+def test_check_reports_direct_declared_overlap_without_relaxing_load(legacy):
+    manifest, _, lib = legacy
+    data = read_json(manifest)
+    data["cases"][2]["source_family"] = "Atlas"
+    data["dataset_sha256"] = record_sha256(data["cases"])
+    write_json(manifest, data)
+    with pytest.raises(ContractError, match="appears in both"):
+        load_frozen(manifest)
+    assert ask_dataset.check_frozen(manifest, lib)["bridge_count"] == 1
 
 
 def test_freeze_uses_explicit_family_when_metadata_is_missing(tmp_path):

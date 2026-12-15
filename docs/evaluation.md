@@ -282,10 +282,22 @@ or show in the library keeps both the frozen and current names as family aliases
 Any link between pinned dev and heldout families stops the freeze, as does a
 missing case or an edit to its question or gold, including the declared
 `source_family`. Each case's `reviewed_sha256` covers the original declaration
-before aliases are added. Older manifests without this hash remain readable
-for evaluation but cannot be used with `--pin`.
+before aliases are added.
 The manifest records the previous dataset hash in `pinned_from` and counts
 `pinned` and `new` cases under each split in `balance`.
+
+For a legacy manifest without review hashes, `--pin` verifies `dataset_sha256`
+over the original `cases` array. Each question, required facts, gold spans,
+expected behavior, checked and selected source IDs, and declared `source_family`
+must match the frozen values exactly, including list order. The recorded family
+is the declaration for this comparison. The new manifest marks this adoption
+with `legacy_adopted: true` and includes review hashes for future freezes.
+
+Run `.venv/bin/python -m evals.summary.answer_runner check --manifest previous.frozen.json --library LIBRARY_DIR`
+to audit either format under current linking rules. It writes only to stdout.
+The JSON lists each cross-split component, its case IDs and splits, and shared
+names, aliases, show IDs or channel IDs. Exit status is 0 for clean splits,
+1 for bridges and 2 for invalid inputs.
 
 | Metric | Meaning |
 | --- | --- |
