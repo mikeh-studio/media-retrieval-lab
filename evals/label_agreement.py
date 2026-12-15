@@ -359,9 +359,15 @@ def read_json_rows(path):
 
 
 def write_json_rows(path, rows):
-    with open(path, "w", encoding="utf-8", newline="\n") as handle:
-        for row in rows:
-            handle.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
+    payload = bytearray()
+    for row in rows:
+        line = json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n"
+        payload.extend(line.encode("utf-8"))
+        if len(payload) > MAX_SAMPLE_BYTES:
+            raise ContractError(
+                "Audit sample exceeds 10 MB; reduce the sample size or trim the export."
+            )
+    Path(path).write_bytes(payload)
 
 
 def main(argv=None):

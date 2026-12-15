@@ -268,3 +268,19 @@ def test_report_rejects_dataset_markers_without_provenance_and_records_verificat
     assert la.build_report(rows, {r["item_id"]: 1 for r in rows}, bootstrap_samples=5)["provenance_verified"] is False
     proven = [{**p, "label_provenance": {"audit_sample_sha256": la.sample_sha256(rows)}} for p in plain]
     assert la.build_report(rows, proven, bootstrap_samples=5)["provenance_verified"] is True
+
+
+def test_cli_rejects_oversized_utf8_sample_before_writing(tmp_path, monkeypatch, capsys):
+    labels = tmp_path / "labels.jsonl"
+    out = tmp_path / "sample.jsonl"
+    labels.write_text(json.dumps({**fixture_rows()[0], "chunk_text": "語" * 1000}))
+    args = ["sample", "--labels", str(labels), "--n", "1", "--out", str(out)]
+    assert la.main(args) == 0
+    size = len(out.read_bytes())
+    monkeypatch.setattr(la, "MAX_SAMPLE_BYTES", size)
+    assert la.main(args) == 0
+    out.write_bytes(b"previous")
+    monkeypatch.setattr(la, "MAX_SAMPLE_BYTES", size - 1)
+    assert la.main(args) == 1
+    assert "reduce the sample size or trim the export" in capsys.readouterr().err
+    assert out.read_bytes() == b"previous"
