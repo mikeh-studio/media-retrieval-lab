@@ -388,15 +388,19 @@ names, aliases, source IDs, show IDs or channel IDs. Exit status is 0 for clean 
 | `claim_uncited_rate` | Graded claims with no resolvable citation marker |
 | `citation_precision` | Resolved (claim, citation) pairs whose excerpt supports the claim |
 | `false_abstention_rate` | Answerable questions returned as `insufficient_evidence` |
-| `correct_abstention_rate` | Unanswerable questions returned as `insufficient_evidence` |
+| `correct_abstention_rate` | Unanswerable questions that correctly abstain (see below) |
 | `marker_resolution_rate` | Inline markers that resolve to a returned citation |
 | `cited_claim_rate` | Claims that carry at least one marker |
 
 The report breaks the rates down by status and language. `insufficient_evidence`
 responses can still carry a cited partial answer, so their claims and facts are
 scored too. A label is answerable unless it sets `"answerable": false`. The
-frozen Ask set includes unanswerable and false-premise questions;
-unanswerable questions report `correct_abstention_rate`. `report` writes
+frozen Ask set includes typed unanswerable and false-premise questions. A typed
+row counts toward `correct_abstention_rate` (or the premise correction rate) only
+when it has a behavior judgment; without one it is left out, and an
+`insufficient_evidence` status alone earns no credit. Legacy rows with
+`"answerable": false` still score abstention from the response status. See the
+[frozen Ask workflow](../evals/README.md#frozen-ask-evaluation). `report` writes
 `judge_audit_sample.jsonl` with 20 fact and claim decisions (seed 42). Publish
 judged rates only after the owner agrees with at least 0.85 of them.
 
@@ -518,8 +522,18 @@ every threshold, along with cache and embedding metadata.
 
 ### Key-area floors
 
-The baseline covers 8 long-form episodes with owner-reviewed gold. A longer
-source was excluded because generation exceeded the provider timeout. Each
+The baseline is the current pipeline (`KEY_AREAS_VERSION` 3) on 8 long-form
+episodes and 63 owner-reviewed key points (gold subset SHA-256
+`2b46ef26fff01698595dd2c2d54132b37dc7a46a4cfa6e3c1057ceda911e1e5c`). A longer
+source was excluded because generation exceeded the provider timeout. The gold,
+predictions and judgments stay private; the digests identify them.
+
+| Item | Value |
+| --- | --- |
+| Predictions | SHA-256 `0c6ab70160783d920b3c5f15f3962a1d1dc65bea199611c4524ea717bf73d53a` |
+| Judgments | `claude_cli:sonnet`, `strict_claims_v2`. SHA-256 `bbc61bf6dc9c6b86782ff49e1e34e1e224a7258ae813204ce0929f5925db4966` |
+
+Each
 owner-approved floor sits at least twice the run-to-run spread below the
 lower of two independent runs. A score below the floor on the same gold
 counts as a regression.
@@ -535,9 +549,14 @@ chatter rather than the discussion.
 | `ts_in_span` (judged pairing) | 0.918 | 0.80 |
 | `keypoint_span_recall@30s` | 1.000 | 0.90 |
 | `section_coverage` | 0.998 | 0.99 |
+| `anchor_resolution_rate`, `language_match_rate` | 1.000 | 1.00 |
 
 Compare `ts_in_span` with its floor only when using judge matches
 (`timestamp_pairing: judge`). The span proxy pairs points differently.
+
+`boundary_f1@30s` and the cross-source Ask routing and citation metrics also
+have owner-approved floors. They are kept with the private baseline artifacts and
+stay in force until the owner re-baselines them.
 
 `ts_hit@15s`, `ts_hit@30s`, `window_diff`, `pk`, `section_count_ratio` and
 `section_count_off_rate` are reported without a floor. Key-area points start at
