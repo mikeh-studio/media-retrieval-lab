@@ -267,11 +267,13 @@ prediction and gold hashes, the prompt version and the exact judge input, so
 `report` rejects stale judgments. `report` without `--judgments` gives only the
 rates that need no judge.
 
-For every expected behavior, Ask freezes group questions by the declared
-`source_family` and by both show and channel names and IDs for every source
-in `gold_spans`, `selected_source_ids`, or `checked_source_ids`. These links
-are transitive. **Unpinned splits may change** where earlier freezes missed
-links, including abstentions with multiple checked sources.
+For every expected behavior, Ask freezes and `check` link questions through
+their declared `source_family`, the evidence in `gold_spans`, and sources
+reviewed for absence in `checked_source_ids`. Links use both show and channel
+names and IDs and are transitive. A held-out question remains unseen when its
+source appears only as a distractor in a dev question's drafting or Ask scope
+(`selected_source_ids`). If a question has no gold spans or checked sources,
+declare its `source_family`. **Unpinned splits may change** under these rules.
 
 When adding Ask questions, run `evals.summary.answer_runner freeze` with
 `--pin previous.frozen.json`, all original and new `--gold` files, and a fresh

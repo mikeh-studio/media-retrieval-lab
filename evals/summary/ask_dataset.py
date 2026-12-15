@@ -131,7 +131,7 @@ def _case_families(row, lookup):
     declared = set(families(row["source_family"])) if "source_family" in row else set()
     explicit = bool(declared)
     identities = []
-    ids = gold_source_ids(row).union(row["selected_source_ids"], row.get("checked_source_ids", []))
+    ids = gold_source_ids(row).union(row.get("checked_source_ids", []))
     for key in sorted(ids):
         derived, aliases = lookup(key)
         if not derived and not explicit:
@@ -199,6 +199,8 @@ def _split_rows(gold, lookup, *, pinned=None):
         if previous is not None:
             # Carry old aliases forward so later extensions also detect bridges.
             names = sorted(set(names).union(families(previous["source_family"])))
+        if not names:
+            raise ContractError(f"No gold or checked sources for {case_id}; supply source_family")
         case_keys[case_id] = _family_keys(names, identities)
         gold[case_id] = {
             **row, "reviewed_sha256": reviewed_hash,

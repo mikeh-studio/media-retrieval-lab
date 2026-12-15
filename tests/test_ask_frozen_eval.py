@@ -415,7 +415,31 @@ def test_freeze_uses_explicit_family_when_metadata_is_missing(tmp_path):
     assert read_json(out)["cases"][0]["source_family"] == "my show"
 
 
-@pytest.mark.parametrize("behavior", ["abstain", "correct_premise"])
+@pytest.mark.parametrize("pinned", [True, False], ids=["pinned", "unpinned"])
+def test_selection_scope_does_not_bridge_splits(frozen, tmp_path, pinned):
+    manifest, paths, lib = frozen
+    extra = gold_file(tmp_path, [
+        label(1, ["a"], selected_source_ids=["a", "d"], checked_source_ids=["a"]),
+    ], "extra")
+    out = tmp_path / "extended.json"
+    ask_dataset.freeze(load_qa_gold([*paths, extra]), lib, out, pinned=manifest if pinned else None)
+    rows, _ = load_frozen(out)
+    assert rows["extra/item_1"]["source_family"] == "show a"
+    assert rows["extra/item_1"]["split"] == rows["first/item_2"]["split"] == "dev"
+    assert rows["second/item_1"]["split"] == "heldout"
+    assert ask_dataset.check_frozen(out, lib)["bridge_count"] == 0
+
+
+def test_freeze_requires_family_when_only_selection_is_available(frozen, tmp_path):
+    _, paths, lib = frozen
+    extra = gold_file(tmp_path, [
+        label(1, ["a"], expected_behavior="abstain", required_facts=[], gold_spans=[]),
+    ], "extra")
+    with pytest.raises(ContractError, match="extra/item_1.*supply source_family"):
+        ask_dataset.freeze(load_qa_gold([*paths, extra]), lib, tmp_path / "extended.json")
+
+
+@pytest.mark.parametrize("behavior", ["answer", "abstain", "correct_premise"])
 @pytest.mark.parametrize("pinned", [True, False], ids=["pinned", "unpinned"])
 def test_checked_sources_join_families_and_refuse_pinned_bridge(tmp_path, behavior, pinned):
     lib = tmp_path / "library"
@@ -443,16 +467,15 @@ def test_checked_sources_join_families_and_refuse_pinned_bridge(tmp_path, behavi
 
 
 @pytest.mark.parametrize("behavior", ["answer", "abstain", "correct_premise"])
-def test_case_families_unions_all_source_fields(behavior):
-    # Isolate each field here. Validated gold requires checked IDs to also be selected.
+def test_case_families_uses_gold_and_checked_sources_only(behavior):
     row = label(1, ["span"], expected_behavior=behavior, checked_source_ids=["checked"],
-                selected_source_ids=["selected"])
+                selected_source_ids=["span", "checked", "distractor"])
 
     def lookup(key):
         return [key], [("channel", key)]
 
     names, identities = ask_dataset._case_families(row, lookup)
-    assert names == ["checked", "selected", "span"]
+    assert names == ["checked", "span"]
     assert set(identities) == {("channel", name) for name in names}
 
 
