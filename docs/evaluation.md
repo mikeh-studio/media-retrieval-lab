@@ -260,6 +260,10 @@ sets of decisions:
   --out evals/reports/answer-quality/report
 ```
 
+The standalone judge rejects an existing output path before reading predictions.
+For held-out predictions, it logs each case before checking the question against
+the gold label. It checks the destination again under the output lock.
+
 New Ask predictions keep the server's `timings` and `usage` inside each row's
 `prediction`. Timings are milliseconds for video routing (including query
 translation), chunk retrieval, cross-encoder or enabled feedback reranking, the answer provider

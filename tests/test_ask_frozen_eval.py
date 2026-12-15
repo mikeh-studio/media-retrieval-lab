@@ -680,6 +680,21 @@ def test_saved_heldout_audit_precedes_validation(tmp_path, monkeypatch, invalid_
     assert checked == [("split/item_2", 1), ("split/item_2", 2)]
 
 
+def test_judge_rejects_existing_output_before_heldout_audit(tmp_path, capsys):
+    path = tmp_path / "predictions.jsonl"
+    path.write_bytes(encode_rows([{
+        "label_id": "item_2", "selected_source_ids": ["a"], "prediction": mock_prediction("Wrong?"),
+    }]))
+    out = tmp_path / "judgments.jsonl"
+    out.write_text("existing")
+    with pytest.raises(SystemExit):
+        invoke("judge", "--gold", _split_gold(tmp_path), "--split", "heldout", "--confirm-heldout",
+               "--predictions", path, "--out", out, "--judge", "codex_cli")
+    assert not out.with_suffix(".heldout-access.jsonl").exists()
+    assert "Refusing to overwrite" in capsys.readouterr().err
+    assert out.read_text() == "existing"
+
+
 @pytest.mark.parametrize("command", ["judge", "report"])
 def test_standalone_heldout_audits_question_mismatch(tmp_path, command, capsys):
     path = tmp_path / "predictions.jsonl"

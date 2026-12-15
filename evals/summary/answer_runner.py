@@ -389,6 +389,10 @@ def main(argv=None):
         if args.command == "run":
             _run(args, all_gold, gold, digest, split)
             return
+        if args.command == "judge":
+            require_private(args.out)
+            if args.out.exists() or args.out.is_symlink():
+                raise ContractError("Refusing to overwrite existing JSONL output")
         audit_path = (
             args.out.with_suffix(".heldout-access.jsonl")
             if args.command == "judge" else args.out / "heldout-access.jsonl"
@@ -398,9 +402,6 @@ def main(argv=None):
         if not predictions:
             raise ContractError(f"No predictions for the {split} split")
         if args.command == "judge":
-            require_private(args.out)
-            if args.out.exists() or args.out.is_symlink():
-                raise ContractError("Refusing to overwrite existing JSONL output")
             llm = _llm(args)
             rows = []
             for case_id in sorted(predictions):
