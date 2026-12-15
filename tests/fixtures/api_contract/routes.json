@@ -67,6 +67,7 @@
   "POST /v1/labels/drafts/<id>/review",
   "POST /v1/labels/jobs",
   "POST /v1/labels/judge-audits",
+  "POST /v1/labels/retrieval-relevance-audits",
   "POST /v1/local-video-ocr/jobs",
   "POST /v1/search",
   "POST /v1/search-multimodal",

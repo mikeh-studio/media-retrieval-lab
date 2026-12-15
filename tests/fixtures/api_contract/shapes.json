@@ -3516,6 +3516,21 @@
           ]
         },
         "status": "string",
+        "timings": {
+          "generate_ms": "number",
+          "rerank_ms": "number",
+          "retrieve_ms": "number",
+          "route_ms": "null",
+          "total_ms": "number"
+        },
+        "usage": {
+          "cached_input_tokens": "number",
+          "input_tokens": "number",
+          "output_tokens": "number",
+          "translation_cache_hits": "number",
+          "translation_calls": "number",
+          "usage_source": "string"
+        },
         "video_id": "string",
         "warnings": {
           "[]": [
@@ -4302,6 +4317,21 @@
           ]
         },
         "status": "string",
+        "timings": {
+          "generate_ms": "number",
+          "rerank_ms": "number",
+          "retrieve_ms": "number",
+          "route_ms": "null",
+          "total_ms": "number"
+        },
+        "usage": {
+          "cached_input_tokens": "number",
+          "input_tokens": "number",
+          "output_tokens": "number",
+          "translation_cache_hits": "number",
+          "translation_calls": "number",
+          "usage_source": "string"
+        },
         "video_id": "string",
         "warnings": {
           "[]": [
@@ -4978,6 +5008,21 @@
           ]
         },
         "status": "string",
+        "timings": {
+          "generate_ms": "number",
+          "rerank_ms": "number",
+          "retrieve_ms": "number",
+          "route_ms": "number",
+          "total_ms": "number"
+        },
+        "usage": {
+          "cached_input_tokens": "number",
+          "input_tokens": "number",
+          "output_tokens": "number",
+          "translation_cache_hits": "number",
+          "translation_calls": "number",
+          "usage_source": "string"
+        },
         "video_id": [
           "null",
           "string"
@@ -5440,6 +5485,21 @@
           ]
         },
         "status": "string",
+        "timings": {
+          "generate_ms": "number",
+          "rerank_ms": "number",
+          "retrieve_ms": "number",
+          "route_ms": "null",
+          "total_ms": "number"
+        },
+        "usage": {
+          "cached_input_tokens": "number",
+          "input_tokens": "number",
+          "output_tokens": "number",
+          "translation_cache_hits": "number",
+          "translation_calls": "number",
+          "usage_source": "string"
+        },
         "video_id": "string",
         "warnings": {
           "[]": [
@@ -8743,6 +8803,115 @@
                 "title": "string"
               }
             ]
+          },
+          "status": "string",
+          "task": "string",
+          "updated_at": "string",
+          "version": "number"
+        },
+        "ok": "boolean"
+      },
+      "status": 201
+    }
+  },
+  "POST /v1/labels/retrieval-relevance-audits": {
+    "bad_host": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "bad_origin": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "cross_site": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "invalid_body": {
+      "keys": {
+        "error": {
+          "code": "string",
+          "message": "string"
+        },
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "keys": {
+        "error": {
+          "code": "string",
+          "message": "string"
+        },
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_origin": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "text_plain": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 415
+    },
+    "valid": {
+      "keys": {
+        "draft": {
+          "created_at": "string",
+          "dataset_id": [
+            "null",
+            "string"
+          ],
+          "draft_id": "string",
+          "items": {
+            "[]": [
+              {
+                "id": "string",
+                "judgment": {
+                  "chunk_text": "string",
+                  "item_id": "string",
+                  "language": "string",
+                  "query": "string"
+                },
+                "review": [
+                  "null",
+                  "object"
+                ],
+                "source_id": "string"
+              }
+            ]
+          },
+          "label_provenance": {
+            "audit_sample_sha256": "string",
+            "blind_review": "boolean"
+          },
+          "language": "string",
+          "notes": "string",
+          "sources": {
+            "[]": []
           },
           "status": "string",
           "task": "string",

@@ -471,6 +471,10 @@ def examples(seed=_blocked):
     post("labels/drafts/<id>/finalize", {}, setup=lambda: seed("labels/drafts/<id>/review"), **label)
     get("labels/datasets", setup=lambda: seed("labels/drafts/<id>/finalize"))
 
+    audit_rows = [{"item_id": f"audit-{grade}", "query": QUERY, "language": "en",
+                   "chunk_text": QUERY, "model_grade": grade} for grade in (0, 1, 2)]
+    post("labels/retrieval-relevance-audits", {"rows": audit_rows})
+
     unknown_video = {"video_id": MISSING}
     video = {"video_id": VIDEO}
     post("summaries/transcript", video, unknown=unknown_video)
