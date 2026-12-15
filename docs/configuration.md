@@ -252,6 +252,7 @@ when FastAPI and the factory are available, mapping `{id}` to `<id>`.
 To register FastAPI, define `create_app`, add `fastapi` to `TRANSPORTS` and
 return a `send` wrapper from `_adapter` using
 `TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000))`.
+Attach the pipeline seed as `send.seed_curation` for the summary cases.
 Allow the client's own event loop thread, keep service workers disabled, and
 clear client cookies between requests so omitted credentials stay absent.
 

@@ -205,10 +205,14 @@ def _adapter(root, patch, transport, route=None):
     (root / "media").mkdir(exist_ok=True)
     (root / "media/boat.m4a").write_bytes(b"synthetic audio")
     (root / "boat.mp4").write_bytes(b"synthetic video")
-    if route in ("GET /v1/evidence-curation/runs", "GET /v1/evidence-curation/manifest",
-                 "GET /v1/evidence-curation/inferences"):
+
+    def seed_curation():
         run_curation_pipeline(library=library, data_dir=root, dataset_id="boat",
                               dataset_version="v1", video_id=VIDEO, language="en", limit=1)
+
+    if route in ("GET /v1/evidence-curation/runs", "GET /v1/evidence-curation/manifest",
+                 "GET /v1/evidence-curation/inferences"):
+        seed_curation()
 
     def add_video(video_id, **kwargs):
         if video_id != "AAAAAAAAAAA":
@@ -251,7 +255,9 @@ def _adapter(root, patch, transport, route=None):
     })
     if transport == "stdlib":
         patch.setattr(local_api, "SERVICE", service)
-        return _socket_transport(local_api.Handler, start)
+        send = _socket_transport(local_api.Handler, start)
+        send.seed_curation = seed_curation
+        return send
     raise ValueError(f"Unknown transport: {transport}")
 
 
@@ -630,6 +636,10 @@ def capture(send, route, *, bodyless=False):
                 assert result["retrieval_details"]["video_routing"]["stages"]
             if key == "POST /v1/ask":
                 assert result["citations"] and result["retrieved_chunks"] and result["sources"]
+        if key == "GET /v1/evidence-curation/summary":
+            empty = record("empty", status=200)
+            assert empty["latest_run"] is None and empty["report"] == {}
+            send.seed_curation()
         ids = _resolve(options.get("jobs"))
         result = record("valid", status=BOUNDARY.get(key))
         if ids:
@@ -860,3 +870,13 @@ def test_update_preserves_nullable_contracts(tmp_path):
     update(tmp_path, inventory, nullable)
     update(tmp_path, inventory, concrete, allow_breaking=True)
     assert json.loads(output.read_text()) == concrete
+
+
+def test_curation_summary_contracts(expected):
+    cases = expected["GET /v1/evidence-curation/summary"]
+    populated = cases["valid"]["keys"]
+    assert populated["report"]["generated_at"] == "string"
+    assert populated["latest_run"]["pipeline_run_id"] == "string"
+    empty = cases["empty"]["keys"]
+    assert empty["report"] == {}
+    assert empty["latest_run"] == ["null", "object"]

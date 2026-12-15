@@ -636,6 +636,10 @@ through `/v1/feedback/search-review`. The commands are in the
 evidence artifacts with heuristic quality signals, topic tags, retrieval
 eligibility, and a quality report. It calls no external services.
 
+The [API contract tests](configuration.md#api-contract-tests) check
+`GET /v1/evidence-curation/summary` before and after a synthetic pipeline run,
+including the report timestamp and latest run ID.
+
 ```bash
 python pipelines/curate_evidence.py \
   --dataset-id demo_transcript_evidence \
