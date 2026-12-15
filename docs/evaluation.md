@@ -60,16 +60,23 @@ before navigation rather than inventing affected questions. Question views group
 ## Local API contract
 
 Run `HF_HUB_OFFLINE=1 .venv/bin/python -m pytest tests/test_api_contract.py -q`
-to compare the Handler's routes and HTTP responses with `tests/fixtures/api_contract/`.
-The inventory checks `/v1` routes in every `do_*` handler. The tests stub external
-calls and run bodyless POSTs in a separate synthetic library so both subscription
-dry runs see a fresh feed. They check status codes and existing key types, including
-error fields and individual jobs. Job lists are matched by the IDs returned at
-creation, independent of list length or order. New response keys produce a warning.
+to check the routes in `tests/fixtures/api_contract/routes.json` plus session,
+OPTIONS and unknown-path behavior. Each route gets a synthetic library. Bodyless
+POSTs run separately. The suite checks browser rejections, status codes, nested
+keys and distinct array item shapes. Added keys warn. Removed keys and changed
+types fail. Nullable fields can allow both `null` and a concrete type.
 
-For an intentional contract change, update the request examples in
-`tests/test_api_contract.py`, run `.venv/bin/python scripts/update_api_contract.py`
-and review the diffs in `routes.json` and `shapes.json` before committing.
+The Handler scan runs separately while the class exists. With FastAPI installed,
+`test_fastapi_routes_match_inventory` checks `local_api.create_app().routes` when
+the factory exists, mapping `{id}` to `<id>`. To run both transports, add `fastapi`
+to `TRANSPORTS` and return a `send` wrapper from `_adapter` using
+`TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000))`.
+Allow the client's own event loop thread, keep service workers disabled, and
+clear client cookies between requests so omitted credentials stay absent.
+
+For intentional changes, edit the examples in `tests/test_api_contract.py` and run
+`.venv/bin/python scripts/update_api_contract.py`. Review additions and both fixture
+diffs. Use `--allow-breaking` only after reviewing removals, type or status changes.
 
 ## Offline benchmark
 

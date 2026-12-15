@@ -1,33 +1,35 @@
-"""Offline characterization of the local Handler's /v1 HTTP contract.
-
-Status, existing top-level keys and their JSON types are required. Extra keys
-produce a notice but do not fail the test. Apply the same rule inside error
-and job envelopes. Values, array lengths and generated IDs are not snapshots.
-Regenerate intentionally with scripts/update_api_contract.py.
-"""
+"""Offline HTTP contracts. Only the adapter and inventory checks know the server."""
 
 import ast
 import inspect
 import json
+import os
 import re
 import socket
 import subprocess
 import threading
 import warnings
-from functools import partial
+from concurrent.futures import Future
+from functools import cache, partial
+from http.client import HTTPResponse
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
 
-from local_preview import audio_ingest, catalog_client, eval_generator, feeds, label_drafts
+from local_preview import catalog_client, environment, feeds
 from multilingual.video_library import VideoLibrary
+from tests.api_contract_shapes import changes, shape
 from tests.test_catalog_client import page
-from tests.test_eval_generator_api import _request, local_api
 from tests.test_feeds import RSS
+
+# Import without constructing the user's library or loading local credentials.
+with pytest.MonkeyPatch.context() as patch:
+    patch.setenv("YT_RAG_SKIP_GLOBAL_SERVICE", "1")
+    patch.setattr(environment, "load_app_environment", lambda root: None)
+    from local_preview import local_api
 
 FIXTURES = Path(__file__).parent / "fixtures" / "api_contract"
 VIDEO = "pod_0123456789abcdef"
@@ -35,6 +37,11 @@ OTHER = "pod_fedcba9876543210"
 MISSING = "pod_0000000000000000"
 QUERY = "Fold a paper boat"
 FEED = "https://radio.example/feed"
+ORIGIN = "http://127.0.0.1:8000"
+INVENTORY = json.loads((FIXTURES / "routes.json").read_text())
+# Boundary and fallback behavior is independent of registered /v1 endpoints.
+BOUNDARY = {"GET /browser-session": 200, "OPTIONS /v1/ask": 204, "GET /v1/not-a-route": 404}
+TRANSPORTS = ["stdlib"]
 
 
 def _expand_pattern(pattern):
@@ -80,9 +87,9 @@ def _paths(condition):
         yield prefix + "<id>" + (suffix or "")
 
 
-def routes():
+def _handler_routes(source):
     """Enumerate method/path pairs independently of the HTTP examples."""
-    handler = ast.parse(inspect.getsource(local_api.Handler)).body[0]
+    handler = ast.parse(source).body[0]
     found = set()
     for method in handler.body:
         if not isinstance(method, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -150,28 +157,24 @@ def _model_reply(*, provider, model, user_message, **kwargs):
     return {"text": json.dumps(result), "provider": provider, "model": model}
 
 
-def _install_service(root, patch):
+def _adapter(root, patch, transport):
+    """All runtime wiring for LocalRAGService and the current HTTP server."""
+    root.mkdir(parents=True, exist_ok=True)
+    # Local routing, provider and model preferences must not change the contract.
+    for name in list(os.environ):
+        if name.startswith("YT_RAG_") and name != "YT_RAG_SKIP_GLOBAL_SERVICE":
+            patch.delenv(name)
     patch.setenv("HF_HUB_OFFLINE", "1")
     patch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
     patch.setenv("YT_RAG_LABEL_WORKSPACE", str(root))
     patch.setenv("YT_RAG_STT_ENGINE", "faster_whisper")
     patch.setenv("YT_RAG_STT_CPU_THREADS", "1")
-    patch.delenv("YT_RAG_RERANKER", raising=False)
-    # The synchronous socket-pair harness reads only after Handler returns.
-    # Bound writes so growing responses cannot hang the test on small buffers.
-    pair = socket.socketpair
-
-    def sockets():
-        client, server = pair()
-        server.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
-        server.settimeout(2)
-        return client, server
-
-    patch.setattr(socket, "socketpair", sockets)
+    # Suppress worker launches in every domain, even with imported Thread aliases.
+    start = threading.Thread.start
+    patch.setattr(threading.Thread, "start", lambda self: None)
     patch.setattr(socket.socket, "connect", _blocked)
     patch.setattr(socket, "getaddrinfo", _blocked)
     patch.setattr(subprocess, "Popen", _blocked)
-    patch.setattr(local_api.Handler, "log_message", lambda *args: None)
     patch.setattr(local_api, "ROOT_DIR", root)
     patch.setattr(local_api.CLI_LLM, "installed", lambda: [])
     patch.setattr(local_api.CLI_LLM, "text_response", _blocked)
@@ -194,21 +197,21 @@ def _install_service(root, patch):
             raise ValueError("Unknown synthetic video")
         return video_id
 
-    library.add_video = add_video
-    library.backfill_source_metadata = Mock()
-    engine = SimpleNamespace(library=library, model="fixture")
+    patch.setattr(library, "add_video", add_video, raising=True)
+    patch.setattr(library, "backfill_source_metadata", Mock(), raising=True)
+    engine = SimpleNamespace(library=library, model="fixture", search=library.search)
     # Never look up legacy state in the checkout.
-    patch.setattr(local_api.LocalRAGService, "_load_feedback", lambda self: None)
-    patch.setattr(local_api.LocalRAGService, "_load_ask_history", lambda self: None)
+    patch.setattr(local_api.LocalRAGService, "_load_feedback", lambda self: None, raising=True)
+    patch.setattr(local_api.LocalRAGService, "_load_ask_history", lambda self: None, raising=True)
     service = local_api.LocalRAGService(engine=engine, data_dir=root)
-    service.legacy_ingest_log_path = root / "legacy.log"
-    service._local_ocr_data_dir = lambda: root
-    service._study_provider_available = lambda provider: False
-    service._llm_text_response = _model_reply
-    service._summarize_transcript_single_pass = lambda **kw: {
+    patch.setattr(service, "legacy_ingest_log_path", root / "legacy.log", raising=True)
+    patch.setattr(service, "_local_ocr_data_dir", lambda: root, raising=True)
+    patch.setattr(service, "_study_provider_available", lambda provider: False, raising=True)
+    patch.setattr(service, "_llm_text_response", _model_reply, raising=True)
+    patch.setattr(service, "_summarize_transcript_single_pass", lambda **kw: {
         "items": [{"title": QUERY, "tldr": QUERY, "anchor_text": QUERY}],
         "provider": kw["provider"], "model": kw["model"], "strategy": "single_pass",
-    }
+    }, raising=True)
 
     def fetch(url, **kwargs):
         feeds.split_http_url(url)
@@ -216,9 +219,10 @@ def _install_service(root, patch):
 
     patch.setattr(local_api, "preview_feed", partial(feeds.preview_feed, fetch=fetch))
     store = local_api.SubscriptionStore(service.runtime_data_dir, fetch=fetch)
-    service.subscription_store = lambda: store
+    patch.setattr(service, "subscription_store", lambda: store, raising=True)
     generator = service._eval_generator_service()
-    generator.codex_runner.capabilities = lambda **kw: {"available": True, "authenticated": True}
+    patch.setattr(generator.codex_runner, "capabilities",
+                  lambda **kw: {"available": True, "authenticated": True}, raising=True)
     generator._write_json(generator._draft_path("draft_boat"), {
         "draft_id": "draft_boat", "status": "pending_review", "cases": [{
             "id": "case_a", "language": "en", "query": QUERY, "query_type": "keyword",
@@ -227,117 +231,102 @@ def _install_service(root, patch):
             "review": {"decision": "pending"},
         }],
     })
-    patch.setattr(local_api, "SERVICE", service)
-    # Jobs are created and read back in their queued state. Never run workers.
-    for module in (audio_ingest, eval_generator, label_drafts, local_api):
-        patch.setattr(module, "threading", Mock(wraps=threading, Thread=Mock()))
+    if transport == "stdlib":
+        patch.setattr(local_api, "SERVICE", service)
+        return _socket_transport(local_api.Handler, start)
+    raise ValueError(f"Unknown transport: {transport}")
 
 
-def _keys(obj):
-    types = {str: "string", bool: "boolean", int: "number", float: "number",
-             list: "array", dict: "object", type(None): "null"}
-    return {key: types[type(value)] for key, value in obj.items()}
+def _socket_transport(handler, start):
+    """Drain concurrently so neither request nor response must fit a socket buffer."""
+    def send(method, path, body=None, headers=None):
+        data = json.dumps(body).encode() if body is not None else b""
+        fields = {"Host": "127.0.0.1:8000", "Connection": "close"}
+        if method not in ("GET", "OPTIONS"):
+            fields.update({"Content-Type": "application/json", "Content-Length": str(len(data))})
+        fields.update(headers or {})
+        lines = [f"{method} {path} HTTP/1.1", *(f"{k}: {v}" for k, v in fields.items())]
+        request = ("\r\n".join(lines) + "\r\n\r\n").encode("ascii") + data
+        client, server = socket.socketpair()
+        result = Future()
+
+        def exchange():
+            try:
+                client.sendall(request)
+                with HTTPResponse(client) as response:
+                    response.begin()
+                    result.set_result((response.status, response.headers, response.read()))
+            except Exception as exc:
+                result.set_exception(exc)
+
+        with client, server:
+            client.settimeout(10)
+            server.settimeout(10)
+            thread = threading.Thread(target=exchange, daemon=True)
+            start(thread)  # Only the transport may start a real thread.
+            try:
+                handler(server, ("127.0.0.1", 50000),
+                        SimpleNamespace(server_address=("127.0.0.1", 8000)))
+            finally:
+                server.close()
+                thread.join(timeout=11)
+            return result.result(timeout=0)
+
+    return send
 
 
-def _response(method, path, body, headers):
-    if method != "GET" and body is None:
-        headers = {**headers, "Content-Type": "application/json"}
-    status, response_headers, raw = _request(
-        method, path, body, request_headers=headers, authenticated=False
-    )
-    media_type = response_headers["Content-Type"].split(";")[0]
-    shape = {"status": status}
-    if media_type == "application/json":
-        payload = json.loads(raw)
-        shape["keys"] = _keys(payload)
-        if method == "POST" and path == "/v1/ingest/videos" and payload.get("jobs"):
-            shape["job"] = _keys(payload["jobs"][0])
-        for key in ("error", "job"):
-            if isinstance(payload.get(key), dict):
-                shape[key] = _keys(payload[key])
-    else:
-        assert raw
-        shape["content_type"] = media_type
-        payload = None
-        if media_type == "application/x-ndjson":
-            shape["row"] = _keys(json.loads(raw.splitlines()[0]))
-    return shape, payload
+def test_handler_routes_match_inventory():
+    if getattr(local_api, "Handler", None) is None:
+        pytest.skip("stdlib handler retired")
+    assert _handler_routes(inspect.getsource(local_api.Handler)) == INVENTORY
 
 
-def _exercise(*, bodyless):
-    """Use IDs issued over HTTP so subsequent requests target real resources."""
-    status, headers, raw = _request("GET", "/browser-session")
-    assert status == 200
-    session = {
-        "Origin": "http://127.0.0.1:8000",
-        "Cookie": headers["Set-Cookie"].split(";", 1)[0],
-        "X-CSRF-Token": json.loads(raw)["csrf_token"],
-    }
-    shapes = {}
-    job_ids = {}
+def test_new_handler_methods():
+    assert _handler_routes("""
+class Handler:
+    def do_PATCH(self):
+        if path in ("/v1/items", "/v10/items", "/health"):
+            pass
+""") == ["PATCH /v1/items"]
 
-    def probe(method, path, body=None, *, setup=False, resource=None, missing="missing",
-              unknown=None, invalid_query=None):
-        route = method + " " + path.split("?")[0]
-        assert route not in shapes, route
-        cases = shapes[route] = {}
-        assert ("<id>" in path) == bool(resource), route
-        target = path.replace("<id>", resource) if resource else path
 
-        def record(case, url=target, data=body, auth=session):
-            shape, payload = _response(method, url, data, auth)
-            cases[case] = shape
-            if method == "POST" and "job" in shape and not bodyless:
-                job = payload["job"] if "job" in payload else payload["jobs"][0]
-                job_ids.setdefault(path, {})[case] = job["job_id"]
-            if case == "valid":
-                assert 200 <= shape["status"] < 300, (route, payload)
-            elif case in ("no_cookie", "no_csrf"):
-                assert shape["status"] == 403, (route, case, payload)
-            else:
-                assert shape["status"] < 500, (route, case, payload)
-            return payload
+def _fastapi_routes(app):
+    return sorted({
+        f"{method} " + re.sub(r"\{[^{}]+\}", "<id>", route.path)
+        for route in app.routes
+        if route.path == "/v1" or route.path.startswith("/v1/")
+        for method in route.methods or ()
+        if method not in ("HEAD", "OPTIONS")
+    })
 
-        if bodyless:
-            # Replay only the setup requests needed by later probes.
-            if method == "POST":
-                record("missing_body", data=None)
-            return record("valid") if setup else None
-        if method != "GET":
-            for case, omitted in (("no_cookie", "Cookie"), ("no_csrf", "X-CSRF-Token")):
-                record(case, auth={k: v for k, v in session.items() if k != omitted})
-        if method == "POST":
-            record("invalid_body", data=[])
-        if invalid_query:
-            record("invalid_query", path.split("?")[0] + "?" + invalid_query)
-        if resource:
-            record("unknown_id", path.replace("<id>", missing))
-        unknown_case = "unknown_item" if resource else "unknown_id"
-        if isinstance(unknown, str):
-            record(unknown_case, target.split("?")[0] + "?" + unknown)
-        elif unknown:
-            record(unknown_case, data={**body, **unknown})
-        return record("valid")
 
-    def get(path, **options):
-        return probe("GET", "/v1/" + path, **options)
+def test_fastapi_routes_match_inventory():
+    pytest.importorskip("fastapi")
+    factory = getattr(local_api, "create_app", None)
+    if not callable(factory):
+        pytest.skip("awaiting local_api.create_app()")
+    assert _fastapi_routes(factory()) == INVENTORY
 
-    def post(path, body, **options):
-        return probe("POST", "/v1/" + path, body, **options)
 
-    def seed(path, body, **options):
-        return post(path, body, setup=True, **options)
+def test_fastapi_templates():
+    app = SimpleNamespace(routes=[
+        SimpleNamespace(path="/v1/jobs/{job_id}", methods={"GET", "HEAD"}),
+        SimpleNamespace(path="/docs", methods={"GET"}),
+    ])
+    assert _fastapi_routes(app) == ["GET /v1/jobs/<id>"]
 
-    def get_jobs(path, *sources):
-        if bodyless:
-            return
-        rows = {row["job_id"]: row for row in get(path)["jobs"]}
-        shape = shapes["GET /v1/" + path]["valid"]
-        for source in sources or (path,):
-            for case, job_id in job_ids["/v1/" + source].items():
-                assert job_id in rows, (path, source, case)
-                shape[f"jobs.{source}.{case}"] = _keys(rows[job_id])
 
+def examples(seed=_blocked):
+    """Describe requests lazily. Only the selected route resolves its HTTP prerequisites."""
+    routes = {}
+
+    def add(method, path, body=None, **options):
+        key = f"{method} /v1/{path}"
+        assert key not in routes
+        routes[key] = dict(body=body, **options)
+
+    get = partial(add, "GET")
+    post = partial(add, "POST")
     for path in ("health", "llm-options", "workspace/settings", "stt/capabilities",
                  "videos", "evidence-curation/summary", "eval-generator/capabilities"):
         get(path)
@@ -348,68 +337,90 @@ def _exercise(*, bodyless):
     get("evidence-curation/manifest", invalid_query="limit=bad", unknown="video_id=missing")
     get("evidence-curation/inferences", invalid_query="limit=bad", unknown="evidence_id=missing")
 
+    def subscription():
+        return seed("subscriptions")["subscription"]["id"]
+
     post("feeds/preview", {"url": FEED})
-    sub = seed("subscriptions", {"url": FEED}, unknown={"id": "missing"})["subscription"]["id"]
-    get("subscriptions")
-    single = post("subscriptions/<id>/poll", {"dry_run": True}, resource=sub)
-    batch = post("subscriptions/poll-all", {"dry_run": True})
-    if not bodyless:
-        # Both dry runs should discover the fixture release without consuming it.
-        poll = single["poll"]
-        assert poll["dry_run"] is True and poll["new_count"] > 0
-        assert any(
-            p["subscription_id"] == sub and p["dry_run"] is True and p["new_count"] > 0
-            for p in batch["polls"]
-        )
+    post("subscriptions", {"url": FEED}, unknown={"id": "missing"})
+    get("subscriptions", setup=subscription)
+    post("subscriptions/<id>/poll", {"dry_run": True}, resource=subscription)
+    post("subscriptions/poll-all", {"dry_run": True}, setup=subscription)
     get("releases", invalid_query="since=bad")
-    probe("DELETE", "/v1/subscriptions/<id>", resource=sub)
+    add("DELETE", "subscriptions/<id>", resource=subscription)
+
+    def jobs(*sources):
+        def setup():
+            ids = {}
+            for source in sources:
+                for case in ("valid", "unknown_id"):
+                    payload = seed(source, case)
+                    job = payload.get("job") or (payload.get("jobs") or [None])[0]
+                    if job:
+                        ids[f"{source}.{case}"] = job["job_id"]
+            return ids
+        return setup
 
     post("ingest/videos", {"url": "https://www.youtube.com/watch?v=AAAAAAAAAAA"},
          unknown={"url": "BBBBBBBBBBB"})
-    audio = seed("ingest/audio", {"kind": "rss_episode", "feed_url": FEED,
-                                  "guid": "fold-1", "language": "en"}, unknown={"guid": "missing"})
-    get_jobs("ingest/jobs", "ingest/videos", "ingest/audio")
-    get("ingest/jobs/<id>", resource=audio["job"]["job_id"])
-    get("logs/ingest-jobs", invalid_query="limit=bad", unknown="job_id=missing")
-    ocr = seed("local-video-ocr/jobs", {"video_id": "boat", "video_path": "boat.mp4"},
-               unknown={"video_id": "missing"})
-    get_jobs("local-video-ocr/jobs")
-    get("local-video-ocr/jobs/<id>", resource=ocr["job"]["job_id"])
+    post("ingest/audio", {"kind": "rss_episode", "feed_url": FEED,
+                          "guid": "fold-1", "language": "en"}, unknown={"guid": "missing"})
+    get("ingest/jobs", jobs=jobs("ingest/videos", "ingest/audio"))
+    get("ingest/jobs/<id>", resource=lambda: seed("ingest/audio")["job"]["job_id"])
+    get("logs/ingest-jobs", invalid_query="limit=bad", unknown="job_id=missing",
+        setup=lambda: seed("ingest/videos"))
+    post("local-video-ocr/jobs", {"video_id": "boat", "video_path": "boat.mp4"},
+         unknown={"video_id": "missing"})
+    get("local-video-ocr/jobs", jobs=jobs("local-video-ocr/jobs"))
+    get("local-video-ocr/jobs/<id>", resource=lambda: seed("local-video-ocr/jobs")["job"]["job_id"])
     get("local-video-ocr/videos/<id>", resource="boat")
 
-    report = seed("evaluation/reports", {"run_id": "boat", "arms": {"direct": {}}})
-    get("evaluation/reports")
-    get("evaluation/reports/<id>", resource=report["report"]["id"], missing="0" * 64)
+    post("evaluation/reports", {"run_id": "boat", "arms": {"direct": {}}})
+    get("evaluation/reports", setup=lambda: seed("evaluation/reports"))
+    get("evaluation/reports/<id>", resource=lambda: seed("evaluation/reports")["report"]["id"],
+        missing="0" * 64)
 
-    generator = seed("eval-generator/jobs", {"video_ids": [VIDEO]}, unknown={"video_ids": [MISSING]})
-    get_jobs("eval-generator/jobs")
-    get("eval-generator/jobs/<id>", resource=generator["job"]["job_id"])
+    post("eval-generator/jobs", {"video_ids": [VIDEO]}, unknown={"video_ids": [MISSING]})
+    get("eval-generator/jobs", jobs=jobs("eval-generator/jobs"))
+    get("eval-generator/jobs/<id>", resource=lambda: seed("eval-generator/jobs")["job"]["job_id"])
     get("eval-generator/drafts")
     draft = {"resource": "draft_boat", "missing": "draft_missing"}
     get("eval-generator/drafts/<id>", **draft)
     review = {"decisions": [{"id": "case_a", "decision": "approved"}]}
-    seed("eval-generator/drafts/<id>/review", review, **draft)
-    result = seed("eval-generator/drafts/<id>/finalize", {}, **draft)
-    dataset = {"resource": result["dataset"]["dataset_id"], "missing": "dataset_missing"}
-    get("eval-generator/datasets")
-    get("eval-generator/datasets/<id>", **dataset)
-    get("eval-generator/datasets/<id>/export", **dataset)
+    post("eval-generator/drafts/<id>/review", review, **draft)
+    post("eval-generator/drafts/<id>/finalize", {}, **draft,
+         setup=lambda: seed("eval-generator/drafts/<id>/review"))
+
+    def dataset_id():
+        return seed("eval-generator/drafts/<id>/finalize")["dataset"]["dataset_id"]
+
+    get("eval-generator/datasets", setup=dataset_id)
+    get("eval-generator/datasets/<id>", resource=dataset_id, missing="dataset_missing")
+    get("eval-generator/datasets/<id>/export", resource=dataset_id, missing="dataset_missing")
 
     get("labels/tasks")
-    labels = seed("labels/jobs", {"task": "summary_keypoints", "source_ids": [VIDEO],
-                                  "language": "en"}, unknown={"source_ids": [MISSING]})
-    get("labels/jobs/<id>", resource=labels["job"]["job_id"])
-    audit = json.loads((FIXTURES / "judgment.json").read_text())
-    imported = seed("labels/judge-audits", {"judgments": [audit]},
-                    unknown={"judgments": [{**audit, "source_id": MISSING}]})["draft"]
-    label = {"resource": imported["draft_id"], "missing": "draft_" + "0" * 32}
-    item = imported["items"][0]["id"]
-    get("labels/drafts")
+    post("labels/jobs", {"task": "summary_keypoints", "source_ids": [VIDEO],
+                         "language": "en"}, unknown={"source_ids": [MISSING]})
+    get("labels/jobs/<id>", resource=lambda: seed("labels/jobs")["job"]["job_id"])
+    def judgment(source_id):
+        audit = json.loads((FIXTURES / "judgment.json").read_text())
+        return {"judgments": [{**audit, "source_id": source_id}]}
+
+    post("labels/judge-audits", lambda: judgment(VIDEO), unknown=lambda: judgment(MISSING))
+
+    def imported():
+        return seed("labels/judge-audits")["draft"]
+
+    def item():
+        return imported()["items"][0]["id"]
+
+    label = {"resource": lambda: imported()["draft_id"], "missing": "draft_" + "0" * 32}
+    get("labels/drafts", setup=imported)
     get("labels/drafts/<id>", **label)
-    get(f"labels/drafts/<id>/context?item={item}", unknown="item=missing", **label)
-    seed("labels/drafts/<id>/review", {"decisions": [{"id": item, "decision": "approved"}]}, **label)
-    post("labels/drafts/<id>/finalize", {}, **label)
-    get("labels/datasets")
+    get("labels/drafts/<id>/context", query=lambda: "item=" + item(), unknown="item=missing", **label)
+    post("labels/drafts/<id>/review",
+         lambda: {"decisions": [{"id": item(), "decision": "approved"}]}, **label)
+    post("labels/drafts/<id>/finalize", {}, setup=lambda: seed("labels/drafts/<id>/review"), **label)
+    get("labels/datasets", setup=lambda: seed("labels/drafts/<id>/finalize"))
 
     unknown_video = {"video_id": MISSING}
     video = {"video_id": VIDEO}
@@ -417,88 +428,197 @@ def _exercise(*, bodyless):
     post("summaries/key-areas", video, unknown=unknown_video)
     post("summaries/collection", {"source_ids": [VIDEO, OTHER]}, unknown={"source_ids": [VIDEO, MISSING]})
     post("study/generate", {**video, "mode": "topics", "provider": "local"}, unknown=unknown_video)
-    digest = seed("digest/whats-new", {"source_ids": [VIDEO]}, unknown={"source_ids": [MISSING]})["digest"]
-    get("digests")
-    ref = {"resource": digest["digest_id"], "missing": "digest_" + "0" * 32}
+    post("digest/whats-new", {"source_ids": [VIDEO]}, unknown={"source_ids": [MISSING]})
+
+    def digest():
+        return seed("digest/whats-new")["digest"]
+
+    get("digests", setup=digest)
+    ref = {"resource": lambda: digest()["digest_id"], "missing": "digest_" + "0" * 32}
     get("digest/<id>", **ref)
-    claim = digest["releases"][0]["highlights"][0]["claim_id"]
-    post("digest/<id>/feedback", {"item_id": claim, "rating": "up"},
+    post("digest/<id>/feedback",
+         lambda: {"item_id": digest()["releases"][0]["highlights"][0]["claim_id"], "rating": "up"},
          unknown={"item_id": "missing"}, **ref)
 
     for path in ("chunking/preview", "chunking/search"):
         post(path, {**video, "query": QUERY, "strategy": "time"}, unknown=unknown_video)
     query = {"query": QUERY, "retrieval_mode": "lexical", "agentic": False}
-    post("search", {**query, "video_ids": [VIDEO]}, unknown={"video_ids": [MISSING]})
+    hybrid = {**query, "retrieval_mode": "hybrid"}
+    post("search", {**query, "video_ids": [VIDEO]}, unknown={"video_ids": [MISSING]},
+         variants={"hybrid": {**hybrid, "video_ids": [VIDEO]}})
     for path in ("ask", "answer", "search-multimodal", "ask-multimodal", "answer-multimodal"):
-        post(path, {**video, **query, "source_mode": "transcript"}, unknown=unknown_video)
-    get("history/ask?limit=1", invalid_query="limit=bad", unknown="video_id=missing")
+        variants = {}
+        if path == "ask":
+            variants = {"hybrid": {**hybrid, **video},
+                        "multi_vector": {**hybrid, "video_routing": "multi_vector"}}
+        post(path, {**video, **query, "source_mode": "transcript"},
+             unknown=unknown_video, variants=variants)
+    get("history/ask", query="limit=1", invalid_query="limit=bad", unknown="video_id=missing",
+        setup=lambda: seed("ask"))
     post("feedback/search-review", {**video, **query, "label": "relevant"}, unknown=unknown_video)
-    get("feedback/search-review", invalid_query="limit=bad", unknown="video_id=missing")
-    get("feedback/videos")
-    probe("DELETE", "/v1/feedback/search-review?video_id=" + VIDEO, unknown="video_id=missing")
+    feedback = partial(seed, "feedback/search-review")
+    get("feedback/search-review", invalid_query="limit=bad", unknown="video_id=missing", setup=feedback)
+    get("feedback/videos", setup=feedback)
+    add("DELETE", "feedback/search-review", query="video_id=" + VIDEO,
+        unknown="video_id=missing", setup=feedback)
 
-    snapshot = seed("evidence/snapshots", {
+    post("evidence/snapshots", {
         "query": QUERY, "video_ids": [VIDEO], "passages": [{**video, "chunk_index": 0}],
+        "config": {"retrieval_mode": "hybrid", "k": 5, "language": "en",
+                   "retrieval_profile": "baseline_rrf", "reranker": "none"},
     }, unknown={"video_ids": [MISSING]})
-    passage = snapshot["passages"][0]["id"]
-    selection = {"snapshot_id": snapshot["snapshot_id"], "passage_ids": [passage]}
-    unknown_snapshot = {"snapshot_id": "missing"}
-    post("evidence/context", {**selection, "passage_id": passage}, unknown=unknown_snapshot)
-    estimate = seed("evidence/estimate", selection, unknown=unknown_snapshot)
-    post("evidence/answer", {**selection, "estimate_id": estimate["estimate_id"],
-                             "cost_acknowledged": True}, unknown=unknown_snapshot)
-    probe("DELETE", "/v1/videos/<id>", resource=VIDEO, missing=MISSING)
-    return shapes
+
+    def context():
+        snapshot = seed("evidence/snapshots")
+        return {"snapshot_id": snapshot["snapshot_id"], "passage_id": snapshot["passages"][0]["id"]}
+
+    def selection():
+        result = seed("evidence/context")
+        return {"snapshot_id": result["snapshot_id"], "passage_ids": [result["passages"][0]["id"]]}
+
+    def answer():
+        estimate = seed("evidence/estimate")
+        return {**selection(), "estimate_id": estimate["estimate_id"], "cost_acknowledged": True}
+
+    for name, build in (("context", context), ("estimate", selection), ("answer", answer)):
+        post("evidence/" + name, build, unknown={"snapshot_id": "missing"})
+    add("DELETE", "videos/<id>", resource=VIDEO, missing=MISSING)
+    return routes
 
 
-def _capture(*, bodyless):
-    with TemporaryDirectory(dir=FIXTURES) as directory, pytest.MonkeyPatch.context() as patch:
-        _install_service(Path(directory), patch)
-        return _exercise(bodyless=bodyless)
+def _session(send):
+    status, headers, raw = send("GET", "/browser-session")
+    assert status == 200
+    return {
+        "Origin": ORIGIN,
+        "Cookie": headers["Set-Cookie"].split(";", 1)[0],
+        "X-CSRF-Token": json.loads(raw)["csrf_token"],
+    }
 
 
-def capture():
-    """Keep POSTs that default to {} out of the valid examples' library."""
-    shapes = _capture(bodyless=False)
-    for route, cases in _capture(bodyless=True).items():
-        if "missing_body" in cases:
-            shapes[route]["missing_body"] = cases["missing_body"]
-    return shapes
+def _response(response):
+    status, headers, raw = response
+    contract = {"status": status}
+    if status == 204:
+        assert not raw
+        return contract, None
+    media_type = headers["Content-Type"].split(";")[0]
+    if media_type == "application/json":
+        payload = json.loads(raw)
+        contract["keys"] = shape(payload)
+        return contract, payload
+    assert raw
+    contract["content_type"] = media_type
+    if media_type == "application/x-ndjson":
+        contract["rows"] = shape([json.loads(line) for line in raw.splitlines()])
+    return contract, None
 
 
-def test_handler_routes():
-    assert routes() == json.loads((FIXTURES / "routes.json").read_text())
+def _security_cases(method, session):
+    yield "bad_host", {**session, "Host": "untrusted.example:8000"}, 403
+    if method in ("GET", "OPTIONS"):
+        return
+    for case, name in (("no_cookie", "Cookie"), ("no_csrf", "X-CSRF-Token"), ("no_origin", "Origin")):
+        yield case, {k: v for k, v in session.items() if k != name}, 403
+    yield "bad_origin", {**session, "Origin": "https://untrusted.example"}, 403
+    yield "cross_site", {**session, "Sec-Fetch-Site": "cross-site"}, 403
+    yield "text_plain", {**session, "Content-Type": "text/plain"}, 415
 
 
-def test_new_handler_methods(monkeypatch):
-    monkeypatch.setattr(inspect, "getsource", lambda handler: """
-class Handler:
-    def do_PATCH(self):
-        if path in ("/v1/items", "/v10/items", "/health"):
-            pass
-""")
-    assert routes() == ["PATCH /v1/items"]
+def _resolve(value):
+    return value() if callable(value) else value
 
 
-def _compare(route, expected, actual):
-    assert actual.keys() == expected.keys(), route
-    for case, baseline in expected.items():
-        current = actual[case]
-        for key, value in baseline.items():
-            where = f"{route} {case} {key}"
-            if isinstance(value, dict):
-                for field, kind in value.items():
-                    assert current[key].get(field) == kind, f"{where}.{field}"
-                added = current[key].keys() - value.keys()
-                if added:
-                    warnings.warn(f"{where} gained {sorted(added)}", stacklevel=2)
+def capture(send, route, *, bodyless=False):
+    """Exercise one route, using only IDs issued by this instance over HTTP."""
+    @cache
+    def seed(path, case="valid"):
+        return run("POST /v1/" + path, case)
+
+    @cache
+    def session():
+        return _session(send)
+
+    def run(key, only=None):
+        method, path = key.split()
+        options = requests[key]
+        _resolve(options.get("setup"))
+        resource = _resolve(options.get("resource"))
+        assert ("<id>" in path) == bool(resource), key
+        query = _resolve(options.get("query"))
+        if query:
+            path += "?" + query
+        target = path.replace("<id>", resource) if resource else path
+        body = _resolve(options["body"])
+        auth = session() if method not in ("GET", "OPTIONS") else {}
+        cases = {}
+
+        def record(case, url=target, data=body, headers=auth, status=None):
+            contract, payload = _response(send(method, url, data, headers))
+            actual = contract["status"]
+            if status is not None:
+                assert actual == status, (key, case, actual, payload)
+            elif case == "valid" or case in options.get("variants", {}):
+                assert 200 <= actual < 300, (key, case, actual, payload)
             else:
-                assert current[key] == value, where
+                assert actual < 500, (key, case, actual, payload)
+            cases[case] = contract
+            return payload
+
+        if only == "valid":
+            return record("valid")
+        if only == "unknown_id":
+            return record("unknown_id", data={**body, **options["unknown"]})
+        if bodyless:
+            record("missing_body", data=None)
+            return cases
+
+        for case, headers, code in _security_cases(method, auth):
+            record(case, headers=headers, status=code)
+        if method == "POST":
+            record("invalid_body", data=[])
+        if "invalid_query" in options:
+            record("invalid_query", path.split("?")[0] + "?" + options["invalid_query"])
+        if resource:
+            record("unknown_id", path.replace("<id>", options.get("missing", "missing")))
+        if "unknown" in options:
+            case = "unknown_item" if resource else "unknown_id"
+            unknown = _resolve(options["unknown"])
+            if isinstance(unknown, str):
+                record(case, target.split("?")[0] + "?" + unknown)
+            else:
+                record(case, data={**body, **unknown})
+        for case, data in options.get("variants", {}).items():
+            result = record(case, data=data)
+            assert result["retrieval_mode"] == data["retrieval_mode"]
+            if case == "multi_vector":
+                assert result["retrieval_details"]["video_routing"]["stages"]
+            if key == "POST /v1/ask":
+                assert result["citations"] and result["retrieved_chunks"] and result["sources"]
+        ids = _resolve(options.get("jobs"))
+        result = record("valid", status=BOUNDARY.get(key))
+        if ids:
+            rows = {row["job_id"]: row for row in result["jobs"]}
+            for source, job_id in ids.items():
+                cases["valid"]["jobs." + source] = shape(rows[job_id])
+        if key == "POST /v1/evidence/answer":
+            assert result["citations"] and result["retrieved_chunks"] and result["sources"]
+        if key in ("POST /v1/subscriptions/<id>/poll", "POST /v1/subscriptions/poll-all"):
+            polls = [result["poll"]] if "poll" in result else result["polls"]
+            sub = seed("subscriptions")["subscription"]["id"]
+            assert any(p["subscription_id"] == sub and p["dry_run"] is True and p["new_count"] > 0
+                       for p in polls)
+        return cases
+
+    requests = examples(seed)
+    requests.update({key: {"body": None} for key in BOUNDARY})
+    return run(route)
 
 
-@pytest.fixture(scope="module")
-def captured():
-    return capture()
+@pytest.fixture(params=TRANSPORTS)
+def send(request, tmp_path, monkeypatch):
+    """send(method, path, body=None, headers=None) -> (status, headers, bytes)."""
+    return _adapter(tmp_path, monkeypatch, request.param)
 
 
 @pytest.fixture(scope="module")
@@ -506,24 +626,112 @@ def expected():
     return json.loads((FIXTURES / "shapes.json").read_text())
 
 
-def test_every_route_exercised(captured, expected):
-    assert sorted(captured) == sorted(expected) == routes()
+def test_every_route_exercised(expected):
+    assert sorted(examples()) == INVENTORY
+    assert set(expected) == set(INVENTORY) | BOUNDARY.keys()
 
 
-@pytest.mark.parametrize("route", routes())
-def test_response_contract(route, captured, expected):
-    _compare(route, expected[route], captured[route])
+def _compare(route, baseline, current):
+    assert baseline.keys() == current.keys(), route
+    errors, added = changes(baseline, current, route)
+    assert not errors, "\n".join(errors)
+    if added:
+        warnings.warn("\n".join(added), stacklevel=2)
 
 
-def test_shape_compatibility():
-    baseline = {"valid": {"status": 200, "keys": {"ok": "boolean"}}}
-    extended = {"status": 200, "keys": _keys({"ok": True, "count": 1})}
-    with pytest.warns(UserWarning, match="gained.*count"):
-        _compare("example", baseline, {"valid": extended})
-    for changed in (
-        {"status": 201, "keys": {"ok": "boolean"}},
-        {"status": 200, "keys": {}},
-        {"status": 200, "keys": _keys({"ok": 1})},
-    ):
-        with pytest.raises(AssertionError):
-            _compare("example", baseline, {"valid": changed})
+@pytest.mark.parametrize("route", [*INVENTORY, *BOUNDARY])
+def test_response_contract(route, send, expected):
+    baseline = {k: v for k, v in expected[route].items() if k != "missing_body"}
+    _compare(route, baseline, capture(send, route))
+
+
+@pytest.mark.parametrize("route", [r for r in INVENTORY if r.startswith("POST ")])
+def test_missing_body(route, send, expected):
+    _compare(route, {"missing_body": expected[route]["missing_body"]}, capture(send, route, bodyless=True))
+
+
+def test_recursive_item_contract():
+    rows = [{"source": {"id": "x"}}, {"reason": "y"}]
+    baseline = shape({"rows": rows})
+    assert baseline == shape({"rows": [rows[1], *rows]})
+    extended = {"source": {"id": "z", "title": "extra"}}
+    with pytest.warns(UserWarning, match=r"rows\[\].source.title added"):
+        _compare("route", baseline, shape({"rows": [extended, rows[1]]}))
+    for changed in ([], rows[:1], [{"source": {}}, rows[1]], [*rows, {"source": {"id": 1}}]):
+        with pytest.raises(AssertionError, match=r"rows\[\]"):
+            _compare("route", baseline, shape({"rows": changed}))
+
+
+def test_nullable_contract():
+    baseline = shape({"estimated_cost": None})
+    assert baseline["estimated_cost"] == ["null", "number"]
+    for value in (None, 0.25):
+        _compare("estimate", baseline, shape({"estimated_cost": value}))
+    with pytest.raises(AssertionError, match="estimated_cost"):
+        _compare("estimate", baseline, shape({"estimated_cost": False}))
+
+
+def test_nullable_containers():
+    baseline = shape({"window": None, "video_ids_filter": None})
+    _compare("example", baseline, shape({"window": {"start": "today"}, "video_ids_filter": [VIDEO]}))
+    with pytest.raises(AssertionError, match="window"):
+        _compare("example", baseline, shape({"window": [], "video_ids_filter": None}))
+
+
+def test_worker_start_is_blocked(send):
+    worker = threading.Thread(target=lambda: None)
+    worker.start()
+    assert worker.ident is None
+
+
+def test_large_response():
+    payload = b"x" * 2**20
+
+    def handler(sock, address, server):
+        sock.recv(4096)
+        sock.sendall(b"HTTP/1.0 200 OK\r\n\r\n" + payload)
+
+    send = _socket_transport(handler, threading.Thread.start)
+    assert send("GET", "/large")[2] == payload
+
+
+@pytest.mark.parametrize("change", ["route", "key", "type", "status"])
+def test_update_guard(tmp_path, change):
+    from scripts.update_api_contract import update
+
+    route = "GET /v1/boat"
+    inventory = [route]
+    current = {route: {"valid": {"status": 200, "keys": shape({"items": [{"id": 1}]})}}}
+    routes_file = tmp_path / "routes.json"
+    shapes_file = tmp_path / "shapes.json"
+    routes_file.write_text(json.dumps(inventory))
+    shapes_file.write_text(json.dumps(current))
+    original = [routes_file.read_bytes(), shapes_file.read_bytes()]
+    if change == "route":
+        inventory, current = [], {}
+    elif change == "status":
+        current[route]["valid"]["status"] = 201
+    else:
+        row = {} if change == "key" else {"id": "string"}
+        current[route]["valid"]["keys"] = shape({"items": [row]})
+    with pytest.raises(SystemExit, match="--allow-breaking"):
+        update(tmp_path, inventory, current)
+    assert [routes_file.read_bytes(), shapes_file.read_bytes()] == original
+    update(tmp_path, inventory, current, allow_breaking=True)
+    assert json.loads(routes_file.read_text()) == inventory
+    assert json.loads(shapes_file.read_text()) == current
+
+
+def test_update_reports_additions(tmp_path, capsys):
+    from scripts.update_api_contract import update
+
+    route = "GET /v1/boat"
+    (tmp_path / "routes.json").write_text(json.dumps([route]))
+    baseline = {route: {"valid": {"keys": shape({"items": [{"id": 1}]})}}}
+    (tmp_path / "shapes.json").write_text(json.dumps(baseline))
+    current = {route: {"valid": {"keys": shape({"items": [{"id": 1, "extra": True}]})}},
+               "GET /v1/new": {}}
+    update(tmp_path, list(current), current)
+    output = capsys.readouterr().out
+    assert "route added: GET /v1/new" in output
+    assert "items[].extra added" in output
