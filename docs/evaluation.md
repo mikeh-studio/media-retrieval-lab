@@ -57,29 +57,6 @@ Metric drilldowns expose recorded question answers, canonical citations and safe
 tool summaries. Where a report lacks metric-contribution links, the UI says so
 before navigation rather than inventing affected questions. Question views group recorded workflow attempts by question and version comparisons scope them to the selected workflow.
 
-## Local API contract
-
-Run `HF_HUB_OFFLINE=1 .venv/bin/python -m pytest tests/test_api_contract.py -q`
-to check the routes in `tests/fixtures/api_contract/routes.json` plus session,
-OPTIONS and unknown-path behavior. Each route gets a synthetic library. Bodyless
-POSTs run separately. The suite checks browser rejections, status codes, nested
-keys and distinct array item shapes. Added keys warn. Removed keys and changed
-types fail. Nullable fields can allow both `null` and a concrete type.
-
-The suite requires a working transport and at least one route inventory scan.
-It scans `local_api.Handler` when present and `local_api.create_app().routes`
-when FastAPI and the factory are available, mapping `{id}` to `<id>`.
-To register FastAPI, define `create_app`, add `fastapi` to `TRANSPORTS` and
-return a `send` wrapper from `_adapter` using
-`TestClient(app, base_url="http://127.0.0.1:8000", client=("127.0.0.1", 50000))`.
-Allow the client's own event loop thread, keep service workers disabled, and
-clear client cookies between requests so omitted credentials stay absent.
-
-For intentional changes, edit the examples in `tests/test_api_contract.py` and run
-`.venv/bin/python scripts/update_api_contract.py`. The updater uses Python's
-default temporary directory for synthetic state. Review additions and both fixture
-diffs. Use `--allow-breaking` only after reviewing removals, type or status changes.
-
 ## Offline benchmark
 
 ```bash
