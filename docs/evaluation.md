@@ -181,7 +181,9 @@ judgment, grade a stratified sample blind.
    `python -m evals.label_agreement sample --labels labels.jsonl --n 100 --strata language_direction,model_grade,flagged --seed 42 --out sample.jsonl`.
    Every non-empty stratum gets at least one row when `n` allows, the rest is
    allocated in proportion to stratum size, and the same input and seed always
-   give the same sample. Rows come out shuffled.
+   give the same sample. Each shuffled row carries a stratum label encoded
+   as a JSON array of strings. The sampler rejects UTF-8
+   JSONL over the 10 MB import limit before writing the output.
 3. In **Label review**, choose **Retrieval relevance audit**, import
    `sample.jsonl`, and grade each item 0, 1 or 2 (keys `0`, `1`, `2`), with an
    optional note. The model grade, the `flagged` field and the stratum are

@@ -98,7 +98,7 @@ def test_stratified_sample_is_deterministic_and_order_independent():
     assert first == la.stratified_sample(list(reversed(rows)), 10, keys, seed=42)
     assert first != la.stratified_sample(rows, 10, keys, seed=43)
     assert len(first) == 10 and len({row["item_id"] for row in first}) == 10
-    assert all(row["stratum"].count("|") == 2 for row in first)
+    assert all(json.loads(row["stratum"]) == [str(row.get(k)) for k in keys] for row in first)
 
 
 def test_stratified_sample_covers_every_stratum_when_n_allows():
@@ -284,3 +284,16 @@ def test_cli_rejects_oversized_utf8_sample_before_writing(tmp_path, monkeypatch,
     assert la.main(args) == 1
     assert "reduce the sample size or trim the export" in capsys.readouterr().err
     assert out.read_bytes() == b"previous"
+
+
+def test_stratum_delimiters_keep_distinct_labels_and_seeds(monkeypatch):
+    from unittest.mock import Mock
+
+    rows = fixture_rows()[:2]
+    rows[0].update(left="a|b", right="c")
+    rows[1].update(left="a", right="b|c")
+    rng = Mock(wraps=la.random.Random)
+    monkeypatch.setattr(la.random, "Random", rng)
+    sample = la.stratified_sample(rows, 2, ["left", "right"], seed=42)
+    assert len({row["stratum"] for row in sample}) == 2
+    assert rng.call_args_list[0] != rng.call_args_list[1]

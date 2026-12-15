@@ -167,9 +167,10 @@ def stratified_sample(rows, n, strata_keys, seed):
     alloc = allocate({key: len(group) for key, group in groups.items()}, n)
     picked = []
     for key, group in groups.items():
-        rng = random.Random(f"{seed}|{'|'.join(key)}")
+        label = json.dumps(key, ensure_ascii=False, separators=(",", ":"))
+        rng = random.Random(f"{seed}|{label}")
         for row in rng.sample(group, alloc[key]):
-            picked.append({**row, "stratum": "|".join(key)})
+            picked.append({**row, "stratum": label})
     picked.sort(key=lambda row: row["item_id"])
     random.Random(f"{seed}|order").shuffle(picked)
     return picked
