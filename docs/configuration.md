@@ -3,6 +3,56 @@
 `local_preview/local_api.py` loads `.env`, then `.env.local`; `.env.local` wins.
 Both are gitignored, and `.env.example` is the checked-in template.
 
+## CLI
+
+From the repository root, run `pip install -e . -c requirements-security.txt`
+in a Python 3.11+ virtual environment. Use `pip install -e '.[dev]' -c requirements-security.txt`
+to include pytest and pip-audit.
+
+Run `mrl serve` and every `mrl eval NAME` runner from the root of that same
+Git checkout. Both commands exit with code 2 if the directory containing the
+imported `local_preview/` lacks a `.git` file or directory, or if the working
+directory resolves elsewhere. This keeps the library and index in `data/`
+aligned with the writer lock and evaluation path checks.
+
+`mrl doctor` and `mrl eval --list` work anywhere, including with a wheel
+install. Doctor reports a `workspace` warning when serve and eval would refuse
+to run.
+
+| Command | Behavior |
+| --- | --- |
+| `mrl serve [--host 127.0.0.1] [--port 8000] [--allow-remote]` | Start the UI and API. The defaults match `python local_preview/local_api.py`. The script still accepts a positional port. |
+| `mrl doctor [--offline] [--json]` | Check Python, runtime imports and versions, the Japanese dictionary, configured model files, ffmpeg, ffprobe, provider key presence and write access to `data/`. |
+| `mrl eval --list` | List `real_runner`, `experiments`, `summary.runner`, `stt.runner` and `digest.runner`. |
+| `mrl eval NAME [args...]` | Forward arguments and return the runner's exit code. For example, `mrl eval experiments compare --help` runs `python -m evals.experiments compare --help`. |
+
+Use `127.0.0.1`, `localhost` or `::1` for browser access. Serve checks all
+resolved addresses and binds the first one. Other hostnames or any non-loopback
+address require `--allow-remote`. Other numeric loopback addresses produce a
+warning because the [browser boundary](../BROWSER_SECURITY.md) rejects those
+Host headers. The flag leaves browser checks in place.
+
+Doctor checks model files without downloading them. `--offline` also sets
+`HF_HUB_OFFLINE=1`. It skips the embedding check when hashing is forced,
+otherwise checking `YT_RAG_EMBED_LOCAL_PATH` or the configured model and
+revision. For both embeddings and cross-encoders, `SENTENCE_TRANSFORMERS_HOME`
+selects the cache exclusively when set. Otherwise doctor uses `HF_HUB_CACHE`,
+the legacy `HUGGINGFACE_HUB_CACHE`, or the `hub/` directory under `HF_HOME`
+(by default `~/.cache/huggingface`). Doctor accepts single-file weights and
+sharded safetensors or PyTorch weights when all shards in the index are present.
+
+A missing cross-encoder is a warning unless enabled by `YT_RAG_RERANKER`
+for search or `YT_RAG_EVIDENCE_SELECTION`
+for Ask. When both are enabled, doctor checks the search model and the
+pinned Ask revision separately.
+
+Exit code 0 means all required checks passed. A failed required check returns 1.
+Missing EasyOCR, ffmpeg, ffprobe or optional provider keys only produce warnings.
+Doctor treats the placeholder keys in `.env.example` as missing.
+OCR and frame extraction need both command-line tools. Doctor doesn't test CLI
+provider logins. `--json` returns a `ready` boolean and a `checks` array with
+`name`, `status` and `detail` for each entry.
+
 ## Answer providers
 
 Search, evaluation, and the offline benchmark need no provider key. Q&A, TLDR,

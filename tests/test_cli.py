@@ -1,0 +1,399 @@
+"""Regression checks for the installed CLI's command handlers."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from http.client import HTTPConnection
+import json
+import os
+from pathlib import Path
+from queue import Queue
+import socket
+import sys
+import tomllib
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from local_preview import cli
+
+
+def test_packaging_matches_runtime(monkeypatch):
+    monkeypatch.setenv("YT_RAG_SKIP_GLOBAL_SERVICE", "1")
+    from local_preview.local_api import ASK_PROVIDERS
+
+    root = Path(__file__).resolve().parents[1]
+    requirements = {
+        line.strip() for line in (root / "requirements.txt").read_text().splitlines()
+        if line.strip() and not line.startswith(("-", "#"))
+    }
+    floors = {
+        line.split(">=")[0]: line
+        for line in (root / "requirements-security.txt").read_text().splitlines()
+        if ">=" in line and not line.startswith("#")
+    }
+    config = tomllib.loads((root / "pyproject.toml").read_text())
+    assert requirements == set(cli.DEPENDENCIES)
+    assert set(config["project"]["dependencies"]) == {floors.get(dep, dep) for dep in requirements}
+    assert floors["setuptools"] in config["build-system"]["requires"]
+    assert cli.PROVIDER_KEYS.keys() | cli.CLI_MODELS.keys() == ASK_PROVIDERS
+
+
+@pytest.mark.parametrize(
+    "args", [[], ["ingest"], ["eval"], ["eval", "unknown"], ["serve", "--port", "invalid"]]
+)
+def test_invalid_arguments(args):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(args)
+    assert exc.value.code == 2
+
+
+def test_serve(monkeypatch, capsys):
+    run = Mock(return_value=0)
+    monkeypatch.setitem(sys.modules, "local_preview.local_api", SimpleNamespace(run_server=run))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["serve", "--host", "0.0.0.0"])
+    assert exc.value.code == 2
+    assert "--allow-remote" in capsys.readouterr().err
+    run.assert_not_called()
+
+    assert cli.main(["serve"]) == 0
+    run.assert_called_once_with("127.0.0.1", 8000, socket.AF_INET)
+    assert cli.main(["serve", "--host", "::1"]) == 0
+    run.assert_called_with("::1", 8000, socket.AF_INET6)
+    assert cli.main(["serve", "--host", "0.0.0.0", "--allow-remote", "--port", "9012"]) == 0
+    run.assert_called_with("0.0.0.0", 9012, socket.AF_INET)
+
+
+def test_serve_resolves_all_addresses_and_binds_the_checked_ip(monkeypatch, capsys):
+    serve = Mock(return_value=0)
+    monkeypatch.setattr(cli, "_serve", serve)
+    answers = [
+        (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", 8000, 0, 0)),
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.0.2.1", 8000)),
+    ]
+    resolve = Mock(return_value=answers)
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["serve", "--host", "localhost"])
+    assert exc.value.code == 2
+    assert "--allow-remote" in capsys.readouterr().err
+    serve.assert_not_called()
+    answers.pop()
+    assert cli.main(["serve", "--host", "localhost"]) == 0
+    serve.assert_called_once_with("::1", 8000, socket.AF_INET6)
+    with pytest.raises(SystemExit):
+        cli.main(["serve", "--host", "alias.example"])
+    assert "localhost" in capsys.readouterr().err
+    resolve.side_effect = socket.gaierror("unknown host")
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["serve", "--host", "unknown.example", "--allow-remote"])
+    assert exc.value.code == 2
+    assert "cannot resolve" in capsys.readouterr().err
+
+
+def test_serve_warns_about_other_loopback_addresses(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "_serve", Mock(return_value=0))
+    assert cli.main(["serve", "--host", "127.0.0.2"]) == 0
+    assert "browser boundary" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
+def test_serve_static_page_over_loopback(host, monkeypatch, tmp_path):
+    if host == "::1":
+        if not socket.has_ipv6:
+            pytest.skip("IPv6 unavailable")
+        try:
+            with socket.socket(socket.AF_INET6) as probe:
+                probe.bind((host, 0))
+        except OSError as exc:
+            pytest.skip(f"IPv6 loopback unavailable: {exc}")
+
+    monkeypatch.setenv("YT_RAG_SKIP_GLOBAL_SERVICE", "1")
+    from local_preview import local_api
+
+    monkeypatch.setenv("YT_RAG_FEED_POLL_MINUTES", "0")
+    monkeypatch.setattr(local_api, "SERVICE", SimpleNamespace(subscription_store=None))
+    writer = local_api.library_writer
+    monkeypatch.setattr(local_api, "library_writer", lambda: writer(tmp_path))
+    ready = Queue()
+    serve_forever = local_api.ThreadingHTTPServer.serve_forever
+
+    def signal_ready(server):
+        ready.put(server)
+        serve_forever(server, poll_interval=0.01)
+
+    monkeypatch.setattr(local_api.ThreadingHTTPServer, "serve_forever", signal_ready)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(cli.main, ["serve", "--host", host, "--port", "0"])
+        result.add_done_callback(lambda _: ready.put(None))
+        server = ready.get(timeout=5)
+        if server is None:
+            pytest.fail(f"server exited early: {result.result()}")
+        try:
+            assert server.server_address[0] == host
+            with closing(HTTPConnection(host, server.server_port, timeout=3)) as client:
+                client.request("GET", "/index.html")
+                response = client.getresponse()
+                assert response.status == 200
+                assert response.read() == (local_api.WEB_DIR / "index.html").read_bytes()
+        finally:
+            server.shutdown()
+        assert result.result(timeout=3) == 0
+
+
+@pytest.fixture
+def doctor(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
+    for key in list(os.environ):
+        if key.startswith(("YT_RAG_EMBED", "YT_RAG_RERANK", "YT_RAG_EVIDENCE_SELECTION")):
+            monkeypatch.delenv(key)
+    monkeypatch.delenv("YT_RAG_FORCE_HASH_EMBEDDINGS", raising=False)
+    monkeypatch.delenv("SENTENCE_TRANSFORMERS_HOME", raising=False)
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "0")
+
+    def run(expected):
+        assert cli.main(["doctor", "--offline", "--json"]) == expected
+        report = json.loads(capsys.readouterr().out)
+        assert report["ready"] == (expected == 0)
+        return {row["name"]: row for row in report["checks"]}
+
+    return run
+
+
+def test_doctor_json(tmp_path, monkeypatch, capsys, doctor):
+    secret = "example-secret-do-not-log"
+    monkeypatch.setenv("OPENAI_API_KEY", secret)
+    monkeypatch.delenv("SAKANA_API_KEY", raising=False)
+    monkeypatch.setenv("FUGU_API_KEY", secret)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "")
+    monkeypatch.setattr(cli.shutil, "which", lambda _: None)
+
+    assert cli.main(["doctor", "--offline", "--json"]) == 1
+    assert os.environ["HF_HUB_OFFLINE"] == "1"
+    out, err = capsys.readouterr()
+    assert secret not in out + err
+    report = json.loads(out)
+    assert not report["ready"]
+    checks = {row["name"]: row for row in report["checks"]}
+    assert set(checks) == set(cli.DEPENDENCIES) | {
+        "python", "workspace", "dictionary", "embedding", "cross-encoder", "ffmpeg", "ffprobe", "data",
+        "chatgpt", "claude", "sakana", "codex_cli", "claude_cli",
+    }
+    assert checks["chatgpt"]["detail"] == checks["sakana"]["detail"] == "present"
+    assert checks["claude"]["detail"] == "missing"
+    assert checks["ffmpeg"]["status"] == checks["ffprobe"]["status"] == "warn"
+    assert checks["embedding"]["status"] == "error"
+    assert checks["cross-encoder"]["status"] == "warn"
+    assert not (tmp_path / "data").exists()
+
+    monkeypatch.setattr(cli, "_cached", lambda *args: True)
+    assert cli.main(["doctor"]) == 0
+    assert secret not in capsys.readouterr().out
+
+
+def test_doctor_workspace(doctor, tmp_path, monkeypatch):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    workspace = doctor(0)["workspace"]
+    assert workspace["status"] == "warn"
+    assert "mrl serve and mrl eval will refuse" in workspace["detail"]
+    (tmp_path / ".git").mkdir()
+    assert doctor(0)["workspace"]["status"] == "ok"
+    subdir = tmp_path / "subdir"
+    subdir.mkdir()
+    monkeypatch.chdir(subdir)
+    assert doctor(0)["workspace"]["status"] == "warn"
+
+
+def test_doctor_ignores_example_keys(doctor, monkeypatch):
+    from dotenv import dotenv_values
+
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    example = dotenv_values(Path(__file__).resolve().parents[1] / ".env.example")
+    for keys in cli.PROVIDER_KEYS.values():
+        for key in keys:
+            monkeypatch.setenv(key, example.get(key, ""))
+    checks = doctor(0)
+    for provider in cli.PROVIDER_KEYS:
+        assert checks[provider]["status"] == "warn"
+        assert checks[provider]["detail"] == "missing"
+    monkeypatch.setenv("FUGU_API_KEY", "configured")
+    assert doctor(0)["sakana"]["status"] == "ok"
+
+
+def test_doctor_optional_dependencies_and_hash_override(doctor, monkeypatch):
+    monkeypatch.setenv("YT_RAG_EMBED_LOCAL_PATH", "/missing")
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    monkeypatch.setattr(cli.shutil, "which", lambda _: None)
+    import_module = cli.import_module
+
+    def without_ocr(name):
+        if name == "easyocr":
+            raise ImportError
+        return import_module(name)
+
+    monkeypatch.setattr(cli, "import_module", without_ocr)
+    checks = doctor(0)
+    assert checks["embedding"]["status"] == "info"
+    assert checks["embedding"]["detail"] == "hash embeddings forced"
+    for key in ("easyocr", "ffmpeg", "ffprobe", "cross-encoder"):
+        assert checks[key]["status"] == "warn"
+
+
+@pytest.mark.parametrize("key, value", [
+    ("YT_RAG_RERANKER", "cross_encoder"), ("YT_RAG_RERANKER", " YES "),
+    ("YT_RAG_EVIDENCE_SELECTION", "cross_encoder"),
+])
+def test_doctor_requires_enabled_reranker(doctor, monkeypatch, key, value):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "on")
+    monkeypatch.setenv(key, value)
+    assert doctor(1)["cross-encoder"]["status"] == "error"
+
+
+def test_doctor_checks_search_and_ask_revisions(doctor, monkeypatch):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "true")
+    monkeypatch.setenv("YT_RAG_RERANKER", "1")
+    monkeypatch.setenv("YT_RAG_EVIDENCE_SELECTION", "cross_encoder")
+    monkeypatch.setenv("YT_RAG_RERANKER_MODEL", "org/custom")
+    assert doctor(1)["evidence-selection"]["status"] == "error"
+    monkeypatch.setenv("YT_RAG_RERANKER_REVISION", "a" * 40)
+    cached = Mock(side_effect=[True, False])
+    monkeypatch.setattr(cli, "_cached", cached)
+    checks = doctor(1)
+    assert checks["cross-encoder"]["status"] == "ok"
+    assert checks["ask-cross-encoder"]["status"] == "error"
+    assert [call.args for call in cached.call_args_list] == [
+        ("org/custom", None), ("org/custom", "a" * 40),
+    ]
+
+
+@pytest.mark.parametrize("populated", ["sentence", "hub"])
+def test_doctor_sentence_transformers_cache_precedence(doctor, tmp_path, monkeypatch, populated):
+    monkeypatch.setenv("SENTENCE_TRANSFORMERS_HOME", str(tmp_path / "sentence"))
+    monkeypatch.setenv("YT_RAG_EMBED_MODEL", "org/encoder")
+    monkeypatch.setenv("YT_RAG_RERANKER", "cross_encoder")
+    monkeypatch.setenv("YT_RAG_RERANKER_MODEL", "org/reranker")
+    for model in ("encoder", "reranker"):
+        repo = tmp_path / populated / f"models--org--{model}"
+        snapshot = repo / "snapshots/abc"
+        snapshot.mkdir(parents=True)
+        for name in ("config.json", "tokenizer.json", "model.safetensors"):
+            (snapshot / name).touch()
+        (repo / "refs").mkdir()
+        (repo / "refs/main").write_text("abc")
+
+    cached = populated == "sentence"
+    checks = doctor(0 if cached else 1)
+    for name in ("embedding", "cross-encoder"):
+        assert checks[name]["status"] == ("ok" if cached else "error")
+
+
+def test_doctor_embedding_cache_and_local_override(doctor, tmp_path, monkeypatch):
+    monkeypatch.setenv("YT_RAG_EMBED_MODEL", " org/encoder ")
+    monkeypatch.setenv("YT_RAG_EMBED_REVISION", "custom")
+    repo = tmp_path / "hub/models--org--encoder"
+    snapshot = repo / "snapshots/abc"
+    snapshot.mkdir(parents=True)
+    for name in ("config.json", "tokenizer.json", "model.safetensors"):
+        (snapshot / name).touch()
+    assert doctor(1)["embedding"]["status"] == "error"
+    (repo / "refs").mkdir()
+    (repo / "refs/custom").write_text("abc")
+    assert doctor(0)["embedding"]["status"] == "ok"
+    monkeypatch.setenv("YT_RAG_EMBED_LOCAL_PATH", str(tmp_path / "local"))
+    assert doctor(1)["embedding"]["status"] == "error"
+    (tmp_path / "local").mkdir()
+    assert doctor(1)["embedding"]["status"] == "error"
+    monkeypatch.setenv("YT_RAG_EMBED_LOCAL_PATH", str(snapshot))
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "empty"))
+    assert doctor(0)["embedding"]["status"] == "ok"
+
+
+@pytest.mark.parametrize("weights", ["model.safetensors", "pytorch_model.bin"])
+def test_doctor_requires_all_indexed_shards(doctor, tmp_path, monkeypatch, weights):
+    monkeypatch.setenv("YT_RAG_EMBED_LOCAL_PATH", str(tmp_path))
+    (tmp_path / "config.json").touch()
+    (tmp_path / "tokenizer.json").touch()
+    index = tmp_path / f"{weights}.index.json"
+    index.write_text("invalid")
+    assert doctor(1)["embedding"]["status"] == "error"
+    index.write_text('{"weight_map": {}}')
+    assert doctor(1)["embedding"]["status"] == "error"
+
+    stem, suffix = weights.split(".")
+    first = f"{stem}-00001-of-00002.{suffix}"
+    second = f"{stem}-00002-of-00002.{suffix}"
+    index.write_text(json.dumps({"weight_map": {"a": first, "b": first, "c": second}}))
+    (tmp_path / first).touch()
+    assert doctor(1)["embedding"]["status"] == "error"
+    (tmp_path / second).touch()
+    assert doctor(0)["embedding"]["status"] == "ok"
+
+
+def test_doctor_handles_broken_import_and_unwritable_data(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
+    (tmp_path / "data").write_text("not a directory")
+    monkeypatch.setattr(cli, "import_module", Mock(side_effect=ImportError("secret")))
+    assert cli.main(["doctor", "--json"]) == 1
+    out, err = capsys.readouterr()
+    assert "secret" not in out + err
+    checks = {row["name"]: row for row in json.loads(out)["checks"]}
+    assert checks["numpy"]["status"] == checks["data"]["status"] == "error"
+
+
+def test_cached_snapshot_requires_model_files(tmp_path, monkeypatch):
+    monkeypatch.delenv("SENTENCE_TRANSFORMERS_HOME", raising=False)
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
+    repo = tmp_path / "models--org--model"
+    snapshot = repo / "snapshots" / "abc"
+    snapshot.mkdir(parents=True)
+    (repo / "refs").mkdir()
+    (repo / "refs/main").write_text("abc\n")
+    (snapshot / "config.json").touch()
+    (snapshot / "tokenizer.json").touch()
+    assert not cli._cached("org/model")
+    (snapshot / "model.safetensors").touch()
+    assert cli._cached("org/model")
+    assert not cli._cached("org/model", "other")
+
+
+def test_eval_list(capsys, tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
+    assert cli.main(["eval", "--list"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "real_runner", "experiments", "summary.runner", "stt.runner", "digest.runner",
+    ]
+
+
+@pytest.mark.parametrize("args", [["serve"], *[["eval", name] for name in cli.RUNNERS]])
+@pytest.mark.parametrize("wheel", [True, False], ids=["wheel", "wrong-cwd"])
+def test_requires_same_checkout_root(monkeypatch, tmp_path, capsys, args, wheel):
+    (tmp_path / ".git").mkdir()
+    subdir = tmp_path / "vendor"
+    subdir.mkdir()
+    # Even inside a checkout, a wheel cannot inherit the enclosing .git.
+    root = subdir if wheel else tmp_path
+    monkeypatch.chdir(subdir)
+    monkeypatch.setattr(cli, "ROOT_DIR", root)
+    monkeypatch.setattr(cli, "_serve", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(cli, "import_module", Mock(side_effect=AssertionError))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(args)
+    assert exc.value.code == 2
+    error = capsys.readouterr().err
+    assert f"run mrl {args[0]} from the source checkout after `pip install -e .`" in error
+    assert f"code root {root}, cwd {subdir}" in error
+
+
+@pytest.mark.parametrize("name", cli.RUNNERS)
+def test_eval_dispatch(name, monkeypatch, tmp_path):
+    (tmp_path / ".git").touch()  # Linked worktrees use a file.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
+    runner = Mock(return_value=7)
+    monkeypatch.setitem(sys.modules, f"evals.{name}", SimpleNamespace(main=runner))
+    args = ["--", "compare", "--help", "--list", "a path"]
+    assert cli.main(["eval", name, *args]) == 7
+    runner.assert_called_once_with(args)

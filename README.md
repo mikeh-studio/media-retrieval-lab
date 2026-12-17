@@ -15,17 +15,25 @@ surrounding context or tries another search path when evidence is weak.
 
 ## Try it locally
 
-Use Python 3.11, as in CI. No private repository or provider key is needed for
-search and the offline evaluation fixture.
+### Install
+
+Use Python 3.11 or newer. Run the install commands, `mrl serve` and all
+`mrl eval NAME` runners from the **same Git checkout root**. Search and the
+offline evaluation fixture need no private repository or provider key.
 
 ```bash
 python3.11 -m venv .venv
 source .venv/bin/activate
 python -m pip install --upgrade pip setuptools -c requirements-security.txt
-python -m pip install -r requirements.txt
+pip install -e . -c requirements-security.txt
 [ -f .env.local ] || cp .env.example .env.local
-python local_preview/local_api.py
+mrl doctor
+mrl serve
 ```
+
+On a fresh install, `mrl doctor` can report missing models before the first
+start. `python local_preview/local_api.py` still starts the same server.
+See the [CLI reference](docs/configuration.md#cli).
 
 Open [the local app](http://127.0.0.1:8000/index.html), index a video with an
 available transcript, and open **Search**. The first start downloads the E5

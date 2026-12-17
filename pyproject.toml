@@ -1,0 +1,53 @@
+[build-system]
+requires = ["setuptools>=84.1.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "media-retrieval-lab"
+version = "0.1.0"
+requires-python = ">=3.11"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = [
+    "youtube-transcript-api",
+    "fugashi",
+    "unidic-lite",
+    "faiss-cpu",
+    "sentence-transformers>=6.2.0",
+    "numpy",
+    "anthropic",
+    "openai",
+    "python-dotenv>=1.2.4",
+    "easyocr",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "pip-audit"]
+
+[project.scripts]
+mrl = "local_preview.cli:main"
+
+[tool.setuptools]
+py-modules = ["browser_boundary"]
+include-package-data = false
+
+[tool.setuptools.packages.find]
+include = [
+    "local_preview", "local_preview.stt", "multilingual", "retrieval", "pipelines",
+    "evals", "evals.digest", "evals.stt", "evals.summary", "evals.video_routing",
+]
+exclude = ["tests*", "*.tests*", "e2e*", "node_modules*", "data", "reports", "evals.reports*"]
+
+[tool.setuptools.package-data]
+local_preview = ["web/**/*", "schemas/**/*.json"]
+# Only ship the public examples, even when private evaluations exist locally.
+evals = [
+    "configs/baseline.yaml", "configs/real_baseline.json",
+    "datasets/jp_core_v1.example.jsonl", "datasets/video_routing_v1.json",
+    "datasets/summary_synthetic_v1.gold.jsonl",
+    "datasets/summary_synthetic_v1.manifest.json",
+    "fixtures/jp_core_v1_corpus.json",
+    "fixtures/summary_synthetic_v1.json",
+    "fixtures/summary_synthetic_v1.judgments.jsonl",
+    "fixtures/summary_synthetic_v1.predictions.jsonl",
+]

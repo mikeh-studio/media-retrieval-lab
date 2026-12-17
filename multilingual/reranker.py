@@ -19,8 +19,15 @@ from typing import Callable, List, Optional, Sequence, Tuple
 DEFAULT_RERANKER_MODEL = "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1"
 DEFAULT_RERANKER_REVISION = "1427fd652930e4ba29e8149678df786c240d8825"
 RERANKER_MODEL_ENV = "YT_RAG_RERANKER_MODEL"
+RERANKER_ENV = "YT_RAG_RERANKER"
 DEFAULT_RERANK_CANDIDATES = 50
 LOAD_RETRY_COOLDOWN_SECONDS = 300.0
+
+
+def default_reranker_mode() -> str:
+    """Resolve the server's default search reranker without loading the model."""
+    raw = os.getenv(RERANKER_ENV, "").strip().lower()
+    return "cross_encoder" if raw in {"1", "true", "yes", "on", "cross_encoder"} else "none"
 
 
 def _sigmoid(value: float) -> float:
