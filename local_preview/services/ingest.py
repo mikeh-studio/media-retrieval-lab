@@ -189,10 +189,13 @@ class IngestServiceMixin:
     def list_videos(self):
         results = []
         # Iterate over a snapshot: title hydration and the history summary can wait
-        # (network, ask_history_lock) while an ingest adds videos to the library.
-        for video_id, data in list(self.engine.library.videos.items()):
+        # (network, ask_history_lock) while an ingest adds or deletes videos.
+        for video_id in list(self.engine.library.videos):
             self._hydrate_video_title(video_id)
-            refreshed = self.engine.library.videos.get(video_id, data)
+            refreshed = self.engine.library.videos.get(video_id)
+            if refreshed is None:
+                # Deleted while listing: skip rather than mix stale fields with live defaults.
+                continue
             source = normalize_source(
                 video_id,
                 refreshed.get("source"),

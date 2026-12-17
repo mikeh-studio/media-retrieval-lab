@@ -224,6 +224,40 @@ def test_list_videos_tolerates_videos_added_during_listing():
     assert [row["video_id"] for row in videos] == ["vid1"]
 
 
+def test_list_videos_skips_videos_deleted_during_listing():
+    class DummyLibrary:
+        def __init__(self):
+            self.videos = {
+                "vid1": {"title": "Video vid1", "language": "en", "chunks": []},
+                "vid2": {"title": "Video vid2", "language": "en", "chunks": [{"raw_text": "x"}]},
+            }
+
+        def get_video_chunking_metadata(self, video_id):
+            return {"version": "time_v1_45s_15s"}
+
+        def video_chunking_is_stale(self, video_id):
+            return False
+
+    class DummyEngine:
+        def __init__(self):
+            self.library = DummyLibrary()
+
+    service = _make_service(enabled=False)
+    service.engine = DummyEngine()
+    service.title_cache = {}
+
+    def hydrate_while_vid2_is_deleted(video_id):
+        if video_id == "vid1":
+            service.engine.library.videos.pop("vid2", None)
+
+    service._hydrate_video_title = hydrate_while_vid2_is_deleted
+    service.ask_history_summary = lambda video_id: {}
+
+    videos = service.list_videos()
+
+    assert [row["video_id"] for row in videos] == ["vid1"]
+
+
 def test_list_videos_includes_chunking_metadata():
     class DummyLibrary:
         def __init__(self):

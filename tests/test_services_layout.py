@@ -176,7 +176,7 @@ def _cls_reads(obj):
     names |= {
         node.args[1].value for node in ast.walk(tree)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
-        and len(node.args) >= 2 and isinstance(node.args[0], ast.Name) and node.args[0].id == "cls"
+        and len(node.args) == 2 and isinstance(node.args[0], ast.Name) and node.args[0].id == "cls"
         and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)
     }
     return names
@@ -195,6 +195,8 @@ def test_classmethod_host_reads():
 
     assert _self_attributes(ExampleMixin) == {"resolve_model", "default", "model"}
     assert _optional_self_attributes(ExampleMixin) == {"cache"}
+    # A getattr default makes the class lookup optional, so it is not a required class attribute.
+    assert _cls_reads(ExampleMixin) == {"resolve_model", "default", "model"}
 
 
 def test_static_override_survives_bare_api_import(monkeypatch):
