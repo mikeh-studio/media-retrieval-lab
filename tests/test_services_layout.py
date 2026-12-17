@@ -165,6 +165,23 @@ def _self_attributes(obj, context=ast.Load):
     return names
 
 
+def _cls_reads(obj):
+    """Names read through ``cls``: an instance attribute set in ``__init__`` cannot satisfy these."""
+    tree = ast.parse(dedent(inspect.getsource(obj)))
+    names = {
+        node.attr for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, ast.Load)
+        and isinstance(node.value, ast.Name) and node.value.id == "cls"
+    }
+    names |= {
+        node.args[1].value for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
+        and len(node.args) >= 2 and isinstance(node.args[0], ast.Name) and node.args[0].id == "cls"
+        and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)
+    }
+    return names
+
+
 def _optional_self_attributes(obj):
     tree = ast.parse(dedent(inspect.getsource(obj)))
     return _self_getattr_names(tree, with_default=True)
@@ -252,6 +269,8 @@ assert "local_api" not in sys.modules
         assert written <= set(mixin.REQUIRES_HOST) | set(mixin.OPTIONAL_HOST), (mixin, written)
         for name in mixin.REQUIRES_HOST:
             assert hasattr(LocalRAGService, name) or name in initialized, (mixin, name)
+        for name in _cls_reads(mixin) - set(vars(mixin)):
+            assert hasattr(LocalRAGService, name), (mixin, name, "read via cls but not a class attribute")
         for name, method in vars(mixin).items():
             if inspect.isroutine(method):
                 assert inspect.getattr_static(LocalRAGService, name) is method

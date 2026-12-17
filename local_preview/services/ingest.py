@@ -188,7 +188,9 @@ class IngestServiceMixin:
 
     def list_videos(self):
         results = []
-        for video_id, data in self.engine.library.videos.items():
+        # Iterate over a snapshot: title hydration and the history summary can wait
+        # (network, ask_history_lock) while an ingest adds videos to the library.
+        for video_id, data in list(self.engine.library.videos.items()):
             self._hydrate_video_title(video_id)
             refreshed = self.engine.library.videos.get(video_id, data)
             source = normalize_source(

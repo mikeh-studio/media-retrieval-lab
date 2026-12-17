@@ -192,6 +192,38 @@ def test_ingest_jobs_use_only_the_jobs_lock(tmp_path):
     assert service.jobs_lock.__enter__.call_count == 4
 
 
+def test_list_videos_tolerates_videos_added_during_listing():
+    class DummyLibrary:
+        def __init__(self):
+            self.videos = {"vid1": {"title": "Video vid1", "language": "en", "chunks": []}}
+
+        def get_video_chunking_metadata(self, video_id):
+            return {"version": "time_v1_45s_15s"}
+
+        def video_chunking_is_stale(self, video_id):
+            return False
+
+    class DummyEngine:
+        def __init__(self):
+            self.library = DummyLibrary()
+
+    service = _make_service(enabled=False)
+    service.engine = DummyEngine()
+    service.title_cache = {}
+    service._hydrate_video_title = lambda video_id: None
+
+    def summary_while_ingest_adds_a_video(video_id):
+        # Simulates an ingest completing while the listing waits on ask_history_lock.
+        service.engine.library.videos.setdefault("vid2", {"title": "Video vid2", "chunks": []})
+        return {}
+
+    service.ask_history_summary = summary_while_ingest_adds_a_video
+
+    videos = service.list_videos()
+
+    assert [row["video_id"] for row in videos] == ["vid1"]
+
+
 def test_list_videos_includes_chunking_metadata():
     class DummyLibrary:
         def __init__(self):
