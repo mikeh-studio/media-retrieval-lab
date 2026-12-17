@@ -3,6 +3,33 @@
 `local_preview/local_api.py` loads `.env`, then `.env.local`; `.env.local` wins.
 Both are gitignored, and `.env.example` is the checked-in template.
 
+## CLI
+
+From the repository root, run `pip install -e . -c requirements-security.txt`
+in a Python 3.11+ virtual environment. Use `pip install -e '.[dev]' -c requirements-security.txt`
+to include pytest and pip-audit. Run `mrl serve` from the checkout root.
+The library and index use `data/` in the working directory. The server finds
+`.env.local`, runtime files and caches relative to the installed source tree.
+An editable install keeps these locations together when started from the root.
+
+| Command | Behavior |
+| --- | --- |
+| `mrl serve [--host 127.0.0.1] [--port 8000] [--allow-remote]` | Start the UI and API. The defaults match `python local_preview/local_api.py`. The script still accepts a positional port. |
+| `mrl doctor [--offline] [--json]` | Check Python, runtime imports and versions, the Japanese dictionary, cached models, ffmpeg, provider key presence and write access to `data/`. |
+| `mrl eval --list` | List `real_runner`, `experiments`, `summary.runner`, `stt.runner` and `digest.runner`. |
+| `mrl eval NAME [args...]` | Forward arguments and return the runner's exit code. For example, `mrl eval experiments compare --help` runs `python -m evals.experiments compare --help`. |
+
+Non-loopback binds require `--allow-remote`. The [browser boundary](../BROWSER_SECURITY.md)
+still rejects remote clients and untrusted hosts.
+
+Doctor never downloads models. It checks the default E5 snapshot and the
+pinned cross-encoder snapshot in the Hugging Face cache. `--offline` also sets
+`HF_HUB_OFFLINE=1` for the check. Exit code 0 means all required checks passed.
+Exit code 1 includes missing model files, even when you can still start the app.
+Missing ffmpeg or optional provider keys only produce warnings. CLI providers
+use their own logins, which doctor doesn't test. `--json` returns a `ready`
+boolean and a `checks` array with `name`, `status` and `detail` for each entry.
+
 ## Answer providers
 
 Search, evaluation, and the offline benchmark need no provider key. Q&A, TLDR,

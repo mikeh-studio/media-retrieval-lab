@@ -6424,20 +6424,30 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
 
 
 def main(argv: List[str]) -> int:
+    return run_server("127.0.0.1", int(argv[1]) if len(argv) >= 2 else 8000)
+
+
+def run_server(host: str, port: int) -> int:
+    """Start the local UI and API under the library writer lock."""
     global SERVICE
-    host = "127.0.0.1"
-    port = 8000
-    if len(argv) >= 2:
-        port = int(argv[1])
+    server_class = ThreadingHTTPServer
+    if ":" in host:
+        import socket
+
+        class IPv6Server(ThreadingHTTPServer):
+            address_family = socket.AF_INET6
+
+        server_class = IPv6Server
 
     with library_writer():
         if SERVICE is None:
             SERVICE = LocalRAGService()
-        with ThreadingHTTPServer((host, port), Handler) as server:
+        with server_class((host, port), Handler) as server:
             stop_poller = start_poller(
                 SERVICE.subscription_store, os.environ.get("YT_RAG_FEED_POLL_MINUTES", "0"),
             )
-            print(f"Local preview server running at http://{host}:{port}")
+            address = f"[{host}]" if ":" in host else host
+            print(f"Local preview server running at http://{address}:{port}")
             print("Press Ctrl+C to stop")
             try:
                 server.serve_forever()
