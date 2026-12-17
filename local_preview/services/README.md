@@ -1,0 +1,17 @@
+# Local preview services
+
+`LocalRAGService` in `local_api.py` combines the domain mixins. Shared constants
+and helpers live in `_shared.py`. The service modules can be imported without
+starting the API or constructing a library.
+
+| Domain | Module |
+| --- | --- |
+| study | `study.py` (`StudyServiceMixin`) |
+| summaries | `summaries.py` (`SummaryServiceMixin`) |
+| ingest | still in local_api.py |
+| search | still in local_api.py |
+| ask | still in local_api.py |
+| labels_eval | still in local_api.py |
+| subscriptions | still in local_api.py |
+| ocr | still in local_api.py |
+| catalog | still in local_api.py |

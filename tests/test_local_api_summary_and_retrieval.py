@@ -610,7 +610,7 @@ def test_study_summary_sections_reject_transcriptless_video():
 
 
 def test_generate_study_flashcards_uses_chatgpt_when_key_is_configured(monkeypatch):
-    monkeypatch.setattr(local_api, "OpenAI", object())
+    monkeypatch.setattr("local_preview.services.study.OpenAI", object())
     monkeypatch.setenv("OPENAI_API_KEY", "openai-test-key")
     service = _make_study_service()
     captured = {}
@@ -842,7 +842,7 @@ def test_generate_study_topics_accepts_local_provider_without_llm_validation():
 
 
 def test_generate_study_topics_explain_uses_llm_when_key_is_configured(monkeypatch):
-    monkeypatch.setattr(local_api, "OpenAI", object())
+    monkeypatch.setattr("local_preview.services.study.OpenAI", object())
     monkeypatch.setenv("OPENAI_API_KEY", "openai-test-key")
     service = _make_study_service()
     captured = {}
@@ -2503,7 +2503,7 @@ def test_summary_reduce_can_copy_timestamp_string_from_map_candidate(monkeypatch
         {"text": "Place seeds in trays.", "start": 0, "end": 5},
         {"text": "Leave a gap between planters.", "start": 2797, "end": 2810},
     ]
-    monkeypatch.setattr(local_api, "SUMMARY_WINDOW_MAX_CHARS", 60)
+    monkeypatch.setattr("local_preview.services.summaries.SUMMARY_WINDOW_MAX_CHARS", 60)
     calls = []
 
     def fake_llm(*, system_prompt, user_message, **kwargs):
