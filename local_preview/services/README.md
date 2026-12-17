@@ -4,6 +4,11 @@
 and helpers live in `_shared.py`. The service modules can be imported without
 starting the API or constructing a library.
 
+Read overridable values from their owning modules at call time.
+Override `_shared.X` (provider clients and `ROOT_DIR`) or `cli_llm.CLI_LLM`, never `local_api.X`.
+Mixins hold no state and define no `__init__`. List the host members each mixin
+uses in its `REQUIRES_HOST` tuple.
+
 | Domain | Module |
 | --- | --- |
 | study | `study.py` (`StudyServiceMixin`) |

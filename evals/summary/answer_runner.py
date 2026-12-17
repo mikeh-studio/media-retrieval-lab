@@ -37,7 +37,7 @@ from evals.video_routing.replay import (
     selection_options,
     snapshot_service,
 )
-from local_preview.cli_llm import CLI_LLM
+from local_preview import cli_llm
 from local_preview.codex_runner import CodexRunnerError
 from local_preview.cross_source_labels import QUESTION_TYPES, SPLITS
 from local_preview.evidence_selection import EVIDENCE_OPTIONS
@@ -183,7 +183,7 @@ def _draft(args):
     library = LibraryRecords(args.library)
     service = LabelDraftService(
         ROOT, args.workspace / "runtime", args.workspace / "evaluation",
-        library.get, CLI_LLM.text_response, lambda: datetime.now(timezone.utc).isoformat(),
+        library.get, cli_llm.CLI_LLM.text_response, lambda: datetime.now(timezone.utc).isoformat(),
     )
     job = service.start_job(
         "multi_source_qa", args.sources, args.language, question_mix=mix,

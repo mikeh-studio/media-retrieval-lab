@@ -11,15 +11,15 @@ from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from local_preview.cli_llm import CLI_LLM, CLI_MODELS
+from local_preview import cli_llm
+from local_preview.cli_llm import CLI_MODELS
+from local_preview.services import _shared
 from local_preview.services._shared import (
     ASK_PROVIDERS,
     DEFAULT_ASK_PROVIDER,
-    ROOT_DIR,
     STUDY_DEFAULT_CARD_COUNT,
     STUDY_DEFAULT_FOCUS_PRESET,
     SUMMARY_LANGUAGES,
-    OpenAI,
     _chmod_private,
     _extract_json_payload,
     _provider_error_message,
@@ -126,6 +126,18 @@ STUDY_MODEL_PROFILES = {
 class StudyServiceMixin:
     """Build and evaluate study materials from transcript evidence."""
 
+    REQUIRES_HOST = (
+        "_coerce_summary_segments",
+        "_library_source",
+        "_llm_text_response",
+        "_load_summary_cache_rows",
+        "_read_json_file",
+        "_resolve_summary_full_transcript",
+        "_summary_source_fingerprint",
+        "engine",
+        "study_section_cache_dir",
+    )
+
     @staticmethod
     def _study_clean_text(value: str) -> str:
         return re.sub(r"\s+", " ", str(value or "")).strip()
@@ -151,15 +163,15 @@ class StudyServiceMixin:
     def _study_provider_available(self, provider: str) -> bool:
         scoped_provider = str(provider or DEFAULT_ASK_PROVIDER).strip().lower()
         if scoped_provider in CLI_MODELS:
-            return scoped_provider in CLI_LLM.installed()
+            return scoped_provider in cli_llm.CLI_LLM.installed()
         if scoped_provider == "chatgpt":
-            return OpenAI is not None and bool(
+            return _shared.OpenAI is not None and bool(
                 str(os.environ.get("OPENAI_API_KEY") or "").strip()
             )
         if scoped_provider == "claude":
             return bool(str(os.environ.get("ANTHROPIC_API_KEY") or "").strip())
         if scoped_provider == "sakana":
-            return OpenAI is not None and bool(
+            return _shared.OpenAI is not None and bool(
                 str(
                     os.environ.get("SAKANA_API_KEY")
                     or os.environ.get("FUGU_API_KEY")
@@ -260,7 +272,8 @@ class StudyServiceMixin:
         safe_video_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(video_id or "").strip())
         base_dir = getattr(self, "study_section_cache_dir", None)
         if base_dir is None:
-            base_dir = getattr(self, "cache_data_dir", ROOT_DIR / "data" / "cache") / "study_sections"
+            cache_dir = getattr(self, "cache_data_dir", _shared.ROOT_DIR / "data" / "cache")
+            base_dir = cache_dir / "study_sections"
             self.study_section_cache_dir = base_dir
         return Path(base_dir) / f"{safe_video_id or 'unknown'}.json"
 

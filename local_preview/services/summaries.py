@@ -15,6 +15,7 @@ from local_preview.collection_summary import (
     collection_embedding_fn,
     collection_source_ids,
 )
+from local_preview.services import _shared
 from local_preview.services._shared import (
     ASK_PROVIDERS,
     DEFAULT_ASK_PROVIDER,
@@ -26,9 +27,7 @@ from local_preview.services._shared import (
     _chmod_private,
     _extract_json_payload,
     _provider_error_message,
-    anthropic,
     now_iso,
-    openai,
 )
 from local_preview.summary_timestamps import parse_summary_timestamp
 from local_preview.transcript_lines import numbered_lines
@@ -52,23 +51,20 @@ SUMMARY_CACHE_VERSION = 2
 SUMMARY_PROMPT_VERSION = "3"
 SUMMARY_CACHE_KEY_PREFIX = f"prompt-{SUMMARY_PROMPT_VERSION}:"
 
-# Auth/permission/request-shape errors will fail identically on every attempt,
-# so the summary retry loop should not burn its budget re-sending them.
-_NON_RETRYABLE_LLM_ERRORS: tuple = ()
-if anthropic is not None:  # pragma: no branch
-    _NON_RETRYABLE_LLM_ERRORS += (
-        anthropic.AuthenticationError,
-        anthropic.PermissionDeniedError,
-        anthropic.NotFoundError,
-        anthropic.BadRequestError,
-    )
-if openai is not None:  # pragma: no branch
-    _NON_RETRYABLE_LLM_ERRORS += (
-        openai.AuthenticationError,
-        openai.PermissionDeniedError,
-        openai.NotFoundError,
-        openai.BadRequestError,
-    )
+
+def _is_non_retryable_llm_error(exc: Exception) -> bool:
+    """Retrying the same request cannot fix credentials, permissions or request shape."""
+    for provider in (_shared.anthropic, _shared.openai):
+        if provider is None:
+            continue
+        if isinstance(exc, (
+            provider.AuthenticationError,
+            provider.PermissionDeniedError,
+            provider.NotFoundError,
+            provider.BadRequestError,
+        )):
+            return True
+    return False
 
 
 class SummaryGenerationError(RuntimeError):
@@ -77,6 +73,16 @@ class SummaryGenerationError(RuntimeError):
 
 class SummaryServiceMixin:
     """Generate and cache summaries for local library sources."""
+
+    REQUIRES_HOST = (
+        "_llm_text_response",
+        "_resolve_llm_model",
+        "engine",
+        "generate_key_areas",
+        "library_write_lock",
+        "retrieve",
+        "summary_cache_dir",
+    )
 
     @staticmethod
     def _format_timestamp_for_prompt(seconds: float) -> str:
@@ -658,7 +664,7 @@ class SummaryServiceMixin:
                 raise
             except Exception as exc:
                 last_error = exc
-                if isinstance(exc, _NON_RETRYABLE_LLM_ERRORS):
+                if _is_non_retryable_llm_error(exc):
                     raise SummaryGenerationError(
                         f"{stage} failed with a non-retryable provider error: {exc}"
                     ) from exc

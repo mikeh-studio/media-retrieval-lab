@@ -1,8 +1,69 @@
 """Check domain imports and method lookup on the assembled service."""
 
+import ast
 import inspect
 import subprocess
 import sys
+from pathlib import Path
+from textwrap import dedent
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _local_api_bindings():
+    """Only module bindings outside the service re-exports can be patched here."""
+    source = ROOT / "local_preview" / "local_api.py"
+    names = set()
+    for node in ast.parse(source.read_text(encoding="utf-8")).body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            names.update(target.id for target in targets if isinstance(target, ast.Name))
+        elif isinstance(node, ast.Import):
+            names.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if (node.module or "").startswith("local_preview.services"):
+                continue
+            names.update(alias.asname or alias.name for alias in node.names)
+    return names
+
+
+def _local_api_patch_targets(tree):
+    for node in ast.walk(tree):
+        match node:
+            case ast.Call(
+                func=ast.Attribute(attr="setattr") | ast.Name(id="setattr"),
+                args=[target, ast.Constant(value=str(name)), *_],
+            ):
+                if isinstance(target, ast.Name) and target.id == "local_api":
+                    yield node.lineno, name
+                elif isinstance(target, ast.Attribute) and ast.unparse(target.value) == "local_api":
+                    yield node.lineno, target.attr
+            case ast.Constant(value=str(target)) if target.startswith("local_preview.local_api."):
+                name = target.removeprefix("local_preview.local_api.").split(".")[0]
+                if name:
+                    yield node.lineno, name
+
+
+def test_local_api_patch_targets():
+    bindings = _local_api_bindings()
+    for path in (ROOT / "tests").rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for line, name in _local_api_patch_targets(tree):
+            assert name in bindings, (
+                f"{path.relative_to(ROOT)}:{line}: patch {name} in its owning module"
+            )
+
+
+def _self_attributes(obj, context=ast.expr_context):
+    tree = ast.parse(dedent(inspect.getsource(obj)))
+    return {
+        node.attr for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, context)
+        and isinstance(node.value, ast.Name) and node.value.id == "self"
+    }
 
 
 def test_services_layout(monkeypatch):
@@ -14,14 +75,20 @@ import local_preview.services.study
 import local_preview.services.summaries
 assert "local_preview.local_api" not in sys.modules
 """
-    subprocess.run([sys.executable, "-c", check_imports], check=True)
+    subprocess.run([sys.executable, "-c", check_imports], check=True, cwd=ROOT)
 
     from local_preview.local_api import LocalRAGService
     from local_preview.services.study import StudyServiceMixin
     from local_preview.services.summaries import SummaryServiceMixin
 
+    initialized = _self_attributes(LocalRAGService.__init__, ast.Store)
     for mixin in (StudyServiceMixin, SummaryServiceMixin):
         assert issubclass(LocalRAGService, mixin)
+        assert "__init__" not in vars(mixin)
+        assert isinstance(mixin.REQUIRES_HOST, tuple)
+        assert set(mixin.REQUIRES_HOST) == _self_attributes(mixin).difference(vars(mixin))
+        for name in mixin.REQUIRES_HOST:
+            assert hasattr(LocalRAGService, name) or name in initialized, (mixin, name)
         for name, method in vars(mixin).items():
             if inspect.isroutine(method):
                 assert inspect.getattr_static(LocalRAGService, name) is method

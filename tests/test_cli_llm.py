@@ -30,7 +30,7 @@ def test_codex_provider_uses_stdin_and_safe_flags(monkeypatch):
     cli = CliLLM(
         codex=CodexRunner(command_runner=run, path_getter=lambda: "/fake/codex")
     )
-    monkeypatch.setattr(local_api, "CLI_LLM", cli)
+    monkeypatch.setattr("local_preview.cli_llm.CLI_LLM", cli)
     result = _make_service(enabled=False)._llm_text_response(
         provider="codex_cli",
         system_prompt="Summarize",
@@ -94,7 +94,7 @@ def test_summary_route_preserves_provider_timeout_without_retries(monkeypatch):
             }
         )
     )
-    monkeypatch.setattr(local_api, "CLI_LLM", cli)
+    monkeypatch.setattr("local_preview.cli_llm.CLI_LLM", cli)
     monkeypatch.setattr(local_api, "SERVICE", service)
     status, _, payload = _request(
         "POST",

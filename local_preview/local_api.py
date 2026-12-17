@@ -36,28 +36,25 @@ if _root_path not in sys.path:
     sys.path.insert(0, _root_path)
 
 from local_preview.environment import load_app_environment  # noqa: E402
-from local_preview.services._shared import (  # noqa: E402, F401
+from local_preview.services import _shared  # noqa: E402
+from local_preview.services._shared import (  # noqa: E402
     ASK_PROVIDERS,
     DEFAULT_ASK_PROVIDER,
     JP_CHAR_RE,
-    ROOT_DIR,
     STUDY_DEFAULT_CARD_COUNT,
     STUDY_DEFAULT_FOCUS_PRESET,
     SUMMARY_ALLOWED_POINTS,
     SUMMARY_LANGUAGES,
     SUMMARY_MAX_POINTS,
     TOKEN_RE,
-    OpenAI,
     _chmod_private,
     _extract_json_payload,
     _provider_error_message,
-    anthropic,
     now_iso,
-    openai,
 )
 
 _SKIP_GLOBAL_SERVICE = os.environ.get("YT_RAG_SKIP_GLOBAL_SERVICE", "").strip().lower()
-load_app_environment(ROOT_DIR)
+load_app_environment(_shared.ROOT_DIR)
 
 from browser_boundary import BrowserBoundary  # noqa: E402
 from local_preview.ask_telemetry import (  # noqa: E402
@@ -157,11 +154,12 @@ from local_preview.grounded_answer import (  # noqa: E402
     normalize_grounded_answer_payload,
 )
 from local_preview.eval_generator import EvalGeneratorError, EvalGeneratorService  # noqa: E402
-from local_preview.cli_llm import CLI_LLM, CLI_MODELS, resolve_cli_model  # noqa: E402
+from local_preview import cli_llm  # noqa: E402
+from local_preview.cli_llm import CLI_MODELS, resolve_cli_model  # noqa: E402
 from local_preview.codex_runner import CodexRunnerError  # noqa: E402
 from local_preview.label_drafts import LabelDraftError, LabelDraftService  # noqa: E402
 
-# Keep the original module-level service names available to API callers.
+# Keep domain definitions and the timestamp helper available to API callers.
 from local_preview.services.study import (  # noqa: E402, F401
     SAKANA_STUDY_MIN_MAX_TOKENS,
     STUDY_CARD_COUNT_MAX,
@@ -175,7 +173,6 @@ from local_preview.services.study import (  # noqa: E402, F401
     STUDY_SECTION_CACHE_VERSION,
     STUDY_SHOW_BRAND_STOPWORDS,
     STUDY_TOPIC_DETAIL_LEVELS,
-    Counter,
     StudyServiceMixin,
 )
 from local_preview.services.summaries import (  # noqa: E402, F401
@@ -197,11 +194,6 @@ from local_preview.services.summaries import (  # noqa: E402, F401
     SUMMARY_WINDOW_MAX_CHARS,
     SummaryGenerationError,
     SummaryServiceMixin,
-    _NON_RETRYABLE_LLM_ERRORS,
-    build_collection_summary,
-    collection_embedding_fn,
-    collection_source_ids,
-    numbered_lines,
     parse_summary_timestamp,
 )
 
@@ -638,7 +630,7 @@ class LocalRAGService(StudyServiceMixin, SummaryServiceMixin):
         self.feedback_lock = threading.Lock()
         self.video_router_lock = threading.Lock()
         self.video_router = None
-        data_dir = ROOT_DIR / "data" if data_dir is None else Path(data_dir)
+        data_dir = _shared.ROOT_DIR / "data" if data_dir is None else Path(data_dir)
         self.runtime_data_dir = data_dir / "runtime"
         self.cache_data_dir = data_dir / "cache"
         self.summary_cache_dir = self.cache_data_dir / "summaries"
@@ -671,7 +663,7 @@ class LocalRAGService(StudyServiceMixin, SummaryServiceMixin):
 
     @property
     def openai_client(self):
-        if OpenAI is None:
+        if _shared.OpenAI is None:
             raise ValueError(
                 "openai package is not installed. Install dependencies to use provider='chatgpt'."
             )
@@ -683,12 +675,12 @@ class LocalRAGService(StudyServiceMixin, SummaryServiceMixin):
                     "OPENAI_API_KEY environment variable is not set. "
                     "Set it to use provider='chatgpt'."
                 )
-            self._openai_client = OpenAI(api_key=api_key)
+            self._openai_client = _shared.OpenAI(api_key=api_key)
         return self._openai_client
 
     @property
     def sakana_client(self):
-        if OpenAI is None:
+        if _shared.OpenAI is None:
             raise ValueError(
                 "openai package is not installed. Install dependencies to use provider='sakana'."
             )
@@ -704,7 +696,7 @@ class LocalRAGService(StudyServiceMixin, SummaryServiceMixin):
                     "SAKANA_API_KEY environment variable is not set. "
                     "Set it to use provider='sakana'."
                 )
-            self._sakana_client = OpenAI(
+            self._sakana_client = _shared.OpenAI(
                 api_key=api_key,
                 base_url=getattr(self, "sakana_base_url", SAKANA_DEFAULT_BASE_URL),
             )
@@ -736,7 +728,7 @@ class LocalRAGService(StudyServiceMixin, SummaryServiceMixin):
                 self._audio_ingest = AudioIngestQueue(
                     library=self.engine.library,
                     write_lock=self.library_write_lock,
-                    root_dir=ROOT_DIR,
+                    root_dir=_shared.ROOT_DIR,
                     clock=now_iso,
                     store_job=self._store_job,
                     update_job=self._update_job,
@@ -873,7 +865,7 @@ class LocalRAGService(StudyServiceMixin, SummaryServiceMixin):
                 }
 
             service = EvalGeneratorService(
-                root_dir=ROOT_DIR,
+                root_dir=_shared.ROOT_DIR,
                 runtime_dir=self.runtime_data_dir,
                 video_getter=generator_video,
             )
@@ -886,13 +878,13 @@ class LocalRAGService(StudyServiceMixin, SummaryServiceMixin):
             service = getattr(self, "label_drafts", None)
             if service is None:
                 workspace = os.environ.get("YT_RAG_LABEL_WORKSPACE")
-                label_workspace = Path(workspace) if workspace else ROOT_DIR / "data"
+                label_workspace = Path(workspace) if workspace else _shared.ROOT_DIR / "data"
                 service = LabelDraftService(
-                    root_dir=ROOT_DIR,
+                    root_dir=_shared.ROOT_DIR,
                     runtime_dir=label_workspace / "runtime" if workspace else self.runtime_data_dir,
                     eval_dir=label_workspace / "evaluation",
                     source_getter=lambda source_id: self.engine.library.videos.get(source_id),
-                    drafter=CLI_LLM.text_response,
+                    drafter=cli_llm.CLI_LLM.text_response,
                     clock=now_iso,
                     digest_getter=lambda digest_id: self._digest_service().get_digest(digest_id),
                 )
@@ -1189,7 +1181,7 @@ class LocalRAGService(StudyServiceMixin, SummaryServiceMixin):
             )
         path = Path(raw).expanduser()
         if not path.is_absolute():
-            path = ROOT_DIR / path
+            path = _shared.ROOT_DIR / path
         path = path.resolve()
         if not path.exists():
             raise ValueError(f"video_path does not exist: {path}")
@@ -1201,7 +1193,7 @@ class LocalRAGService(StudyServiceMixin, SummaryServiceMixin):
         return path
 
     def _local_ocr_data_dir(self) -> Path:
-        return ROOT_DIR / "data"
+        return _shared.ROOT_DIR / "data"
 
     def start_local_video_ocr_job(
         self,
@@ -4391,7 +4383,7 @@ class LocalRAGService(StudyServiceMixin, SummaryServiceMixin):
             raise ValueError(_provider_error_message())
         resolved_model = self._resolve_llm_model(scoped_provider, model)
         if scoped_provider in CLI_MODELS:
-            return CLI_LLM.text_response(
+            return cli_llm.CLI_LLM.text_response(
                 provider=scoped_provider, system_prompt=system_prompt,
                 user_message=user_message, model=resolved_model,
             )
@@ -5320,7 +5312,10 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
 
             if path == "/v1/llm-options":
                 providers = {}
-                model_options = {**LLM_MODEL_OPTIONS, **dict.fromkeys(CLI_LLM.installed(), ())}
+                model_options = {
+                    **LLM_MODEL_OPTIONS,
+                    **dict.fromkeys(cli_llm.CLI_LLM.installed(), ()),
+                }
                 for provider_id, options in model_options.items():
                     default_model = SERVICE._resolve_llm_model(provider_id, None)
                     models = list(options)
