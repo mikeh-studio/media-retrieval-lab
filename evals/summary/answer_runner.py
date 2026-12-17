@@ -233,7 +233,7 @@ def _in_process_ask(
     agentic=False, **retrieval_settings,
 ):
     """Run the production retrieval and grounding methods without HTTP."""
-    from local_preview.local_api import answer_retrieval
+    from local_preview.services.ask import answer_retrieval
 
     def retrieve():
         if video_routing == "multi_vector":
@@ -354,7 +354,7 @@ def _run(args, all_gold, gold, digest, split):
         raise ContractError("cross_encoder evidence selection requires --video-routing multi_vector")
     translations = load_translations(args.translations)
     with snapshot_service(args, options, offline=False) as (service, embedding):
-        from local_preview.local_api import multilingual_pool_gap
+        from local_preview.services.search import multilingual_pool_gap
 
         pool_gap = multilingual_pool_gap()
         config["ask"] = {

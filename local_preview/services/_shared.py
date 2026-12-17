@@ -29,6 +29,12 @@ JP_CHAR_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
 ASK_PROVIDERS = {"chatgpt", "claude", "sakana"} | CLI_MODELS.keys()
 DEFAULT_ASK_PROVIDER = "chatgpt"
 
+# Used by feedback scoring and reported in retrieval diagnostics.
+FEEDBACK_ALPHA_QUERY = 0.30
+FEEDBACK_BETA_GLOBAL = 0.10
+FEEDBACK_MAX_ADJUST = 0.35
+FEEDBACK_MIN_SIMILARITY = 0.20
+
 SUMMARY_LANGUAGES = {"en", "ja"}
 SUMMARY_MAX_POINTS = 5
 SUMMARY_ALLOWED_POINTS = {5}

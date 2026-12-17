@@ -120,7 +120,7 @@ def main():
     import sys
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "local_preview"))
-    from local_api import lexical_token_version, tokenize_for_lexical
+    from local_preview.services.search import lexical_token_version, tokenize_for_lexical
 
     result = benchmark(
         chunks=args.chunks,

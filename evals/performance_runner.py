@@ -537,9 +537,9 @@ def run(args: argparse.Namespace) -> dict:
             from multilingual.text_processing import TextProcessor
             from multilingual.video_library import VideoLibrary
             from multilingual.rag_engine import RAGEngine
-            from local_preview.local_api import (
+            from local_preview.local_api import LocalRAGService
+            from local_preview.services.search import (
                 LEXICAL_TOKENIZER_MORPH_VERSION,
-                LocalRAGService,
                 _ja_lexical_tokenizer,
                 lexical_token_version,
             )

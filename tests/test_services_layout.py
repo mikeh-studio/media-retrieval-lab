@@ -114,18 +114,31 @@ def test_services_layout(monkeypatch):
     # Other tests may already have loaded the API in the pytest process.
     check_imports = """
 import sys
+import local_preview.services.ask
+import local_preview.services.feedback
+import local_preview.services.search
 import local_preview.services.study
 import local_preview.services.summaries
 assert "local_preview.local_api" not in sys.modules
+assert "local_api" not in sys.modules
 """
     subprocess.run([sys.executable, "-c", check_imports], check=True, cwd=ROOT)
 
     from local_preview.local_api import LocalRAGService
+    from local_preview.services.ask import AskServiceMixin
+    from local_preview.services.feedback import FeedbackServiceMixin
+    from local_preview.services.search import SearchServiceMixin
     from local_preview.services.study import StudyServiceMixin
     from local_preview.services.summaries import SummaryServiceMixin
 
     initialized = _self_attributes(LocalRAGService.__init__, ast.Store)
-    for mixin in (StudyServiceMixin, SummaryServiceMixin):
+    for mixin in (
+        StudyServiceMixin,
+        SummaryServiceMixin,
+        SearchServiceMixin,
+        FeedbackServiceMixin,
+        AskServiceMixin,
+    ):
         assert issubclass(LocalRAGService, mixin)
         assert "__init__" not in vars(mixin)
         assert isinstance(mixin.REQUIRES_HOST, tuple)
