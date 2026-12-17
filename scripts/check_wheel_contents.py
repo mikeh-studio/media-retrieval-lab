@@ -1,31 +1,40 @@
-"""Check the built wheel against the checkout's CLI and public schemas."""
+"""Check built wheels against the checkout's tracked packages and package data."""
 
 import argparse
 from pathlib import Path, PurePosixPath
+import subprocess
 import sys
 from zipfile import ZipFile
 
-ROOT = Path(__file__).resolve().parents[1]
-if __name__ == "__main__":
-    sys.path.insert(0, str(ROOT))
-
-from local_preview.cli import RUNNERS  # noqa: E402
+from setuptools.config.pyprojecttoml import read_configuration
 
 
-def check_wheel(path):
+def expected_files(repo):
+    """Expand setuptools discovery, then match source paths against the Git index."""
+    config = read_configuration(repo / "pyproject.toml")["tool"]["setuptools"]
+    data = config.get("package-data", {})
+    modules = config.get("py-modules") or []
+    patterns = [name.replace(".", "/") + ".py" for name in modules]
+    for package in config.get("packages") or []:
+        directory = package.replace(".", "/")
+        # Match only direct Python modules. Discovery handles subpackages and exclusions.
+        for pattern in ("*.py", *data.get("", []), *data.get(package, [])):
+            patterns.append(f"{directory}/{pattern}")
+    if not patterns:
+        raise ValueError("no modules or packages configured")
+
+    tracked = subprocess.check_output(
+        ["git", "ls-files", "-z", "--", *(f":(glob){pattern}" for pattern in patterns)],
+        cwd=repo,
+    )
+    if not tracked:
+        raise ValueError("no tracked package files found")
+    return set(tracked.decode().rstrip("\0").split("\0"))
+
+
+def check_wheel(path, repo):
     """Reject missing runtime files and private data or reports at any depth."""
-    schemas = {
-        p.relative_to(ROOT).as_posix()
-        for p in (ROOT / "local_preview/schemas").rglob("*.json")
-    }
-    if not schemas:
-        raise ValueError("no schemas found in checkout")
-    required = {
-        "local_preview/cli.py",
-        "local_preview/web/index.html",
-        *schemas,
-        *(f"evals/{runner.replace('.', '/')}.py" for runner in RUNNERS),
-    }
+    required = expected_files(repo)
     with ZipFile(path) as wheel:
         names = set(wheel.namelist())
     missing = required - names
@@ -38,10 +47,12 @@ def check_wheel(path):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--repo", required=True, type=Path, help="Source checkout")
     parser.add_argument("wheels", nargs="+", type=Path)
-    for wheel in parser.parse_args().wheels:
+    args = parser.parse_args()
+    for wheel in args.wheels:
         try:
-            check_wheel(wheel)
+            check_wheel(wheel, args.repo)
         except ValueError as exc:
             sys.exit(str(exc))
         print(f"{wheel}: wheel contents OK")

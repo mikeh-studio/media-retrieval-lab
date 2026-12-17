@@ -260,6 +260,27 @@ def test_doctor_embedding_cache_and_local_override(doctor, tmp_path, monkeypatch
     assert doctor(0)["embedding"]["status"] == "ok"
 
 
+@pytest.mark.parametrize("weights", ["model.safetensors", "pytorch_model.bin"])
+def test_doctor_requires_all_indexed_shards(doctor, tmp_path, monkeypatch, weights):
+    monkeypatch.setenv("YT_RAG_EMBED_LOCAL_PATH", str(tmp_path))
+    (tmp_path / "config.json").touch()
+    (tmp_path / "tokenizer.json").touch()
+    index = tmp_path / f"{weights}.index.json"
+    index.write_text("invalid")
+    assert doctor(1)["embedding"]["status"] == "error"
+    index.write_text('{"weight_map": {}}')
+    assert doctor(1)["embedding"]["status"] == "error"
+
+    stem, suffix = weights.split(".")
+    first = f"{stem}-00001-of-00002.{suffix}"
+    second = f"{stem}-00002-of-00002.{suffix}"
+    index.write_text(json.dumps({"weight_map": {"a": first, "b": first, "c": second}}))
+    (tmp_path / first).touch()
+    assert doctor(1)["embedding"]["status"] == "error"
+    (tmp_path / second).touch()
+    assert doctor(0)["embedding"]["status"] == "ok"
+
+
 def test_doctor_handles_broken_import_and_unwritable_data(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
     (tmp_path / "data").write_text("not a directory")
@@ -294,12 +315,11 @@ def test_eval_list(capsys, tmp_path, monkeypatch):
     ]
 
 
-@pytest.mark.parametrize("nested_venv", [False, True])
-def test_eval_requires_checkout_even_from_repo_cwd(monkeypatch, tmp_path, capsys, nested_venv):
-    root = tmp_path
-    if nested_venv:
+@pytest.mark.parametrize("subdir", [".", "vendor", ".venv/lib/python3.11/site-packages"])
+def test_real_runner_requires_checkout_at_source_root(monkeypatch, tmp_path, capsys, subdir):
+    root = tmp_path / subdir
+    if root != tmp_path:
         (tmp_path / ".git").mkdir()
-        root = tmp_path / ".venv/lib/python3.11/site-packages"
         root.mkdir(parents=True)
     monkeypatch.setattr(cli, "ROOT_DIR", root)
     with pytest.raises(SystemExit) as exc:
@@ -310,8 +330,9 @@ def test_eval_requires_checkout_even_from_repo_cwd(monkeypatch, tmp_path, capsys
 
 @pytest.mark.parametrize("name", cli.RUNNERS)
 def test_eval_dispatch(name, monkeypatch, tmp_path):
-    (tmp_path / ".git").touch()  # Linked worktrees use a file.
-    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path / "src")
+    if name == "real_runner":
+        (tmp_path / ".git").touch()  # Linked worktrees use a file.
+    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
     runner = Mock(return_value=7)
     monkeypatch.setitem(sys.modules, f"evals.{name}", SimpleNamespace(main=runner))
     args = ["--", "compare", "--help", "--list", "a path"]

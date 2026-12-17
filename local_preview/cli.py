@@ -85,15 +85,35 @@ def _serve(host, port, family):
     return run_server(host, port, family)
 
 
+def _has_weights(directory, name):
+    """Accept a single weight file or an index with all its local shards."""
+    if (directory / name).is_file():
+        return True
+    try:
+        index = json.loads((directory / f"{name}.index.json").read_text(encoding="utf-8"))
+        weights = index.get("weight_map") if isinstance(index, dict) else None
+        if not isinstance(weights, dict) or not weights:
+            return False
+        shards = set(weights.values())
+        return all(
+            isinstance(shard, str)
+            and not Path(shard).is_absolute()
+            and ".." not in Path(shard).parts
+            and (directory / shard).is_file()
+            for shard in shards
+        )
+    except (OSError, ValueError, TypeError):
+        return False
+
+
 def _model_files(directory):
     try:
-        return directory.is_dir() and all(
-            any((directory / name).is_file() for name in alternatives)
-            for alternatives in (
-                ("config.json",),
-                ("model.safetensors", "pytorch_model.bin"),
-                ("tokenizer.json", "sentencepiece.bpe.model", "vocab.txt", "tokenizer.model"),
-            )
+        tokenizers = ("tokenizer.json", "sentencepiece.bpe.model", "vocab.txt", "tokenizer.model")
+        weights = ("model.safetensors", "pytorch_model.bin")
+        return (
+            (directory / "config.json").is_file()
+            and any((directory / name).is_file() for name in tokenizers)
+            and any(_has_weights(directory, name) for name in weights)
         )
     except OSError:
         return False
@@ -258,12 +278,10 @@ def main(argv=None):
         return 0
     if args.list or not args.runner or args.runner[0] not in RUNNERS:
         evaluate.error("specify a runner from 'mrl eval --list'")
-    # A wheel in a checkout's own .venv must not inherit the outer repo's identity.
-    if ROOT_DIR.name in {"site-packages", "dist-packages"} or not any(
-        (path / ".git").exists() for path in (ROOT_DIR, *ROOT_DIR.parents)
-    ):
-        evaluate.error("evaluations need Git provenance. Run 'pip install -e .' from a checkout")
     name, *remaining = args.runner
+    # A vendored wheel must not inherit an enclosing checkout's identity.
+    if name == "real_runner" and not (ROOT_DIR / ".git").exists():
+        evaluate.error("real_runner needs Git provenance. Run 'pip install -e .' from a checkout")
     return import_module(f"evals.{name}").main(remaining)
 
 

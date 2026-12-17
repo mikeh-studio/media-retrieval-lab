@@ -61,6 +61,12 @@ class TestEnglishTokenizer:
 class TestEmbeddingModelConfig:
     """Tests for configurable embedding model and prefix handling."""
 
+    def test_embedding_constants_remain_importable(self):
+        from multilingual.text_processing import DEFAULT_EMBED_MODEL, EMBED_MODEL_ENV
+
+        assert DEFAULT_EMBED_MODEL == "intfloat/multilingual-e5-large"
+        assert EMBED_MODEL_ENV == "YT_RAG_EMBED_MODEL"
+
     def test_e5_models_use_e5_prefixes(self):
         from multilingual.text_processing import embedding_prefixes
 

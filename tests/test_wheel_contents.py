@@ -1,5 +1,6 @@
 """Exercise the CI check without building or installing a package."""
 
+import subprocess
 from zipfile import ZipFile
 
 import pytest
@@ -7,29 +8,73 @@ import pytest
 from scripts import check_wheel_contents as checker
 
 
-@pytest.mark.parametrize("change", [
-    None, "local_preview/web/index.html", "local_preview/cli.py",
-    "local_preview/schemas/test.json", "evals/summary/runner.py",
-    "data/private.json", "reports/run.json", "evals/reports/run.json",
-])
-def test_check_wheel(tmp_path, monkeypatch, change):
-    monkeypatch.setattr(checker, "ROOT", tmp_path)
-    schema = tmp_path / "local_preview/schemas/test.json"
-    schema.parent.mkdir(parents=True)
-    schema.touch()
-    files = {
-        "local_preview/web/index.html", "local_preview/cli.py", "local_preview/schemas/test.json",
-        *(f"evals/{name.replace('.', '/')}.py" for name in checker.RUNNERS),
-    }
-    if change:
-        files.symmetric_difference_update({change})
-    path = tmp_path / "test.whl"
+SHIPPED = {
+    "boundary.py",
+    "app/cli.py",
+    "app/tools/helper.py",
+    "app/web/index.html",
+    "app/web/assets/bundle.js",
+    "app/schemas/test.json",
+}
+
+
+@pytest.fixture
+def repo(tmp_path):
+    root = tmp_path / "checkout"
+    root.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    (root / "pyproject.toml").write_text("""
+[project]
+name = "example"
+version = "1.0"
+
+[tool.setuptools]
+py-modules = ["boundary"]
+
+[tool.setuptools.packages.find]
+include = ["app", "app.*"]
+exclude = ["app.tests*"]
+
+[tool.setuptools.package-data]
+app = ["web/**/*", "schemas/**/*.json"]
+""")
+    for name in SHIPPED | {"other.py", "app/tests/test.py", "app/schemas/notes.txt"}:
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    subprocess.run(["git", "add", "."], cwd=root, check=True)
+    (root / "app/web/untracked.js").touch()
+    (root / "app/untracked.py").touch()
+    return root
+
+
+def write_wheel(path, files):
     with ZipFile(path, "w") as wheel:
         for name in files:
             wheel.writestr(name, "")
-    if change:
-        with pytest.raises(ValueError) as exc:
-            checker.check_wheel(path)
-        assert change in str(exc.value)
-    else:
-        checker.check_wheel(path)
+
+
+def test_check_wheel(repo, tmp_path):
+    path = tmp_path / "test.whl"
+    write_wheel(path, SHIPPED)
+    checker.check_wheel(path, repo)
+
+
+def test_lists_every_missing_file(repo, tmp_path):
+    path = tmp_path / "test.whl"
+    write_wheel(path, {"app/cli.py"})
+    with pytest.raises(ValueError) as exc:
+        checker.check_wheel(path, repo)
+    for name in SHIPPED - {"app/cli.py"}:
+        assert name in str(exc.value)
+
+
+@pytest.mark.parametrize("forbidden", [
+    "data/private.json", "reports/run.json", "app/reports/run.json",
+])
+def test_rejects_private_files(repo, tmp_path, forbidden):
+    path = tmp_path / "test.whl"
+    write_wheel(path, SHIPPED | {forbidden})
+    with pytest.raises(ValueError) as exc:
+        checker.check_wheel(path, repo)
+    assert forbidden in str(exc.value)

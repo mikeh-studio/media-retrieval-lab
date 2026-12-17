@@ -28,7 +28,7 @@ jobs:
       - name: Check wheel contents
         run: |
           pip wheel . --no-deps -w dist
-          python scripts/check_wheel_contents.py dist/*.whl
+          python scripts/check_wheel_contents.py --repo . dist/*.whl
 
       - name: Smoke test the CLI
         run: |

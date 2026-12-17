@@ -22,7 +22,11 @@ from abc import ABC, abstractmethod
 from dataclasses import asdict
 from sentence_transformers import SentenceTransformer
 
-from multilingual.embedding_config import DEFAULT_EMBED_MODEL, EmbeddingConfig
+from multilingual.embedding_config import (
+    DEFAULT_EMBED_MODEL,
+    EMBED_MODEL_ENV as EMBED_MODEL_ENV,
+    EmbeddingConfig,
+)
 
 
 class Tokenizer(ABC):
