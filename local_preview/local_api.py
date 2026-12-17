@@ -300,6 +300,7 @@ class LocalRAGService(
         )
         self._openai_client = None
         self._sakana_client = None
+        self.jobs_lock = threading.Lock()
         self.jobs: Dict[str, IngestJob] = {}
         self.ocr_jobs: Dict[str, LocalVideoOCRJob] = {}
         self.ocr_lock = threading.Lock()
@@ -438,17 +439,6 @@ class LocalRAGService(
                 )
                 self.label_drafts = service
             return service
-
-    # The fallback for partially initialized hosts is relative to this file.
-    def _ensure_ask_history_state(self) -> None:
-        if not hasattr(self, "ask_history_lock"):
-            self.ask_history_lock = threading.Lock()
-        if not hasattr(self, "ask_history_path"):
-            self.ask_history_path = (
-                Path(__file__).resolve().parent / "data" / "ask_history.json"
-            )
-        if not hasattr(self, "ask_history") or not isinstance(self.ask_history, dict):
-            self.ask_history = {}
 
     def _library_source(self, video_id: str, source=None) -> dict:
         if not isinstance(source, dict):

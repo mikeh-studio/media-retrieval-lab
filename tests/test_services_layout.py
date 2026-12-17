@@ -34,15 +34,34 @@ def _local_api_patch_targets(tree):
     for node in ast.walk(tree):
         match node:
             case ast.Call(
-                func=ast.Attribute(attr="setattr") | ast.Name(id="setattr")
+                func=ast.Attribute(attr="setattr" | "delattr") | ast.Name(id="setattr" | "delattr")
                 | ast.Attribute(
                     attr="object",
                     value=ast.Name(id="patch") | ast.Attribute(attr="patch"),
                 ),
                 args=[target, ast.Constant(value=str(name)), *_],
             ):
-                if isinstance(target, ast.Name) and target.id == "local_api":
+                if ast.unparse(target) in ("local_api", "local_preview.local_api"):
                     yield node.lineno, name
+                elif isinstance(target, ast.Attribute) and ast.unparse(target.value) == "local_api":
+                    yield node.lineno, target.attr
+            case ast.Call(
+                func=ast.Attribute(
+                    attr="multiple",
+                    value=ast.Name(id="patch") | ast.Attribute(attr="patch"),
+                ),
+            ):
+                target = node.args[0] if node.args else next(
+                    (kw.value for kw in node.keywords if kw.arg == "target"), None
+                )
+                if target is None:
+                    continue
+                module = target.value if isinstance(target, ast.Constant) else ast.unparse(target)
+                if module in ("local_api", "local_preview.local_api"):
+                    options = {"target", "spec", "create", "spec_set", "autospec", "new_callable"}
+                    for keyword in node.keywords:
+                        if keyword.arg and keyword.arg not in options:
+                            yield keyword.lineno, keyword.arg
                 elif isinstance(target, ast.Attribute) and ast.unparse(target.value) == "local_api":
                     yield node.lineno, target.attr
             case ast.Constant(value=str(target)) if target.startswith(
@@ -66,6 +85,21 @@ compile(source, "local_api.py", "exec")
 """)
     assert sorted(_local_api_patch_targets(tree)) == [
         (2, "First"), (3, "Second"), (4, "Third"), (5, "Fourth"),
+    ]
+
+
+def test_local_api_multiple_and_delattr_targets():
+    tree = ast.parse("""
+patch.multiple(local_api, First=replacement, Second=DEFAULT, create=True)
+mock.patch.multiple("local_preview.local_api", Third=replacement, spec=True)
+monkeypatch.delattr(local_api, "Fourth", raising=False)
+monkeypatch.delattr("local_preview.local_api.Fifth")
+patch.multiple(target="local_api", Sixth=DEFAULT)
+patch.multiple(other_module, Ignored=DEFAULT)
+monkeypatch.delattr(other_module, "Ignored")
+""")
+    assert sorted(_local_api_patch_targets(tree)) == [
+        (2, "First"), (2, "Second"), (3, "Third"), (4, "Fourth"), (5, "Fifth"), (6, "Sixth"),
     ]
 
 
@@ -112,7 +146,8 @@ def _self_getattr_names(tree, *, with_default):
     return {
         node.args[1].value for node in ast.walk(tree)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
-        and len(node.args) >= 2 and isinstance(node.args[0], ast.Name) and node.args[0].id == "self"
+        and len(node.args) >= 2 and isinstance(node.args[0], ast.Name)
+        and node.args[0].id in {"self", "cls"}
         and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)
         and (len(node.args) >= 3) == with_default
     }
@@ -123,7 +158,7 @@ def _self_attributes(obj, context=ast.Load):
     names = {
         node.attr for node in ast.walk(tree)
         if isinstance(node, ast.Attribute) and isinstance(node.ctx, context)
-        and isinstance(node.value, ast.Name) and node.value.id == "self"
+        and isinstance(node.value, ast.Name) and node.value.id in {"self", "cls"}
     }
     if context is ast.Load:
         names |= _self_getattr_names(tree, with_default=False)
@@ -133,6 +168,16 @@ def _self_attributes(obj, context=ast.Load):
 def _optional_self_attributes(obj):
     tree = ast.parse(dedent(inspect.getsource(obj)))
     return _self_getattr_names(tree, with_default=True)
+
+
+def test_classmethod_host_reads():
+    class ExampleMixin:
+        @classmethod
+        def resolve(cls):
+            return cls.resolve_model(cls.default, getattr(cls, "model"), getattr(cls, "cache", None))
+
+    assert _self_attributes(ExampleMixin) == {"resolve_model", "default", "model"}
+    assert _optional_self_attributes(ExampleMixin) == {"cache"}
 
 
 def test_static_override_survives_bare_api_import(monkeypatch):

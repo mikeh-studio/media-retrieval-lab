@@ -8,6 +8,7 @@ import re
 import time
 import uuid
 from copy import deepcopy
+from pathlib import Path
 from typing import Dict, List, Optional
 
 from local_preview import grounded_answer
@@ -92,7 +93,6 @@ class AskServiceMixin:
 
     REQUIRES_HOST = (
         "_chunk_identity",
-        "_ensure_ask_history_state",
         "_evidence_fingerprint",
         "_infer_query_language",
         "_library_source",
@@ -107,6 +107,25 @@ class AskServiceMixin:
         "legacy_ask_history_path",
     )
     OPTIONAL_HOST = ()
+
+    def _ensure_ask_history_state(self) -> None:
+        if not hasattr(self, "ask_history_path"):
+            # Partially initialized hosts use the legacy local_preview/data path.
+            self.ask_history_path = (
+                Path(__file__).resolve().parents[1] / "data" / "ask_history.json"
+            )
+        if not hasattr(self, "ask_history") or not isinstance(self.ask_history, dict):
+            self.ask_history = {}
+
+    def ask_history_summary(self, video_id: str) -> dict:
+        """Return the history fields for one video in the library listing."""
+        self._ensure_ask_history_state()
+        with self.ask_history_lock:
+            rows = self.ask_history.get(video_id, [])
+            return {
+                "ask_history_count": len(rows),
+                "last_ask_at": rows[0].get("created_at") if rows else None,
+            }
 
     def _normalize_ask_history_sources(self, sources: List[dict]) -> List[dict]:
         normalized = []
