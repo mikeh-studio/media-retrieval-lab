@@ -44,7 +44,10 @@ local_preview = ["web/**/*", "schemas/**/*.json"]
 evals = [
     "configs/baseline.yaml", "configs/real_baseline.json",
     "datasets/jp_core_v1.example.jsonl", "datasets/video_routing_v1.json",
-    "datasets/summary_synthetic_v1.*.json*",
-    "fixtures/jp_core_v1_corpus.json", "fixtures/*_synthetic_v1.json",
-    "fixtures/summary_synthetic_v1.*.jsonl",
+    "datasets/summary_synthetic_v1.gold.jsonl",
+    "datasets/summary_synthetic_v1.manifest.json",
+    "fixtures/jp_core_v1_corpus.json",
+    "fixtures/summary_synthetic_v1.json",
+    "fixtures/summary_synthetic_v1.judgments.jsonl",
+    "fixtures/summary_synthetic_v1.predictions.jsonl",
 ]

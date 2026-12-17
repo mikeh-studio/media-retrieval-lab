@@ -150,6 +150,7 @@ def doctor(tmp_path, monkeypatch, capsys):
         if key.startswith(("YT_RAG_EMBED", "YT_RAG_RERANK", "YT_RAG_EVIDENCE_SELECTION")):
             monkeypatch.delenv(key)
     monkeypatch.delenv("YT_RAG_FORCE_HASH_EMBEDDINGS", raising=False)
+    monkeypatch.delenv("SENTENCE_TRANSFORMERS_HOME", raising=False)
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "hub"))
     monkeypatch.setenv("HF_HUB_OFFLINE", "0")
 
@@ -178,7 +179,7 @@ def test_doctor_json(tmp_path, monkeypatch, capsys, doctor):
     assert not report["ready"]
     checks = {row["name"]: row for row in report["checks"]}
     assert set(checks) == set(cli.DEPENDENCIES) | {
-        "python", "dictionary", "embedding", "cross-encoder", "ffmpeg", "ffprobe", "data",
+        "python", "workspace", "dictionary", "embedding", "cross-encoder", "ffmpeg", "ffprobe", "data",
         "chatgpt", "claude", "sakana", "codex_cli", "claude_cli",
     }
     assert checks["chatgpt"]["detail"] == checks["sakana"]["detail"] == "present"
@@ -191,6 +192,35 @@ def test_doctor_json(tmp_path, monkeypatch, capsys, doctor):
     monkeypatch.setattr(cli, "_cached", lambda *args: True)
     assert cli.main(["doctor"]) == 0
     assert secret not in capsys.readouterr().out
+
+
+def test_doctor_workspace(doctor, tmp_path, monkeypatch):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    workspace = doctor(0)["workspace"]
+    assert workspace["status"] == "warn"
+    assert "mrl serve and mrl eval will refuse" in workspace["detail"]
+    (tmp_path / ".git").mkdir()
+    assert doctor(0)["workspace"]["status"] == "ok"
+    subdir = tmp_path / "subdir"
+    subdir.mkdir()
+    monkeypatch.chdir(subdir)
+    assert doctor(0)["workspace"]["status"] == "warn"
+
+
+def test_doctor_ignores_example_keys(doctor, monkeypatch):
+    from dotenv import dotenv_values
+
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    example = dotenv_values(Path(__file__).resolve().parents[1] / ".env.example")
+    for keys in cli.PROVIDER_KEYS.values():
+        for key in keys:
+            monkeypatch.setenv(key, example.get(key, ""))
+    checks = doctor(0)
+    for provider in cli.PROVIDER_KEYS:
+        assert checks[provider]["status"] == "warn"
+        assert checks[provider]["detail"] == "missing"
+    monkeypatch.setenv("FUGU_API_KEY", "configured")
+    assert doctor(0)["sakana"]["status"] == "ok"
 
 
 def test_doctor_optional_dependencies_and_hash_override(doctor, monkeypatch):
@@ -237,6 +267,27 @@ def test_doctor_checks_search_and_ask_revisions(doctor, monkeypatch):
     assert [call.args for call in cached.call_args_list] == [
         ("org/custom", None), ("org/custom", "a" * 40),
     ]
+
+
+@pytest.mark.parametrize("populated", ["sentence", "hub"])
+def test_doctor_sentence_transformers_cache_precedence(doctor, tmp_path, monkeypatch, populated):
+    monkeypatch.setenv("SENTENCE_TRANSFORMERS_HOME", str(tmp_path / "sentence"))
+    monkeypatch.setenv("YT_RAG_EMBED_MODEL", "org/encoder")
+    monkeypatch.setenv("YT_RAG_RERANKER", "cross_encoder")
+    monkeypatch.setenv("YT_RAG_RERANKER_MODEL", "org/reranker")
+    for model in ("encoder", "reranker"):
+        repo = tmp_path / populated / f"models--org--{model}"
+        snapshot = repo / "snapshots/abc"
+        snapshot.mkdir(parents=True)
+        for name in ("config.json", "tokenizer.json", "model.safetensors"):
+            (snapshot / name).touch()
+        (repo / "refs").mkdir()
+        (repo / "refs/main").write_text("abc")
+
+    cached = populated == "sentence"
+    checks = doctor(0 if cached else 1)
+    for name in ("embedding", "cross-encoder"):
+        assert checks[name]["status"] == ("ok" if cached else "error")
 
 
 def test_doctor_embedding_cache_and_local_override(doctor, tmp_path, monkeypatch):
@@ -293,6 +344,7 @@ def test_doctor_handles_broken_import_and_unwritable_data(tmp_path, monkeypatch,
 
 
 def test_cached_snapshot_requires_model_files(tmp_path, monkeypatch):
+    monkeypatch.delenv("SENTENCE_TRANSFORMERS_HOME", raising=False)
     monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path))
     repo = tmp_path / "models--org--model"
     snapshot = repo / "snapshots" / "abc"
@@ -315,23 +367,30 @@ def test_eval_list(capsys, tmp_path, monkeypatch):
     ]
 
 
-@pytest.mark.parametrize("subdir", [".", "vendor", ".venv/lib/python3.11/site-packages"])
-def test_real_runner_requires_checkout_at_source_root(monkeypatch, tmp_path, capsys, subdir):
-    root = tmp_path / subdir
-    if root != tmp_path:
-        (tmp_path / ".git").mkdir()
-        root.mkdir(parents=True)
+@pytest.mark.parametrize("args", [["serve"], *[["eval", name] for name in cli.RUNNERS]])
+@pytest.mark.parametrize("wheel", [True, False], ids=["wheel", "wrong-cwd"])
+def test_requires_same_checkout_root(monkeypatch, tmp_path, capsys, args, wheel):
+    (tmp_path / ".git").mkdir()
+    subdir = tmp_path / "vendor"
+    subdir.mkdir()
+    # Even inside a checkout, a wheel cannot inherit the enclosing .git.
+    root = subdir if wheel else tmp_path
+    monkeypatch.chdir(subdir)
     monkeypatch.setattr(cli, "ROOT_DIR", root)
+    monkeypatch.setattr(cli, "_serve", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(cli, "import_module", Mock(side_effect=AssertionError))
     with pytest.raises(SystemExit) as exc:
-        cli.main(["eval", "real_runner"])
+        cli.main(args)
     assert exc.value.code == 2
-    assert "pip install -e ." in capsys.readouterr().err
+    error = capsys.readouterr().err
+    assert f"run mrl {args[0]} from the source checkout after `pip install -e .`" in error
+    assert f"code root {root}, cwd {subdir}" in error
 
 
 @pytest.mark.parametrize("name", cli.RUNNERS)
 def test_eval_dispatch(name, monkeypatch, tmp_path):
-    if name == "real_runner":
-        (tmp_path / ".git").touch()  # Linked worktrees use a file.
+    (tmp_path / ".git").touch()  # Linked worktrees use a file.
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
     runner = Mock(return_value=7)
     monkeypatch.setitem(sys.modules, f"evals.{name}", SimpleNamespace(main=runner))

@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import redirect_stderr, redirect_stdout
+from fnmatch import fnmatchcase
 from importlib import import_module, metadata
 import ipaddress
 import json
@@ -37,6 +38,14 @@ PROVIDER_KEYS = {
     "claude": ("ANTHROPIC_API_KEY",),
     "sakana": ("SAKANA_API_KEY", "FUGU_API_KEY"),
 }
+
+
+def _workspace():
+    """Keep cwd-relative library paths and source-relative locks and contracts together."""
+    cwd = Path.cwd().resolve()
+    git = ROOT_DIR / ".git"
+    valid = cwd == ROOT_DIR and (git.is_dir() or git.is_file())
+    return valid, f"code root {ROOT_DIR}, cwd {cwd}"
 
 
 def _resolve_bind(host, port, allow_remote):
@@ -121,12 +130,14 @@ def _model_files(directory):
 
 def _cached(model, revision=None):
     """Check local snapshot files without importing or invoking a model loader."""
-    home = Path(os.getenv("XDG_CACHE_HOME") or Path.home() / ".cache")
-    hf_home = Path(os.getenv("HF_HOME") or home / "huggingface")
-    cache = Path(
-        os.getenv("HF_HUB_CACHE") or os.getenv("HUGGINGFACE_HUB_CACHE") or hf_home / "hub"
-    )
-    repo = cache.expanduser() / ("models--" + model.replace("/", "--"))
+    # Both SentenceTransformer and CrossEncoder pass this override as cache_folder.
+    cache = os.getenv("SENTENCE_TRANSFORMERS_HOME")
+    if cache is None:
+        home = Path(os.getenv("XDG_CACHE_HOME", Path.home() / ".cache"))
+        hf_home = Path(os.getenv("HF_HOME", home / "huggingface"))
+        legacy = os.getenv("HUGGINGFACE_HUB_CACHE", hf_home / "hub")
+        cache = os.path.expandvars(os.path.expanduser(os.getenv("HF_HUB_CACHE", legacy)))
+    repo = Path(cache) / ("models--" + model.replace("/", "--"))
     try:
         revision = revision or "main"
         if Path(revision).is_absolute() or ".." in Path(revision).parts:
@@ -190,6 +201,11 @@ def _checks():
         checks.append({"name": name, "status": status, "detail": detail})
 
     add("python", "ok" if sys.version_info >= (3, 11) else "error", platform.python_version())
+    valid, paths = _workspace()
+    if valid:
+        add("workspace", "ok", str(ROOT_DIR))
+    else:
+        add("workspace", "warn", f"mrl serve and mrl eval will refuse to run ({paths})")
     for package, module in DEPENDENCIES.items():
         try:
             import_module(module)
@@ -213,7 +229,8 @@ def _checks():
         detail = "present" if found else "missing (needed for OCR/frame extraction)"
         add(tool, "ok" if found else "warn", detail)
     for provider, keys in PROVIDER_KEYS.items():
-        present = any(os.getenv(key, "").strip() for key in keys)
+        values = (os.getenv(key, "").strip() for key in keys)
+        present = any(value and not fnmatchcase(value, "your_*_here") for value in values)
         add(provider, "ok" if present else "warn", "present" if present else "missing")
     for provider in CLI_MODELS:
         add(provider, "info", "CLI login (no API key)")
@@ -263,6 +280,20 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
 
+    if args.command == "doctor":
+        return _doctor(args.offline, args.json)
+    if args.command == "eval":
+        if args.list and not args.runner:
+            print(*RUNNERS, sep="\n")
+            return 0
+        if args.list or not args.runner or args.runner[0] not in RUNNERS:
+            evaluate.error("specify a runner from 'mrl eval --list'")
+
+    valid, paths = _workspace()
+    if not valid:
+        parser.error(
+            f"run mrl {args.command} from the source checkout after `pip install -e .`; got {paths}"
+        )
     if args.command == "serve":
         if not 0 <= args.port <= 65535:
             serve.error("port must be between 0 and 65535")
@@ -271,17 +302,8 @@ def main(argv=None):
         except ValueError as exc:
             serve.error(str(exc))
         return _serve(host, args.port, family)
-    if args.command == "doctor":
-        return _doctor(args.offline, args.json)
-    if args.list and not args.runner:
-        print(*RUNNERS, sep="\n")
-        return 0
-    if args.list or not args.runner or args.runner[0] not in RUNNERS:
-        evaluate.error("specify a runner from 'mrl eval --list'")
+
     name, *remaining = args.runner
-    # A vendored wheel must not inherit an enclosing checkout's identity.
-    if name == "real_runner" and not (ROOT_DIR / ".git").exists():
-        evaluate.error("real_runner needs Git provenance. Run 'pip install -e .' from a checkout")
     return import_module(f"evals.{name}").main(remaining)
 
 

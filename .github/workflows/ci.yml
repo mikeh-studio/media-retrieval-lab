@@ -33,7 +33,12 @@ jobs:
       - name: Smoke test the CLI
         run: |
           mrl --help
-          mrl doctor --offline --json || true
+          YT_RAG_FORCE_HASH_EMBEDDINGS=1 HF_HUB_OFFLINE=1 mrl doctor --offline --json > doctor.json
+          python -c 'import json; from local_preview.cli import DEPENDENCIES, PROVIDER_KEYS, CLI_MODELS; checks = {
+              c["name"]: c["status"] for c in json.load(open("doctor.json"))["checks"]
+          }; assert checks.keys() == DEPENDENCIES.keys() | PROVIDER_KEYS.keys() | CLI_MODELS.keys() | {
+              "python", "workspace", "dictionary", "embedding", "cross-encoder", "ffmpeg", "ffprobe", "data"
+          }; assert checks["workspace"] == "ok" and "error" not in checks.values()'
           mrl eval --list
 
       - name: Audit installed Python dependencies

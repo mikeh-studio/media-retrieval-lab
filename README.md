@@ -17,8 +17,9 @@ surrounding context or tries another search path when evidence is weak.
 
 ### Install
 
-Use Python 3.11 or newer. No private repository or provider key is needed for
-search and the offline evaluation fixture.
+Use Python 3.11 or newer. Run the install commands, `mrl serve` and all
+`mrl eval NAME` runners from the **same Git checkout root**. Search and the
+offline evaluation fixture need no private repository or provider key.
 
 ```bash
 python3.11 -m venv .venv

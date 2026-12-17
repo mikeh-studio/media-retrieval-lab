@@ -51,16 +51,23 @@ def expected_files(repo):
 
 
 def check_wheel(path, repo, anchors=RUNTIME_ANCHORS):
-    """Reject missing runtime files and private data or reports at any depth."""
-    required = expected_files(repo) | set(anchors)
+    """Require runtime files and allow only tracked package contents plus metadata."""
+    expected = expected_files(repo)
     with ZipFile(path) as wheel:
-        names = set(wheel.namelist())
-    missing = required - names
+        names = {entry.filename for entry in wheel.infolist() if not entry.is_dir()}
+    missing = (expected | set(anchors)) - names
+    unexpected = {
+        name for name in names - expected
+        if not ("/" in name and name.split("/", 1)[0].endswith(".dist-info"))
+    }
     forbidden = {
         name for name in names if {"data", "reports"}.intersection(PurePosixPath(name).parts)
     }
-    if missing or forbidden:
-        raise ValueError(f"{path}: missing {sorted(missing)}, forbidden {sorted(forbidden)}")
+    if missing or forbidden or unexpected:
+        raise ValueError(
+            f"{path}: missing {sorted(missing)}, forbidden {sorted(forbidden)}, "
+            f"unexpected {sorted(unexpected)}"
+        )
 
 
 if __name__ == "__main__":
