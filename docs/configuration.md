@@ -15,20 +15,34 @@ An editable install keeps these locations together when started from the root.
 | Command | Behavior |
 | --- | --- |
 | `mrl serve [--host 127.0.0.1] [--port 8000] [--allow-remote]` | Start the UI and API. The defaults match `python local_preview/local_api.py`. The script still accepts a positional port. |
-| `mrl doctor [--offline] [--json]` | Check Python, runtime imports and versions, the Japanese dictionary, cached models, ffmpeg, provider key presence and write access to `data/`. |
+| `mrl doctor [--offline] [--json]` | Check Python, runtime imports and versions, the Japanese dictionary, configured model files, ffmpeg, ffprobe, provider key presence and write access to `data/`. |
 | `mrl eval --list` | List `real_runner`, `experiments`, `summary.runner`, `stt.runner` and `digest.runner`. |
 | `mrl eval NAME [args...]` | Forward arguments and return the runner's exit code. For example, `mrl eval experiments compare --help` runs `python -m evals.experiments compare --help`. |
 
-Non-loopback binds require `--allow-remote`. The [browser boundary](../BROWSER_SECURITY.md)
-still rejects remote clients and untrusted hosts.
+Use `127.0.0.1`, `localhost` or `::1` for browser access. Serve checks all
+resolved addresses and binds the first one. Other hostnames or any non-loopback
+address require `--allow-remote`. Other numeric loopback addresses produce a
+warning because the [browser boundary](../BROWSER_SECURITY.md) rejects those
+Host headers. The flag leaves browser checks in place.
 
-Doctor never downloads models. It checks the default E5 snapshot and the
-pinned cross-encoder snapshot in the Hugging Face cache. `--offline` also sets
-`HF_HUB_OFFLINE=1` for the check. Exit code 0 means all required checks passed.
-Exit code 1 includes missing model files, even when you can still start the app.
-Missing ffmpeg or optional provider keys only produce warnings. CLI providers
-use their own logins, which doctor doesn't test. `--json` returns a `ready`
-boolean and a `checks` array with `name`, `status` and `detail` for each entry.
+Evaluation runners need a Git checkout to record source provenance. Run
+`pip install -e .` from the checkout root. Outside a checkout, `mrl eval NAME`
+exits with code 2 even if you start it from a different Git repository.
+`mrl eval --list` also works with a wheel install.
+
+Doctor checks model files without downloading them. `--offline` also sets
+`HF_HUB_OFFLINE=1`. It skips the embedding check when hashing is forced,
+otherwise checking `YT_RAG_EMBED_LOCAL_PATH` or the configured model and
+revision in the Hugging Face cache. A missing cross-encoder is a warning
+unless enabled by `YT_RAG_RERANKER` for search or `YT_RAG_EVIDENCE_SELECTION`
+for Ask. When both are enabled, doctor checks the search model and the
+pinned Ask revision separately.
+
+Exit code 0 means all required checks passed. A failed required check returns 1.
+Missing EasyOCR, ffmpeg, ffprobe or optional provider keys only produce warnings.
+OCR and frame extraction need both command-line tools. Doctor doesn't test CLI
+provider logins. `--json` returns a `ready` boolean and a `checks` array with
+`name`, `status` and `detail` for each entry.
 
 ## Answer providers
 

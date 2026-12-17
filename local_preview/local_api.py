@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -97,6 +98,8 @@ from multilingual.rag_engine import RAGEngine  # noqa: E402
 from multilingual.reranker import (  # noqa: E402
     CrossEncoderReranker,
     DEFAULT_RERANK_CANDIDATES,
+    RERANKER_ENV,
+    default_reranker_mode,
 )
 from multilingual.source_model import (  # noqa: E402
     canonical_url,
@@ -218,7 +221,6 @@ HYBRID_OPTIMIZED_PROFILE = "optimized_v1"
 HYBRID_PROFILES = {HYBRID_BASELINE_PROFILE, HYBRID_OPTIMIZED_PROFILE}
 HYBRID_PROFILE_ENV = "YT_RAG_HYBRID_PROFILE"
 RERANKER_MODES = {"none", "cross_encoder"}
-RERANKER_ENV = "YT_RAG_RERANKER"
 _RERANKER_INIT_LOCK = threading.Lock()
 AGENTIC_RETRIEVAL_ENV = "YT_RAG_AGENTIC_RETRIEVAL"
 # How chunks from different language searches are combined: "rrf" merges by rank
@@ -2859,10 +2861,7 @@ class LocalRAGService(StudyServiceMixin, SummaryServiceMixin):
 
     @staticmethod
     def _default_reranker_mode() -> str:
-        raw = str(os.environ.get(RERANKER_ENV) or "").strip().lower()
-        if raw in {"1", "true", "yes", "on", "cross_encoder"}:
-            return "cross_encoder"
-        return "none"
+        return default_reranker_mode()
 
     @staticmethod
     def _normalize_reranker_mode(value: Optional[str]) -> str:
@@ -6427,13 +6426,13 @@ def main(argv: List[str]) -> int:
     return run_server("127.0.0.1", int(argv[1]) if len(argv) >= 2 else 8000)
 
 
-def run_server(host: str, port: int) -> int:
+def run_server(host: str, port: int, family: int | None = None) -> int:
     """Start the local UI and API under the library writer lock."""
     global SERVICE
+    if family is None:
+        family = socket.AF_INET6 if ":" in host else socket.AF_INET
     server_class = ThreadingHTTPServer
-    if ":" in host:
-        import socket
-
+    if family == socket.AF_INET6:
         class IPv6Server(ThreadingHTTPServer):
             address_family = socket.AF_INET6
 
@@ -6446,8 +6445,8 @@ def run_server(host: str, port: int) -> int:
             stop_poller = start_poller(
                 SERVICE.subscription_store, os.environ.get("YT_RAG_FEED_POLL_MINUTES", "0"),
             )
-            address = f"[{host}]" if ":" in host else host
-            print(f"Local preview server running at http://{address}:{port}")
+            address = f"[{host}]" if family == socket.AF_INET6 else host
+            print(f"Local preview server running at http://{address}:{server.server_port}")
             print("Press Ctrl+C to stop")
             try:
                 server.serve_forever()

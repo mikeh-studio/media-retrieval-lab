@@ -9,11 +9,14 @@ import os
 from pathlib import Path
 import platform
 import shutil
+import socket
 import sys
 
 from local_preview.cli_llm import CLI_MODELS
 from local_preview.environment import load_app_environment
-from multilingual.reranker import DEFAULT_RERANKER_MODEL, DEFAULT_RERANKER_REVISION
+from local_preview.evidence_selection import EvidenceSelection
+from multilingual.embedding_config import EmbeddingConfig
+from multilingual.reranker import CrossEncoderReranker, default_reranker_mode
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 RUNNERS = ("real_runner", "experiments", "summary.runner", "stt.runner", "digest.runner")
@@ -34,20 +37,40 @@ PROVIDER_KEYS = {
     "claude": ("ANTHROPIC_API_KEY",),
     "sakana": ("SAKANA_API_KEY", "FUGU_API_KEY"),
 }
-# Keep doctor usable even if text_processing cannot import sentence-transformers.
-E5_MODEL = "intfloat/multilingual-e5-large"
 
 
-def _is_loopback(host):
-    if host.lower() == "localhost":
-        return True
+def _resolve_bind(host, port, allow_remote):
+    """Validate every answer, then bind a numeric address without a second lookup."""
     try:
-        return ipaddress.ip_address(host).is_loopback
-    except ValueError:
-        return False
+        answers = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError as exc:
+        raise ValueError(f"cannot resolve host {host!r}: {exc}") from exc
+    if not answers:
+        raise ValueError(f"no addresses for host {host!r}")
+    if not allow_remote:
+        if not all(ipaddress.ip_address(row[4][0]).is_loopback for row in answers):
+            raise ValueError("non-loopback hosts require --allow-remote")
+        if host.lower() != "localhost":
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                raise ValueError("hostnames other than localhost require --allow-remote") from None
+
+    family, _, _, _, address = answers[0]
+    ip = address[0]
+    if ipaddress.ip_address(ip).is_loopback and (
+        host.lower() not in {"127.0.0.1", "localhost", "::1"} or ip not in {"127.0.0.1", "::1"}
+    ):
+        print(
+            "Warning: the browser boundary rejects this Host. Use 127.0.0.1, localhost or ::1.",
+            file=sys.stderr,
+        )
+    if family == socket.AF_INET6 and len(address) > 3 and address[3]:
+        ip = f"{ip}%{address[3]}"
+    return ip, family
 
 
-def _serve(host, port):
+def _serve(host, port, family):
     # Match script startup: defer service creation until run_server holds the lock.
     flag = "YT_RAG_SKIP_GLOBAL_SERVICE"
     previous = os.environ.get(flag)
@@ -59,7 +82,21 @@ def _serve(host, port):
             os.environ.pop(flag, None)
         else:
             os.environ[flag] = previous
-    return run_server(host, port)
+    return run_server(host, port, family)
+
+
+def _model_files(directory):
+    try:
+        return directory.is_dir() and all(
+            any((directory / name).is_file() for name in alternatives)
+            for alternatives in (
+                ("config.json",),
+                ("model.safetensors", "pytorch_model.bin"),
+                ("tokenizer.json", "sentencepiece.bpe.model", "vocab.txt", "tokenizer.model"),
+            )
+        )
+    except OSError:
+        return False
 
 
 def _cached(model, revision=None):
@@ -71,19 +108,52 @@ def _cached(model, revision=None):
     )
     repo = cache.expanduser() / ("models--" + model.replace("/", "--"))
     try:
-        if revision is None:
-            revision = (repo / "refs/main").read_text().strip()
-        snapshot = repo / "snapshots" / revision
-        return all(
-            any((snapshot / name).is_file() for name in alternatives)
-            for alternatives in (
-                ("config.json",),
-                ("model.safetensors", "pytorch_model.bin"),
-                ("tokenizer.json", "sentencepiece.bpe.model", "vocab.txt"),
-            )
-        )
+        revision = revision or "main"
+        if Path(revision).is_absolute() or ".." in Path(revision).parts:
+            return False
+        ref = repo / "refs" / revision
+        if ref.is_file():
+            revision = ref.read_text().strip()
+        if not revision or Path(revision).name != revision or revision == "..":
+            return False
+        return _model_files(repo / "snapshots" / revision)
     except (OSError, ValueError):
         return False
+
+
+def _check_models(add):
+    def snapshot(name, model, revision, missing="error"):
+        cached = _cached(model, revision)
+        label = f"{model}@{revision}" if revision else model
+        add(name, "ok" if cached else missing, f"{label} ({'cached' if cached else 'missing'})")
+
+    config = EmbeddingConfig.resolve()
+    if config.force_hash:
+        add("embedding", "info", "hash embeddings forced")
+    elif config.local_path:
+        present = _model_files(Path(config.local_path))
+        detail = "local model files present" if present else "missing or incomplete model directory"
+        add("embedding", "ok" if present else "error", f"YT_RAG_EMBED_LOCAL_PATH ({detail})")
+    else:
+        snapshot("embedding", config.model, config.revision or None)
+
+    # Search loads the current model, while routed Ask pins a specific commit.
+    search = default_reranker_mode() == "cross_encoder"
+    if search:
+        reranker = CrossEncoderReranker()
+        snapshot("cross-encoder", reranker.model_name, reranker.revision)
+    try:
+        evidence = EvidenceSelection.resolve()
+    except ValueError as exc:
+        add("evidence-selection", "error", str(exc))
+        return
+    ask = evidence.evidence_selection == "cross_encoder"
+    if ask or not search:
+        snapshot(
+            "ask-cross-encoder" if search else "cross-encoder",
+            evidence.reranker_model, evidence.reranker_revision,
+            "error" if ask else "warn",
+        )
 
 
 def _data_writable(root):
@@ -106,7 +176,7 @@ def _checks():
             add(package, "ok", metadata.version(package))
         except Exception as exc:
             # Import errors can include configuration values. Only report their type.
-            add(package, "error", type(exc).__name__)
+            add(package, "warn" if package == "easyocr" else "error", type(exc).__name__)
 
     try:
         from fugashi import Tagger
@@ -117,15 +187,11 @@ def _checks():
     except Exception as exc:
         add("dictionary", "error", type(exc).__name__)
 
-    for name, model, revision in (
-        ("embedding", E5_MODEL, None),
-        ("cross-encoder", DEFAULT_RERANKER_MODEL, DEFAULT_RERANKER_REVISION),
-    ):
-        cached = _cached(model, revision)
-        add(name, "ok" if cached else "error", f"{model} ({'cached' if cached else 'missing'})")
-
-    ffmpeg = shutil.which("ffmpeg")
-    add("ffmpeg", "ok" if ffmpeg else "warn", "present" if ffmpeg else "missing")
+    _check_models(add)
+    for tool in ("ffmpeg", "ffprobe"):
+        found = shutil.which(tool)
+        detail = "present" if found else "missing (needed for OCR/frame extraction)"
+        add(tool, "ok" if found else "warn", detail)
     for provider, keys in PROVIDER_KEYS.items():
         present = any(os.getenv(key, "").strip() for key in keys)
         add(provider, "ok" if present else "warn", "present" if present else "missing")
@@ -178,11 +244,13 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     if args.command == "serve":
-        if not args.allow_remote and not _is_loopback(args.host):
-            serve.error("non-loopback hosts require --allow-remote")
         if not 0 <= args.port <= 65535:
             serve.error("port must be between 0 and 65535")
-        return _serve(args.host, args.port)
+        try:
+            host, family = _resolve_bind(args.host, args.port, args.allow_remote)
+        except ValueError as exc:
+            serve.error(str(exc))
+        return _serve(host, args.port, family)
     if args.command == "doctor":
         return _doctor(args.offline, args.json)
     if args.list and not args.runner:
@@ -190,5 +258,14 @@ def main(argv=None):
         return 0
     if args.list or not args.runner or args.runner[0] not in RUNNERS:
         evaluate.error("specify a runner from 'mrl eval --list'")
+    # A wheel in a checkout's own .venv must not inherit the outer repo's identity.
+    if ROOT_DIR.name in {"site-packages", "dist-packages"} or not any(
+        (path / ".git").exists() for path in (ROOT_DIR, *ROOT_DIR.parents)
+    ):
+        evaluate.error("evaluations need Git provenance. Run 'pip install -e .' from a checkout")
     name, *remaining = args.runner
     return import_module(f"evals.{name}").main(remaining)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

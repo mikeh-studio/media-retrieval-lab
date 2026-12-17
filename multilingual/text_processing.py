@@ -22,6 +22,8 @@ from abc import ABC, abstractmethod
 from dataclasses import asdict
 from sentence_transformers import SentenceTransformer
 
+from multilingual.embedding_config import DEFAULT_EMBED_MODEL, EmbeddingConfig
+
 
 class Tokenizer(ABC):
     """Base class for language-specific tokenizers."""
@@ -83,10 +85,6 @@ class EnglishTokenizer(Tokenizer):
         words = text.split()
         words = [w for w in words if w not in self._stop_words]
         return " ".join(words)
-
-
-DEFAULT_EMBED_MODEL = "intfloat/multilingual-e5-large"
-EMBED_MODEL_ENV = "YT_RAG_EMBED_MODEL"
 
 
 QWEN3_EMBEDDING_QUERY_PREFIX = (
@@ -159,9 +157,8 @@ class TextProcessor:
         self.embed_dim = max(128, int(os.environ.get("RAG_LOCAL_EMBED_DIM", "768")))
         self.embed_model = None
         self.embedding_backend = "hashing"
-        self.embed_model_name = (
-            str(os.environ.get(EMBED_MODEL_ENV) or "").strip() or DEFAULT_EMBED_MODEL
-        )
+        config = EmbeddingConfig.resolve()
+        self.embed_model_name = config.model
         self.query_prefix, self.passage_prefix = embedding_prefixes(
             self.embed_model_name
         )
@@ -174,12 +171,7 @@ class TextProcessor:
             except Exception as e:
                 print(f"  Warning: could not load {lang} tokenizer: {e}")
 
-        if str(os.environ.get("YT_RAG_FORCE_HASH_EMBEDDINGS", "0")).strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }:
+        if config.force_hash:
             # Hash embeddings must not change when YT_RAG_EMBED_MODEL changes.
             # Model-specific prefixes only belong to sentence-transformer spaces.
             self.query_prefix = ""
@@ -192,17 +184,15 @@ class TextProcessor:
         )
         try:
             model_options = {}
-            revision = os.environ.get("YT_RAG_EMBED_REVISION", "").strip()
-            if revision:
-                model_options["revision"] = revision
+            if config.revision:
+                model_options["revision"] = config.revision
             if os.environ.get("HF_HUB_OFFLINE", "0") == "1":
                 model_options["local_files_only"] = True
             self.embed_model = SentenceTransformer(
-                os.environ.get("YT_RAG_EMBED_LOCAL_PATH", "").strip()
-                or self.embed_model_name,
+                config.local_path or self.embed_model_name,
                 **model_options,
             )
-            self.embed_revision = revision
+            self.embed_revision = config.revision
             self.embedding_backend = "sentence_transformers"
             self.embed_dim = int(self.embed_model.get_sentence_embedding_dimension())
         except Exception as e:

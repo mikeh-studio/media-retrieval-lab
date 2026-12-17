@@ -25,6 +25,11 @@ jobs:
           pip install -r requirements.txt pytest pip-audit
           pip install -e . --no-deps
 
+      - name: Check wheel contents
+        run: |
+          pip wheel . --no-deps -w dist
+          python scripts/check_wheel_contents.py dist/*.whl
+
       - name: Smoke test the CLI
         run: |
           mrl --help
