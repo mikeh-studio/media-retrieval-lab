@@ -137,6 +137,8 @@ class StudyServiceMixin:
         "engine",
         "study_section_cache_dir",
     )
+    # Read with getattr(self, name, default); the host may leave these unset.
+    OPTIONAL_HOST = ("cache_data_dir",)
 
     @staticmethod
     def _study_clean_text(value: str) -> str:

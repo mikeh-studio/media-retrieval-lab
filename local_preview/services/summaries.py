@@ -83,6 +83,7 @@ class SummaryServiceMixin:
         "retrieve",
         "summary_cache_dir",
     )
+    OPTIONAL_HOST = ()
 
     @staticmethod
     def _format_timestamp_for_prompt(seconds: float) -> str:

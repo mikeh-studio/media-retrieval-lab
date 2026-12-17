@@ -57,13 +57,56 @@ def test_local_api_patch_targets():
             )
 
 
+SEAM_NAMES = {"OpenAI", "openai", "anthropic", "ROOT_DIR", "CLI_LLM"}
+
+
+def _module_bindings(path):
+    names = set()
+    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            names.update(target.id for target in targets if isinstance(target, ast.Name))
+    return names
+
+
+def test_seams_are_read_from_their_owner():
+    """Seams live only in services._shared and cli_llm; a by-value copy would split overrides."""
+    consumers = [ROOT / "local_preview" / "local_api.py",
+                 *sorted((ROOT / "local_preview" / "services").glob("*.py"))]
+    for path in consumers:
+        if path.name == "_shared.py":
+            continue
+        copied = SEAM_NAMES & _module_bindings(path)
+        assert not copied, f"{path.relative_to(ROOT)} binds seam(s) {sorted(copied)} by value"
+
+
+def _self_getattr_names(tree, *, with_default):
+    return {
+        node.args[1].value for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
+        and len(node.args) >= 2 and isinstance(node.args[0], ast.Name) and node.args[0].id == "self"
+        and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)
+        and (len(node.args) >= 3) == with_default
+    }
+
+
 def _self_attributes(obj, context=ast.expr_context):
     tree = ast.parse(dedent(inspect.getsource(obj)))
-    return {
+    names = {
         node.attr for node in ast.walk(tree)
         if isinstance(node, ast.Attribute) and isinstance(node.ctx, context)
         and isinstance(node.value, ast.Name) and node.value.id == "self"
     }
+    if context is ast.expr_context:
+        names |= _self_getattr_names(tree, with_default=False)
+    return names
+
+
+def _optional_self_attributes(obj):
+    tree = ast.parse(dedent(inspect.getsource(obj)))
+    return _self_getattr_names(tree, with_default=True)
 
 
 def test_services_layout(monkeypatch):
@@ -86,7 +129,10 @@ assert "local_preview.local_api" not in sys.modules
         assert issubclass(LocalRAGService, mixin)
         assert "__init__" not in vars(mixin)
         assert isinstance(mixin.REQUIRES_HOST, tuple)
-        assert set(mixin.REQUIRES_HOST) == _self_attributes(mixin).difference(vars(mixin))
+        required = _self_attributes(mixin).difference(vars(mixin))
+        assert set(mixin.REQUIRES_HOST) == required
+        assert isinstance(mixin.OPTIONAL_HOST, tuple)
+        assert set(mixin.OPTIONAL_HOST) == _optional_self_attributes(mixin) - required - set(vars(mixin))
         for name in mixin.REQUIRES_HOST:
             assert hasattr(LocalRAGService, name) or name in initialized, (mixin, name)
         for name, method in vars(mixin).items():

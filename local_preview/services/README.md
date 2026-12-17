@@ -7,7 +7,8 @@ starting the API or constructing a library.
 Read overridable values from their owning modules at call time.
 Override `_shared.X` (provider clients and `ROOT_DIR`) or `cli_llm.CLI_LLM`, never `local_api.X`.
 Mixins hold no state and define no `__init__`. List the host members each mixin
-uses in its `REQUIRES_HOST` tuple.
+uses in its `REQUIRES_HOST` tuple, and any member it reads with `getattr(self, name, default)`
+in `OPTIONAL_HOST`.
 
 | Domain | Module |
 | --- | --- |
