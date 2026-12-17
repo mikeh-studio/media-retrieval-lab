@@ -8,6 +8,7 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -24,6 +25,7 @@ LocalRAGService = local_api.LocalRAGService
 
 def _make_service(enabled=True):
     service = LocalRAGService.__new__(LocalRAGService)
+    service.jobs_lock = threading.Lock()
     service.library_write_lock = threading.RLock()
     service.video_router_lock = threading.Lock()
     service.feedback = {}
@@ -145,6 +147,115 @@ def test_persist_feedback_writes_private_file_mode():
 
     assert service.feedback_path.exists()
     assert (service.feedback_path.stat().st_mode & 0o777) == 0o600
+
+
+def test_ask_history_summary_is_scoped_to_video():
+    service = _make_service()
+    service.ask_history["vid1"] = [
+        {"created_at": "2026-01-02", "question": "latest"},
+        {"created_at": "2026-01-01", "question": "older"},
+    ]
+    assert service.ask_history_summary("vid1") == {
+        "ask_history_count": 2, "last_ask_at": "2026-01-02",
+    }
+    assert service.ask_history_summary("vid2") == {
+        "ask_history_count": 0, "last_ask_at": None,
+    }
+
+
+def test_ask_history_fallback_uses_legacy_directory():
+    service = _make_service()
+    del service.ask_history_path
+    del service.ask_history
+    lock = service.ask_history_lock
+    service._ensure_ask_history_state()
+    assert service.ask_history_path == LOCAL_PREVIEW_DIR / "data" / "ask_history.json"
+    assert service.ask_history == {}
+    assert service.ask_history_lock is lock
+
+
+def test_ingest_jobs_use_only_the_jobs_lock(tmp_path):
+    service = LocalRAGService(engine=object(), data_dir=tmp_path)
+    assert service.jobs_lock is not service.lock
+    service.jobs_lock = MagicMock()
+    service.lock = None
+    job = local_api.IngestJob(
+        job_id="job1", video_id="vid1", url="", language="en", mode="single",
+        status="running", attempts=1, error_code=None, error_message=None,
+        created_at="2026-01-01", updated_at="2026-01-01",
+    )
+    service._store_job(job)
+    service._update_job(job.job_id, status="completed")
+    saved = service.get_job(job.job_id)
+    assert saved.status == "completed"
+    assert service.list_jobs() == [saved]
+    assert service.jobs_lock.__enter__.call_count == 4
+
+
+def test_list_videos_tolerates_videos_added_during_listing():
+    class DummyLibrary:
+        def __init__(self):
+            self.videos = {"vid1": {"title": "Video vid1", "language": "en", "chunks": []}}
+
+        def get_video_chunking_metadata(self, video_id):
+            return {"version": "time_v1_45s_15s"}
+
+        def video_chunking_is_stale(self, video_id):
+            return False
+
+    class DummyEngine:
+        def __init__(self):
+            self.library = DummyLibrary()
+
+    service = _make_service(enabled=False)
+    service.engine = DummyEngine()
+    service.title_cache = {}
+    service._hydrate_video_title = lambda video_id: None
+
+    def summary_while_ingest_adds_a_video(video_id):
+        # Simulates an ingest completing while the listing waits on ask_history_lock.
+        service.engine.library.videos.setdefault("vid2", {"title": "Video vid2", "chunks": []})
+        return {}
+
+    service.ask_history_summary = summary_while_ingest_adds_a_video
+
+    videos = service.list_videos()
+
+    assert [row["video_id"] for row in videos] == ["vid1"]
+
+
+def test_list_videos_skips_videos_deleted_during_listing():
+    class DummyLibrary:
+        def __init__(self):
+            self.videos = {
+                "vid1": {"title": "Video vid1", "language": "en", "chunks": []},
+                "vid2": {"title": "Video vid2", "language": "en", "chunks": [{"raw_text": "x"}]},
+            }
+
+        def get_video_chunking_metadata(self, video_id):
+            return {"version": "time_v1_45s_15s"}
+
+        def video_chunking_is_stale(self, video_id):
+            return False
+
+    class DummyEngine:
+        def __init__(self):
+            self.library = DummyLibrary()
+
+    service = _make_service(enabled=False)
+    service.engine = DummyEngine()
+    service.title_cache = {}
+
+    def hydrate_while_vid2_is_deleted(video_id):
+        if video_id == "vid1":
+            service.engine.library.videos.pop("vid2", None)
+
+    service._hydrate_video_title = hydrate_while_vid2_is_deleted
+    service.ask_history_summary = lambda video_id: {}
+
+    videos = service.list_videos()
+
+    assert [row["video_id"] for row in videos] == ["vid1"]
 
 
 def test_list_videos_includes_chunking_metadata():

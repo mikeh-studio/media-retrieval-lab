@@ -108,13 +108,13 @@ class IngestServiceMixin:
     REQUIRES_HOST = (
         "_audio_ingest",
         "_delete_ask_history",
-        "_ensure_ask_history_state",
         "_library_source",
         "_mark_video_router_stale",
-        "ask_history",
+        "ask_history_summary",
         "engine",
         "ingest_log_path",
         "jobs",
+        "jobs_lock",
         "legacy_ingest_log_path",
         "library_write_lock",
         "lock",
@@ -125,19 +125,19 @@ class IngestServiceMixin:
     OPTIONAL_HOST = ()
 
     def list_jobs(self) -> List[IngestJob]:
-        with self.lock:
+        with self.jobs_lock:
             return sorted(self.jobs.values(), key=lambda j: j.created_at, reverse=True)
 
     def get_job(self, job_id: str) -> Optional[IngestJob]:
-        with self.lock:
+        with self.jobs_lock:
             return self.jobs.get(job_id)
 
     def _store_job(self, job: IngestJob) -> None:
-        with self.lock:
+        with self.jobs_lock:
             self.jobs[job.job_id] = job
 
     def _update_job(self, job_id: str, **updates) -> None:
-        with self.lock:
+        with self.jobs_lock:
             self.jobs[job_id] = replace(self.jobs[job_id], updated_at=now_iso(), **updates)
 
     def start_audio_ingest(self, payload: dict) -> IngestJob:
@@ -187,18 +187,21 @@ class IngestServiceMixin:
             self._mark_video_router_stale()
 
     def list_videos(self):
-        self._ensure_ask_history_state()
         results = []
-        for video_id, data in self.engine.library.videos.items():
+        # Iterate over a snapshot: title hydration and the history summary can wait
+        # (network, ask_history_lock) while an ingest adds or deletes videos.
+        for video_id in list(self.engine.library.videos):
             self._hydrate_video_title(video_id)
-            refreshed = self.engine.library.videos.get(video_id, data)
+            refreshed = self.engine.library.videos.get(video_id)
+            if refreshed is None:
+                # Deleted while listing: skip rather than mix stale fields with live defaults.
+                continue
             source = normalize_source(
                 video_id,
                 refreshed.get("source"),
                 legacy=not isinstance(refreshed.get("source"), dict),
             )
             chunking = self.engine.library.get_video_chunking_metadata(video_id)
-            history_rows = self.ask_history.get(video_id, [])
             results.append(
                 {
                     "video_id": video_id,
@@ -212,10 +215,7 @@ class IngestServiceMixin:
                     "chunking_stale": self.engine.library.video_chunking_is_stale(
                         video_id
                     ),
-                    "ask_history_count": len(history_rows),
-                    "last_ask_at": history_rows[0].get("created_at")
-                    if history_rows
-                    else None,
+                    **self.ask_history_summary(video_id),
                 }
             )
         return results

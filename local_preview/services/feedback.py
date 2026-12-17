@@ -14,7 +14,12 @@ from local_preview.feedback_keys import (
     feedback_record_key,
     normalize_feedback_query,
 )
-from local_preview.services._shared import _chmod_private, now_iso
+from local_preview.services._shared import _chmod_private, _jaccard_similarity, now_iso
+from local_preview.services.search import (
+    RETRIEVAL_MODES,
+    lexical_token_version,
+    normalize_language,
+)
 from multilingual.source_model import timestamp_url
 
 
@@ -26,17 +31,6 @@ FEEDBACK_ALPHA_QUERY = 0.30
 FEEDBACK_BETA_GLOBAL = 0.10
 FEEDBACK_MAX_ADJUST = 0.35
 FEEDBACK_MIN_SIMILARITY = 0.20
-
-
-def _jaccard_similarity(left: List[str], right: List[str]) -> float:
-    left_set = {tok for tok in left if tok}
-    right_set = {tok for tok in right if tok}
-    if not left_set or not right_set:
-        return 0.0
-    union = left_set | right_set
-    if not union:
-        return 0.0
-    return len(left_set & right_set) / len(union)
 
 
 class FeedbackServiceMixin:
@@ -157,13 +151,6 @@ class FeedbackServiceMixin:
         return feedback_record_key(chunk_key, query_hash)
 
     def _normalize_feedback_record(self, row: dict) -> Optional[dict]:
-        # Search imports feedback scoring constants at module load time.
-        from local_preview.services.search import (
-            RETRIEVAL_MODES,
-            lexical_token_version,
-            normalize_language,
-        )
-
         if not isinstance(row, dict):
             return None
 
@@ -404,8 +391,6 @@ class FeedbackServiceMixin:
         }
 
     def save_search_feedback(self, payload: dict) -> dict:
-        from local_preview.services.search import RETRIEVAL_MODES, normalize_language
-
         query = str(payload.get("query") or "").strip()
         retrieval_mode = str(payload.get("retrieval_mode") or "").strip().lower()
         model = str(payload.get("model") or "").strip().lower()

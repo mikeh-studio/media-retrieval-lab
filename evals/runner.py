@@ -42,7 +42,7 @@ from evals.scoring import (  # noqa: E402
     select_optimized_run,
 )
 from local_preview.local_api import LocalRAGService  # noqa: E402
-from local_preview.services.feedback import _jaccard_similarity  # noqa: E402
+from local_preview.services._shared import _jaccard_similarity  # noqa: E402
 from local_preview.services.search import normalize_language  # noqa: E402
 from local_preview.retrieval_diagnostics import has_retrieval_failure  # noqa: E402
 

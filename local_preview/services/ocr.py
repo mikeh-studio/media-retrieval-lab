@@ -60,12 +60,7 @@ class OcrServiceMixin:
     )
     OPTIONAL_HOST = ()
 
-    def _ensure_ocr_job_state(self) -> None:
-        if not hasattr(self, "ocr_jobs") or not isinstance(self.ocr_jobs, dict):
-            self.ocr_jobs = {}
-
     def list_ocr_jobs(self) -> List[LocalVideoOCRJob]:
-        self._ensure_ocr_job_state()
         with self.ocr_lock:
             return sorted(
                 self.ocr_jobs.values(),
@@ -74,17 +69,14 @@ class OcrServiceMixin:
             )
 
     def get_ocr_job(self, job_id: str) -> Optional[LocalVideoOCRJob]:
-        self._ensure_ocr_job_state()
         with self.ocr_lock:
             return self.ocr_jobs.get(job_id)
 
     def _store_ocr_job(self, job: LocalVideoOCRJob) -> None:
-        self._ensure_ocr_job_state()
         with self.ocr_lock:
             self.ocr_jobs[job.job_id] = job
 
     def _update_ocr_job(self, job_id: str, **updates) -> None:
-        self._ensure_ocr_job_state()
         with self.ocr_lock:
             job = self.ocr_jobs[job_id]
             for key, value in updates.items():

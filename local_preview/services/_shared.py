@@ -7,7 +7,7 @@ import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, List, Optional
 
 from local_preview.cli_llm import CLI_MODELS
 
@@ -34,6 +34,17 @@ SUMMARY_MAX_POINTS = 5
 SUMMARY_ALLOWED_POINTS = {5}
 STUDY_DEFAULT_CARD_COUNT = 8
 STUDY_DEFAULT_FOCUS_PRESET = "main_ideas"
+
+
+def _jaccard_similarity(left: List[str], right: List[str]) -> float:
+    left_set = {tok for tok in left if tok}
+    right_set = {tok for tok in right if tok}
+    if not left_set or not right_set:
+        return 0.0
+    union = left_set | right_set
+    if not union:
+        return 0.0
+    return len(left_set & right_set) / len(union)
 
 
 def _provider_error_message(extra: Optional[set] = None) -> str:

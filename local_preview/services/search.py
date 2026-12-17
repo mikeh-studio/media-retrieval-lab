@@ -34,8 +34,8 @@ from local_preview.services._shared import (
     JP_CHAR_RE,
     TOKEN_RE,
     _extract_json_payload,
+    _jaccard_similarity,
 )
-from local_preview.services.feedback import _jaccard_similarity
 from multilingual.reranker import (
     CrossEncoderReranker,
     DEFAULT_RERANK_CANDIDATES,
@@ -222,6 +222,8 @@ def tokenize_for_lexical(text: str, language: Optional[str] = None) -> List[str]
 
 class SearchServiceMixin:
     """Transcript retrieval, video routing, reranking, and chunking previews."""
+
+    CHUNKING_STRATEGIES = {"time", "sentence", "token"}
 
     REQUIRES_HOST = (
         "_apply_feedback_rerank",
