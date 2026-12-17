@@ -60,8 +60,6 @@ def test_local_api_patch_targets():
 SEAM_NAMES = {
     "OpenAI", "openai", "anthropic", "ROOT_DIR", "CLI_LLM",
     "assess_grounded_answer_evidence", "assess_scoped_evidence",
-    "FEEDBACK_ALPHA_QUERY", "FEEDBACK_BETA_GLOBAL",
-    "FEEDBACK_MAX_ADJUST", "FEEDBACK_MIN_SIMILARITY",
 }
 
 

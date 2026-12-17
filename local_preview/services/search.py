@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -28,12 +29,18 @@ from local_preview.lexical_index import LexicalIndex
 from local_preview.query_variant_routing import route_query_variants
 from local_preview.retrieval_diagnostics import has_retrieval_failure
 from local_preview.retrieval_tools import TranscriptRetrievalTools
-from local_preview.services import _shared
 from local_preview.services._shared import (
     DEFAULT_ASK_PROVIDER,
     JP_CHAR_RE,
     TOKEN_RE,
     _extract_json_payload,
+)
+from local_preview.services.feedback import (
+    FEEDBACK_ALPHA_QUERY,
+    FEEDBACK_BETA_GLOBAL,
+    FEEDBACK_MAX_ADJUST,
+    FEEDBACK_MIN_SIMILARITY,
+    _jaccard_similarity,
 )
 from multilingual.reranker import (
     CrossEncoderReranker,
@@ -224,11 +231,7 @@ class SearchServiceMixin:
 
     REQUIRES_HOST = (
         "_apply_feedback_rerank",
-        "_default_hybrid_profile",
-        "_evidence_fingerprint",
-        "_jaccard_similarity",
         "_llm_text_response",
-        "_normalize_reranker_mode",
         "engine",
         "feedback_tuning_enabled",
         "video_router_lock",
@@ -245,16 +248,12 @@ class SearchServiceMixin:
 
     def _mark_video_router_stale(self) -> None:
         """Force the video router to re-check persisted artifacts on next use."""
-        if not hasattr(self, "video_router_lock"):
-            self.video_router_lock = threading.Lock()
         with self.video_router_lock:
             self.video_router = None
             self.source_background_cache = {}
 
     def _get_video_router(self) -> MultiVectorVideoRouter:
         """Load or rebuild the separate video-level routing index lazily."""
-        if not hasattr(self, "video_router_lock"):
-            self.video_router_lock = threading.Lock()
         with self.video_router_lock:
             router = getattr(self, "video_router", None)
             if router is None:
@@ -680,6 +679,40 @@ class SearchServiceMixin:
         end_ms = int(float(row.get("end", 0.0)) * 1000)
         return f"{video_id}:{start_ms}:{end_ms}"
 
+    @classmethod
+    def _evidence_fingerprint(cls, rows: List[dict]) -> str:
+        """Hash the chunks an evidence decision was made on: identity, text, times.
+
+        A chunk can keep its identity while its text or scores change (an
+        agentic context read widens it, a new search rescored it), so a decision
+        is only reused for identical content and assessment inputs.
+        """
+        parts = sorted(
+            json.dumps(
+                [
+                    cls._chunk_identity(row),
+                    str(row.get("text") or ""),
+                    row.get("start"),
+                    row.get("end"),
+                    # A missing score and an explicit null score are scored
+                    # differently, so key presence is part of the fingerprint.
+                    *(
+                        [key in row, row.get(key)]
+                        for key in ("language", "dense_score", "lexical_score")
+                    ),
+                    # The scope's own rank and score, which the decision used,
+                    # not the merge's rewritten display values.
+                    row.get("scope_rank") or row.get("rank"),
+                    ["scope_score" in row or "score" in row,
+                     row.get("scope_score", row.get("score"))],
+                ],
+                ensure_ascii=False,
+                default=str,
+            )
+            for row in rows
+        )
+        return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
     @staticmethod
     def _infer_query_language(query: str) -> str:
         return "ja" if JP_CHAR_RE.search(query or "") else "en"
@@ -854,6 +887,21 @@ class SearchServiceMixin:
     def _default_reranker_mode() -> str:
         return default_reranker_mode()
 
+    @classmethod
+    def _normalize_reranker_mode(cls, value: Optional[str]) -> str:
+        scoped = str(value or "").strip().lower()
+        if not scoped:
+            return cls._default_reranker_mode()
+        if scoped in {"1", "true", "yes", "on"}:
+            return "cross_encoder"
+        if scoped in {"0", "false", "no", "off"}:
+            return "none"
+        if scoped in RERANKER_MODES:
+            return scoped
+        raise ValueError(
+            f"reranker must be one of: {', '.join(sorted(RERANKER_MODES))}"
+        )
+
     def _get_reranker(self) -> CrossEncoderReranker:
         reranker = getattr(self, "_reranker", None)
         if reranker is None:
@@ -873,6 +921,13 @@ class SearchServiceMixin:
                 current = (spec, CrossEncoderReranker(spec[0], revision=spec[1]))
                 self._evidence_reranker = current
         return current[1]
+
+    @classmethod
+    def _default_hybrid_profile(cls) -> str:
+        configured = os.getenv(HYBRID_PROFILE_ENV, HYBRID_BASELINE_PROFILE)
+        return cls._normalize_hybrid_profile(
+            configured, fallback=HYBRID_BASELINE_PROFILE
+        )
 
     @staticmethod
     def _normalize_hybrid_profile(
@@ -990,7 +1045,7 @@ class SearchServiceMixin:
         right_tokens = self._tokenize_for_lexical(
             str(right.get("text") or ""), language=right.get("language")
         )
-        return self._jaccard_similarity(left_tokens, right_tokens) >= 0.85
+        return _jaccard_similarity(left_tokens, right_tokens) >= 0.85
 
     def _apply_diversity_selection(self, rows: List[dict], top_k: int) -> dict:
         if not rows:
@@ -1283,10 +1338,10 @@ class SearchServiceMixin:
             "feedback_tuning": {
                 "enabled": tuning_enabled,
                 "adjusted_results": int(reranked["adjusted_count"]),
-                "alpha_query": _shared.FEEDBACK_ALPHA_QUERY,
-                "beta_global": _shared.FEEDBACK_BETA_GLOBAL,
-                "max_adjust": _shared.FEEDBACK_MAX_ADJUST,
-                "min_similarity": _shared.FEEDBACK_MIN_SIMILARITY,
+                "alpha_query": FEEDBACK_ALPHA_QUERY,
+                "beta_global": FEEDBACK_BETA_GLOBAL,
+                "max_adjust": FEEDBACK_MAX_ADJUST,
+                "min_similarity": FEEDBACK_MIN_SIMILARITY,
             },
             "video_id_filter": scoped_video_id or None,
             "video_ids_filter": scoped_video_ids,

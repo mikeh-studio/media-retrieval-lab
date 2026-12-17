@@ -6,7 +6,7 @@ starting the API or constructing a library.
 
 Seams are values that tests or the runtime override and that two or more modules use.
 Read them from their owner at call time and override them there, never as `local_api.X`:
-`_shared.X` (provider clients, `ROOT_DIR`, the `FEEDBACK_*` tunables), `cli_llm.CLI_LLM`,
+`_shared.X` (provider clients, `ROOT_DIR`), `cli_llm.CLI_LLM`,
 and `grounded_answer.assess_*`. Helpers used by a single module are imported normally and
 patched in the module that uses them (for example `search.select_evidence`).
 Services never name the assembled `LocalRAGService` class.

@@ -14,14 +14,29 @@ from local_preview.feedback_keys import (
     feedback_record_key,
     normalize_feedback_query,
 )
-from local_preview.services import _shared
 from local_preview.services._shared import _chmod_private, now_iso
-from local_preview.services.search import RETRIEVAL_MODES, lexical_token_version, normalize_language
 from multilingual.source_model import timestamp_url
 
 
 REVIEW_LABELS = {"relevant", "not_relevant"}
 FEEDBACK_RECENCY_HALFLIFE_DAYS = 30.0
+
+# Used by feedback scoring and reported in retrieval diagnostics.
+FEEDBACK_ALPHA_QUERY = 0.30
+FEEDBACK_BETA_GLOBAL = 0.10
+FEEDBACK_MAX_ADJUST = 0.35
+FEEDBACK_MIN_SIMILARITY = 0.20
+
+
+def _jaccard_similarity(left: List[str], right: List[str]) -> float:
+    left_set = {tok for tok in left if tok}
+    right_set = {tok for tok in right if tok}
+    if not left_set or not right_set:
+        return 0.0
+    union = left_set | right_set
+    if not union:
+        return 0.0
+    return len(left_set & right_set) / len(union)
 
 
 class FeedbackServiceMixin:
@@ -133,6 +148,13 @@ class FeedbackServiceMixin:
         return feedback_record_key(chunk_key, query_hash)
 
     def _normalize_feedback_record(self, row: dict) -> Optional[dict]:
+        # Search imports feedback scoring constants at module load time.
+        from local_preview.services.search import (
+            RETRIEVAL_MODES,
+            lexical_token_version,
+            normalize_language,
+        )
+
         if not isinstance(row, dict):
             return None
 
@@ -248,17 +270,6 @@ class FeedbackServiceMixin:
             entry["entries"].append(record)
         self.feedback_index = index
 
-    @staticmethod
-    def _jaccard_similarity(left: List[str], right: List[str]) -> float:
-        left_set = {tok for tok in left if tok}
-        right_set = {tok for tok in right if tok}
-        if not left_set or not right_set:
-            return 0.0
-        union = left_set | right_set
-        if not union:
-            return 0.0
-        return len(left_set & right_set) / len(union)
-
     def _compute_feedback_adjustment(
         self, *, query_tokens: List[str], chunk_key: str
     ) -> dict:
@@ -286,10 +297,10 @@ class FeedbackServiceMixin:
             past_tokens = record.get("query_tokens")
             if not isinstance(past_tokens, list):
                 continue
-            similarity = self._jaccard_similarity(
+            similarity = _jaccard_similarity(
                 query_tokens, [str(tok).strip().lower() for tok in past_tokens]
             )
-            if similarity < _shared.FEEDBACK_MIN_SIMILARITY:
+            if similarity < FEEDBACK_MIN_SIMILARITY:
                 continue
             updated_dt = self._parse_iso_datetime(
                 record.get("updated_at")
@@ -315,11 +326,11 @@ class FeedbackServiceMixin:
         global_component = (relevant_count - not_relevant_count) / float(
             relevant_count + not_relevant_count + 2
         )
-        adjustment = (_shared.FEEDBACK_ALPHA_QUERY * query_component) + (
-            _shared.FEEDBACK_BETA_GLOBAL * global_component
+        adjustment = (FEEDBACK_ALPHA_QUERY * query_component) + (
+            FEEDBACK_BETA_GLOBAL * global_component
         )
         adjustment = max(
-            -_shared.FEEDBACK_MAX_ADJUST, min(_shared.FEEDBACK_MAX_ADJUST, adjustment)
+            -FEEDBACK_MAX_ADJUST, min(FEEDBACK_MAX_ADJUST, adjustment)
         )
         return {
             "adjustment": float(adjustment),
@@ -384,6 +395,8 @@ class FeedbackServiceMixin:
         }
 
     def save_search_feedback(self, payload: dict) -> dict:
+        from local_preview.services.search import RETRIEVAL_MODES, normalize_language
+
         query = str(payload.get("query") or "").strip()
         retrieval_mode = str(payload.get("retrieval_mode") or "").strip().lower()
         model = str(payload.get("model") or "").strip().lower()

@@ -42,6 +42,7 @@ from evals.scoring import (  # noqa: E402
     select_optimized_run,
 )
 from local_preview.local_api import LocalRAGService  # noqa: E402
+from local_preview.services.feedback import _jaccard_similarity  # noqa: E402
 from local_preview.services.search import normalize_language  # noqa: E402
 from local_preview.retrieval_diagnostics import has_retrieval_failure  # noqa: E402
 
@@ -276,7 +277,7 @@ class FixtureEngine:
         doc_tokens = LocalRAGService._tokenize_for_lexical(
             semantic_text, language=language
         )
-        overlap = LocalRAGService._jaccard_similarity(query_tokens, doc_tokens)
+        overlap = _jaccard_similarity(query_tokens, doc_tokens)
         return float(0.05 + (0.75 * overlap))
 
 
