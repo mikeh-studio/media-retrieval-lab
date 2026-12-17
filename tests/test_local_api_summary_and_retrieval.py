@@ -939,6 +939,49 @@ def test_study_topics_preserve_explicit_zero_end_timestamp():
     assert topics[0]["end"] == 0.0
 
 
+def test_retrieve_reports_feedback_tunables_from_scoring_module(monkeypatch):
+    service = _make_service()
+    service._dense_search = lambda query, **kwargs: []
+    monkeypatch.setattr("local_preview.services.feedback.FEEDBACK_ALPHA_QUERY", 0.17)
+
+    result = service.retrieve("python list sort", retrieval_mode="dense")
+
+    assert result["details"]["feedback_tuning"] == {
+        "enabled": True,
+        "adjusted_results": 0,
+        "alpha_query": 0.17,
+        "beta_global": 0.10,
+        "max_adjust": 0.35,
+        "min_similarity": 0.20,
+    }
+
+
+def test_retrieval_defaults_follow_service_subclass(monkeypatch):
+    monkeypatch.delenv("YT_RAG_RERANKER", raising=False)
+    monkeypatch.delenv("YT_RAG_HYBRID_PROFILE", raising=False)
+
+    class CustomService(LocalRAGService):
+        @staticmethod
+        def _default_reranker_mode():
+            return "cross_encoder"
+
+        @classmethod
+        def _default_hybrid_profile(cls):
+            return "optimized_v1"
+
+    for base in (LocalRAGService, _make_service()):
+        assert base._normalize_reranker_mode(None) == "none"
+        assert base._default_hybrid_profile() == "baseline_rrf"
+
+    service = CustomService.__new__(CustomService)
+    service._dense_search = lambda query, **kwargs: []
+    service._lexical_bm25_search = lambda query, **kwargs: []
+    assert CustomService._normalize_reranker_mode(None) == "cross_encoder"
+    details = service.retrieve("python list sort", feedback_tuning=False)["details"]
+    assert details["reranker"]["requested"] == "cross_encoder"
+    assert details["fusion_profile"] == "optimized_v1"
+
+
 def test_retrieve_rerank_happens_before_topk_cut():
     service = _make_service(enabled=True)
 

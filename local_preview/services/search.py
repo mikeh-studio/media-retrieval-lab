@@ -35,13 +35,7 @@ from local_preview.services._shared import (
     TOKEN_RE,
     _extract_json_payload,
 )
-from local_preview.services.feedback import (
-    FEEDBACK_ALPHA_QUERY,
-    FEEDBACK_BETA_GLOBAL,
-    FEEDBACK_MAX_ADJUST,
-    FEEDBACK_MIN_SIMILARITY,
-    _jaccard_similarity,
-)
+from local_preview.services.feedback import _jaccard_similarity
 from multilingual.reranker import (
     CrossEncoderReranker,
     DEFAULT_RERANK_CANDIDATES,
@@ -231,6 +225,7 @@ class SearchServiceMixin:
 
     REQUIRES_HOST = (
         "_apply_feedback_rerank",
+        "_feedback_tunables",
         "_llm_text_response",
         "engine",
         "feedback_tuning_enabled",
@@ -1338,10 +1333,7 @@ class SearchServiceMixin:
             "feedback_tuning": {
                 "enabled": tuning_enabled,
                 "adjusted_results": int(reranked["adjusted_count"]),
-                "alpha_query": FEEDBACK_ALPHA_QUERY,
-                "beta_global": FEEDBACK_BETA_GLOBAL,
-                "max_adjust": FEEDBACK_MAX_ADJUST,
-                "min_similarity": FEEDBACK_MIN_SIMILARITY,
+                **self._feedback_tunables(),
             },
             "video_id_filter": scoped_video_id or None,
             "video_ids_filter": scoped_video_ids,

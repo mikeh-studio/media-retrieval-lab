@@ -58,6 +58,15 @@ class FeedbackServiceMixin:
     )
     OPTIONAL_HOST = ()
 
+    def _feedback_tunables(self) -> dict:
+        """Report the current scoring parameters in retrieval diagnostics."""
+        return {
+            "alpha_query": FEEDBACK_ALPHA_QUERY,
+            "beta_global": FEEDBACK_BETA_GLOBAL,
+            "max_adjust": FEEDBACK_MAX_ADJUST,
+            "min_similarity": FEEDBACK_MIN_SIMILARITY,
+        }
+
     def _load_feedback(self) -> None:
         self.feedback_path.parent.mkdir(parents=True, exist_ok=True)
         source_path = self._resolve_existing_path(

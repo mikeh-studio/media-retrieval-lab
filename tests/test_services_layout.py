@@ -34,17 +34,39 @@ def _local_api_patch_targets(tree):
     for node in ast.walk(tree):
         match node:
             case ast.Call(
-                func=ast.Attribute(attr="setattr") | ast.Name(id="setattr"),
+                func=ast.Attribute(attr="setattr") | ast.Name(id="setattr")
+                | ast.Attribute(
+                    attr="object",
+                    value=ast.Name(id="patch") | ast.Attribute(attr="patch"),
+                ),
                 args=[target, ast.Constant(value=str(name)), *_],
             ):
                 if isinstance(target, ast.Name) and target.id == "local_api":
                     yield node.lineno, name
                 elif isinstance(target, ast.Attribute) and ast.unparse(target.value) == "local_api":
                     yield node.lineno, target.attr
-            case ast.Constant(value=str(target)) if target.startswith("local_preview.local_api."):
-                name = target.removeprefix("local_preview.local_api.").split(".")[0]
+            case ast.Constant(value=str(target)) if target.startswith(
+                ("local_preview.local_api.", "local_api.")
+            ):
+                if target == "local_api.py":  # Source filename used by compile() and Path.
+                    continue
+                name = target.removeprefix("local_preview.").split(".")[1]
                 if name:
                     yield node.lineno, name
+
+
+def test_local_api_patch_target_forms():
+    tree = ast.parse("""
+patch.object(local_api, "First", replacement)
+mock.patch.object(local_api, "Second")
+patch("local_api.Third.method")
+monkeypatch.setattr("local_preview.local_api.Fourth", replacement)
+patch.object(other_module, "Ignored")
+compile(source, "local_api.py", "exec")
+""")
+    assert sorted(_local_api_patch_targets(tree)) == [
+        (2, "First"), (3, "Second"), (4, "Third"), (5, "Fourth"),
+    ]
 
 
 def test_local_api_patch_targets():
