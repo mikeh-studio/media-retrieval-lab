@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from local_preview import ask_telemetry, evidence_selection
+from local_preview import ask_telemetry, evidence_selection, grounded_answer
 from local_preview.evidence_selection import EvidenceSelection, name_pattern, select_evidence, strip_names
 from local_preview.grounded_answer import assess_grounded_answer_evidence
 from multilingual.reranker import (
@@ -51,7 +51,7 @@ def service(monkeypatch):
     monkeypatch.setattr(local_api.time, "perf_counter", lambda: elapsed)
     monkeypatch.setattr(evidence_selection, "perf_counter", count(0.0, 0.025).__next__)
     monkeypatch.setattr(
-        search, "assess_grounded_answer_evidence",
+        grounded_answer, "assess_grounded_answer_evidence",
         lambda **kwargs: {"sufficient": bool(kwargs["rows"]), "reason_code": "fixture"},
     )
     svc = local_api.LocalRAGService.__new__(local_api.LocalRAGService)
@@ -268,7 +268,7 @@ def test_ask_rechecks_single_scope_at_its_retrieval_rank(service, monkeypatch):
     ]
     videos["en1"]["chunks"] = rows
     monkeypatch.setattr(service, "_dense_search", lambda *args, **kw: rows[:kw["k"]])
-    monkeypatch.setattr(search, "assess_grounded_answer_evidence",
+    monkeypatch.setattr(grounded_answer, "assess_grounded_answer_evidence",
                         assess_grounded_answer_evidence)
     monkeypatch.setattr(service, "_llm_text_response", lambda **kw: pytest.fail("LLM called"))
     monkeypatch.setattr(service, "_resolve_llm_model", lambda *args: "test-model")
@@ -422,7 +422,7 @@ def test_routing_rechecks_selected_chunks_before_expanding(
     if empty_first:
         service.engine.library.videos["en1"]["chunks"] = []
     monkeypatch.setattr(
-        search, "assess_grounded_answer_evidence",
+        grounded_answer, "assess_grounded_answer_evidence",
         lambda **kw: {"sufficient": any(row["video_id"] == "en2" for row in kw["rows"])},
     )
     scorer = CrossEncoderReranker(

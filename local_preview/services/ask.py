@@ -10,12 +10,11 @@ import uuid
 from copy import deepcopy
 from typing import Dict, List, Optional
 
+from local_preview import grounded_answer
 from local_preview.ask_telemetry import AskTelemetry, time_stage
 from local_preview.grounded_answer import (
     ANSWER_CONFIDENCE_LEVELS,
     ANSWER_STATUSES,
-    assess_grounded_answer_evidence,
-    assess_scoped_evidence,
     build_citation_catalog,
     build_grounded_answer_messages,
     build_retrieved_chunks_payload,
@@ -440,7 +439,7 @@ class AskServiceMixin:
         # scores. Do not apply the retrieval-score gate to this separate flow;
         # ask the model to abstain when the selected evidence is insufficient.
         def assess(rows, scope_question, scope_language, scope_mode=None):
-            return assess_grounded_answer_evidence(
+            return grounded_answer.assess_grounded_answer_evidence(
                 question=scope_question,
                 rows=rows,
                 retrieval_mode=scope_mode or retrieval_mode,
@@ -497,7 +496,7 @@ class AskServiceMixin:
         if len(scoped_evidence) > 1:
             # Excerpts from different languages can corroborate each other:
             # pool every scope's rows, each scored on its own scope's terms.
-            candidates.append(("", assess_scoped_evidence(
+            candidates.append(("", grounded_answer.assess_scoped_evidence(
                 scoped_evidence,
                 tokenize_fn=self._tokenize_for_lexical,
                 answer_language=answer_language,

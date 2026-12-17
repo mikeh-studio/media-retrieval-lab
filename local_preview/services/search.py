@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
@@ -13,6 +12,7 @@ from copy import deepcopy
 from functools import lru_cache
 from typing import Dict, List, Optional
 
+from local_preview import grounded_answer
 from local_preview.agentic_retrieval import (
     heuristic_query_rewrite,
     normalize_query_for_compare,
@@ -24,17 +24,13 @@ from local_preview.ask_telemetry import (
     track_translation_calls,
 )
 from local_preview.evidence_selection import EvidenceSelection, name_pattern, select_evidence
-from local_preview.grounded_answer import assess_grounded_answer_evidence, assess_scoped_evidence
 from local_preview.lexical_index import LexicalIndex
 from local_preview.query_variant_routing import route_query_variants
 from local_preview.retrieval_diagnostics import has_retrieval_failure
 from local_preview.retrieval_tools import TranscriptRetrievalTools
+from local_preview.services import _shared
 from local_preview.services._shared import (
     DEFAULT_ASK_PROVIDER,
-    FEEDBACK_ALPHA_QUERY,
-    FEEDBACK_BETA_GLOBAL,
-    FEEDBACK_MAX_ADJUST,
-    FEEDBACK_MIN_SIMILARITY,
     JP_CHAR_RE,
     TOKEN_RE,
     _extract_json_payload,
@@ -228,20 +224,24 @@ class SearchServiceMixin:
 
     REQUIRES_HOST = (
         "_apply_feedback_rerank",
-        "_evidence_reranker",
+        "_default_hybrid_profile",
+        "_evidence_fingerprint",
         "_jaccard_similarity",
-        "_lexical_index_state",
         "_llm_text_response",
-        "_reranker",
-        "_transcript_retrieval_tools",
+        "_normalize_reranker_mode",
         "engine",
         "feedback_tuning_enabled",
+        "video_router_lock",
+    )
+    OPTIONAL_HOST = (
+        "_evidence_reranker",
+        "_lexical_index_state",
+        "_reranker",
+        "_transcript_retrieval_tools",
         "query_translation_cache",
         "source_background_cache",
         "video_router",
-        "video_router_lock",
     )
-    OPTIONAL_HOST = ()
 
     def _mark_video_router_stale(self) -> None:
         """Force the video router to re-check persisted artifacts on next use."""
@@ -671,40 +671,6 @@ class SearchServiceMixin:
         return mode
 
     @staticmethod
-    def _evidence_fingerprint(rows: List[dict]) -> str:
-        """Hash the chunks an evidence decision was made on: identity, text, times.
-
-        A chunk can keep its identity while its text or scores change (an
-        agentic context read widens it, a new search rescored it), so a decision
-        is only reused for identical content and assessment inputs.
-        """
-        parts = sorted(
-            json.dumps(
-                [
-                    LocalRAGService._chunk_identity(row),
-                    str(row.get("text") or ""),
-                    row.get("start"),
-                    row.get("end"),
-                    # A missing score and an explicit null score are scored
-                    # differently, so key presence is part of the fingerprint.
-                    *(
-                        [key in row, row.get(key)]
-                        for key in ("language", "dense_score", "lexical_score")
-                    ),
-                    # The scope's own rank and score, which the decision used,
-                    # not the merge's rewritten display values.
-                    row.get("scope_rank") or row.get("rank"),
-                    ["scope_score" in row or "score" in row,
-                     row.get("scope_score", row.get("score"))],
-                ],
-                ensure_ascii=False,
-                default=str,
-            )
-            for row in rows
-        )
-        return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
-
-    @staticmethod
     def _chunk_identity(row: dict) -> str:
         video_id = row.get("video_id", "")
         chunk_index = row.get("chunk_index")
@@ -888,21 +854,6 @@ class SearchServiceMixin:
     def _default_reranker_mode() -> str:
         return default_reranker_mode()
 
-    @staticmethod
-    def _normalize_reranker_mode(value: Optional[str]) -> str:
-        scoped = str(value or "").strip().lower()
-        if not scoped:
-            return LocalRAGService._default_reranker_mode()
-        if scoped in {"1", "true", "yes", "on"}:
-            return "cross_encoder"
-        if scoped in {"0", "false", "no", "off"}:
-            return "none"
-        if scoped in RERANKER_MODES:
-            return scoped
-        raise ValueError(
-            f"reranker must be one of: {', '.join(sorted(RERANKER_MODES))}"
-        )
-
     def _get_reranker(self) -> CrossEncoderReranker:
         reranker = getattr(self, "_reranker", None)
         if reranker is None:
@@ -922,13 +873,6 @@ class SearchServiceMixin:
                 current = (spec, CrossEncoderReranker(spec[0], revision=spec[1]))
                 self._evidence_reranker = current
         return current[1]
-
-    @staticmethod
-    def _default_hybrid_profile() -> str:
-        configured = os.getenv(HYBRID_PROFILE_ENV, HYBRID_BASELINE_PROFILE)
-        return LocalRAGService._normalize_hybrid_profile(
-            configured, fallback=HYBRID_BASELINE_PROFILE
-        )
 
     @staticmethod
     def _normalize_hybrid_profile(
@@ -1339,10 +1283,10 @@ class SearchServiceMixin:
             "feedback_tuning": {
                 "enabled": tuning_enabled,
                 "adjusted_results": int(reranked["adjusted_count"]),
-                "alpha_query": FEEDBACK_ALPHA_QUERY,
-                "beta_global": FEEDBACK_BETA_GLOBAL,
-                "max_adjust": FEEDBACK_MAX_ADJUST,
-                "min_similarity": FEEDBACK_MIN_SIMILARITY,
+                "alpha_query": _shared.FEEDBACK_ALPHA_QUERY,
+                "beta_global": _shared.FEEDBACK_BETA_GLOBAL,
+                "max_adjust": _shared.FEEDBACK_MAX_ADJUST,
+                "min_similarity": _shared.FEEDBACK_MIN_SIMILARITY,
             },
             "video_id_filter": scoped_video_id or None,
             "video_ids_filter": scoped_video_ids,
@@ -1448,7 +1392,7 @@ class SearchServiceMixin:
             )
 
         def assess_fn(*, rows: List[dict], retrieval_mode: str) -> dict:
-            return assess_grounded_answer_evidence(
+            return grounded_answer.assess_grounded_answer_evidence(
                 question=question,
                 rows=rows,
                 retrieval_mode=retrieval_mode,
@@ -1828,7 +1772,7 @@ class SearchServiceMixin:
                         # Same check retrieve_agentic applies to its own rows.
                         # Scored in the language inferred from the query, as
                         # retrieve_agentic scores it; warnings in Ask's language.
-                        return assess_grounded_answer_evidence(
+                        return grounded_answer.assess_grounded_answer_evidence(
                             question=scoped_query,
                             rows=rows,
                             retrieval_mode=self._effective_retrieval_mode(
@@ -1849,7 +1793,7 @@ class SearchServiceMixin:
                         reranker="none" if cross_encoder else reranker,
                         **candidate_options,
                     )
-                    assessment = assess_grounded_answer_evidence(
+                    assessment = grounded_answer.assess_grounded_answer_evidence(
                         question=scoped_query,
                         rows=scoped_retrieval.get("results") or [],
                         retrieval_mode=self._effective_retrieval_mode(
@@ -1868,7 +1812,7 @@ class SearchServiceMixin:
                         query_language=query_language,
                         retrieval=scoped_retrieval,
                     ):
-                        return assess_grounded_answer_evidence(
+                        return grounded_answer.assess_grounded_answer_evidence(
                             question=scoped_query,
                             rows=rows,
                             retrieval_mode=self._effective_retrieval_mode(
@@ -1971,7 +1915,7 @@ class SearchServiceMixin:
                 ]
                 pooled = None
                 if sum(1 for rows in kept_by_scope if rows) > 1:
-                    pooled = assess_scoped_evidence(
+                    pooled = grounded_answer.assess_scoped_evidence(
                         [
                             {**terms, "rows": rows}
                             for terms, rows in zip(scope_terms, kept_by_scope)
@@ -2367,8 +2311,3 @@ class SearchServiceMixin:
             "retrieval": retrieval,
             "agentic_outcome": final_outcome,
         }
-
-
-# The API binds the assembled class here. Until then the three static calls
-# can resolve their targets on the mixin without importing the API.
-LocalRAGService: type[SearchServiceMixin] = SearchServiceMixin

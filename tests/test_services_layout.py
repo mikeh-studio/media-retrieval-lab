@@ -57,13 +57,19 @@ def test_local_api_patch_targets():
             )
 
 
-SEAM_NAMES = {"OpenAI", "openai", "anthropic", "ROOT_DIR", "CLI_LLM"}
+SEAM_NAMES = {
+    "OpenAI", "openai", "anthropic", "ROOT_DIR", "CLI_LLM",
+    "assess_grounded_answer_evidence", "assess_scoped_evidence",
+    "FEEDBACK_ALPHA_QUERY", "FEEDBACK_BETA_GLOBAL",
+    "FEEDBACK_MAX_ADJUST", "FEEDBACK_MIN_SIMILARITY",
+}
 
 
 def _module_bindings(path):
     names = set()
     for node in ast.parse(path.read_text(encoding="utf-8")).body:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names.update(alias.name for alias in node.names)
             names.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, (ast.Assign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -72,7 +78,7 @@ def _module_bindings(path):
 
 
 def test_seams_are_read_from_their_owner():
-    """Seams live only in services._shared and cli_llm; a by-value copy would split overrides."""
+    """A by-value copy would split overrides between callers."""
     consumers = [ROOT / "local_preview" / "local_api.py",
                  *sorted((ROOT / "local_preview" / "services").glob("*.py"))]
     for path in consumers:
@@ -92,14 +98,14 @@ def _self_getattr_names(tree, *, with_default):
     }
 
 
-def _self_attributes(obj, context=ast.expr_context):
+def _self_attributes(obj, context=ast.Load):
     tree = ast.parse(dedent(inspect.getsource(obj)))
     names = {
         node.attr for node in ast.walk(tree)
         if isinstance(node, ast.Attribute) and isinstance(node.ctx, context)
         and isinstance(node.value, ast.Name) and node.value.id == "self"
     }
-    if context is ast.expr_context:
+    if context is ast.Load:
         names |= _self_getattr_names(tree, with_default=False)
     return names
 
@@ -107,6 +113,23 @@ def _self_attributes(obj, context=ast.expr_context):
 def _optional_self_attributes(obj):
     tree = ast.parse(dedent(inspect.getsource(obj)))
     return _self_getattr_names(tree, with_default=True)
+
+
+def test_static_override_survives_bare_api_import(monkeypatch):
+    """Import both module names in order, independent of pytest collection."""
+    monkeypatch.setenv("YT_RAG_SKIP_GLOBAL_SERVICE", "1")
+    probe = """
+import sys
+from local_preview.local_api import LocalRAGService
+
+LocalRAGService._default_reranker_mode = staticmethod(lambda: "patched")
+assert LocalRAGService._normalize_reranker_mode(None) == "patched"
+sys.path.insert(0, "local_preview")
+import local_api
+assert local_api.LocalRAGService is not LocalRAGService
+assert LocalRAGService._normalize_reranker_mode(None) == "patched"
+"""
+    subprocess.run([sys.executable, "-c", probe], check=True, cwd=ROOT)
 
 
 def test_services_layout(monkeypatch):

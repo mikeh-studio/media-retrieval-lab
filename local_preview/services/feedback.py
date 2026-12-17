@@ -14,14 +14,8 @@ from local_preview.feedback_keys import (
     feedback_record_key,
     normalize_feedback_query,
 )
-from local_preview.services._shared import (
-    FEEDBACK_ALPHA_QUERY,
-    FEEDBACK_BETA_GLOBAL,
-    FEEDBACK_MAX_ADJUST,
-    FEEDBACK_MIN_SIMILARITY,
-    _chmod_private,
-    now_iso,
-)
+from local_preview.services import _shared
+from local_preview.services._shared import _chmod_private, now_iso
 from local_preview.services.search import RETRIEVAL_MODES, lexical_token_version, normalize_language
 from multilingual.source_model import timestamp_url
 
@@ -295,7 +289,7 @@ class FeedbackServiceMixin:
             similarity = self._jaccard_similarity(
                 query_tokens, [str(tok).strip().lower() for tok in past_tokens]
             )
-            if similarity < FEEDBACK_MIN_SIMILARITY:
+            if similarity < _shared.FEEDBACK_MIN_SIMILARITY:
                 continue
             updated_dt = self._parse_iso_datetime(
                 record.get("updated_at")
@@ -321,10 +315,12 @@ class FeedbackServiceMixin:
         global_component = (relevant_count - not_relevant_count) / float(
             relevant_count + not_relevant_count + 2
         )
-        adjustment = (FEEDBACK_ALPHA_QUERY * query_component) + (
-            FEEDBACK_BETA_GLOBAL * global_component
+        adjustment = (_shared.FEEDBACK_ALPHA_QUERY * query_component) + (
+            _shared.FEEDBACK_BETA_GLOBAL * global_component
         )
-        adjustment = max(-FEEDBACK_MAX_ADJUST, min(FEEDBACK_MAX_ADJUST, adjustment))
+        adjustment = max(
+            -_shared.FEEDBACK_MAX_ADJUST, min(_shared.FEEDBACK_MAX_ADJUST, adjustment)
+        )
         return {
             "adjustment": float(adjustment),
             "query_matches": query_matches,

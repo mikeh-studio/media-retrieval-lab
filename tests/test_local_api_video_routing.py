@@ -20,10 +20,8 @@ if str(LOCAL_PREVIEW_DIR) not in sys.path:
 
 os.environ["YT_RAG_SKIP_GLOBAL_SERVICE"] = "1"
 local_api = importlib.import_module("local_api")
-ask = importlib.import_module("local_preview.services.ask")
-search = importlib.import_module("local_preview.services.search")
 query_variant_routing = importlib.import_module("query_variant_routing")
-grounded_answer = importlib.import_module("grounded_answer")
+grounded_answer = importlib.import_module("local_preview.grounded_answer")
 
 
 class _FakeHandler:
@@ -279,7 +277,7 @@ def test_video_first_non_agentic_expands_when_routed_evidence_is_weak(
         return _retrieval(scope, sufficient=False)["retrieval"]
 
     monkeypatch.setattr(
-        search,
+        grounded_answer,
         "assess_grounded_answer_evidence",
         lambda **kwargs: {
             "sufficient": len(kwargs["rows"]) >= 4,
@@ -348,7 +346,7 @@ def test_video_first_non_agentic_falls_back_globally_after_weak_expansion(
         return _retrieval(result_ids, sufficient=False)["retrieval"]
 
     monkeypatch.setattr(
-        search,
+        grounded_answer,
         "assess_grounded_answer_evidence",
         lambda **kwargs: {
             "sufficient": len(kwargs["rows"]) >= 5,
@@ -491,7 +489,7 @@ def test_mixed_library_routes_to_relevant_videos(
 
     service.retrieve = retrieve
     monkeypatch.setattr(
-        search,
+        grounded_answer,
         "assess_grounded_answer_evidence",
         lambda **kwargs: {"sufficient": True, "reason_code": "fixture"},
     )
@@ -873,7 +871,7 @@ def test_multilingual_merge_preserves_stage_diagnostics(
 ):
     service = _multilingual_service()
     monkeypatch.setattr(
-        search,
+        grounded_answer,
         "assess_grounded_answer_evidence",
         lambda **kwargs: {
             "sufficient": bool(kwargs["rows"]),
@@ -958,7 +956,7 @@ def test_multilingual_chunk_merge_modes(monkeypatch, merge, expected):
     service = _multilingual_service()
     monkeypatch.setenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, merge)
     monkeypatch.setattr(
-        search, "assess_grounded_answer_evidence",
+        grounded_answer, "assess_grounded_answer_evidence",
         lambda **kwargs: {"sufficient": bool(kwargs["rows"]), "reason_code": "fixture"},
     )
     dense = {"en": [0.86, 0.85], "ja": [0.80, 0.79]}
@@ -1008,7 +1006,7 @@ def _pool_gap_service(monkeypatch, passed=("en", "ja"), gap="0.02"):
     else:
         monkeypatch.setenv(local_api.MULTILINGUAL_POOL_GAP_ENV, gap)
     monkeypatch.setattr(
-        search, "assess_grounded_answer_evidence",
+        grounded_answer, "assess_grounded_answer_evidence",
         lambda **kwargs: {
             "sufficient": bool(kwargs["rows"])
             and kwargs["rows"][0]["language"] in passed,
@@ -1141,7 +1139,7 @@ def test_dense_chunk_merge_falls_back_to_rank_without_dense_scores(monkeypatch):
     service = _multilingual_service()
     monkeypatch.setenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, "dense")
     monkeypatch.setattr(
-        search, "assess_grounded_answer_evidence",
+        grounded_answer, "assess_grounded_answer_evidence",
         lambda **kwargs: {"sufficient": bool(kwargs["rows"]), "reason_code": "fixture"},
     )
     lexical = {"en": [0.4, 0.3], "ja": [0.9, 0.8]}
@@ -1169,7 +1167,7 @@ def test_dense_chunk_merge_respects_feedback_and_reranking(monkeypatch):
     service = _multilingual_service()
     monkeypatch.setenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, "dense")
     monkeypatch.setattr(
-        search, "assess_grounded_answer_evidence",
+        grounded_answer, "assess_grounded_answer_evidence",
         lambda **kwargs: {"sufficient": bool(kwargs["rows"]), "reason_code": "fixture"},
     )
     reranked = {"value": False}
@@ -1372,8 +1370,8 @@ def test_rank_merge_tie_keeps_the_chunk_that_passed_the_evidence_check(monkeypat
     """At k=1 both top chunks tie under rank fusion; the passing one must survive."""
     service = _multilingual_service()
     monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
-    monkeypatch.setattr(search, "assess_grounded_answer_evidence", _japanese_only_evidence)
-    monkeypatch.setattr(search, "assess_scoped_evidence", _japanese_only_pooled)
+    monkeypatch.setattr(grounded_answer, "assess_grounded_answer_evidence", _japanese_only_evidence)
+    monkeypatch.setattr(grounded_answer, "assess_scoped_evidence", _japanese_only_pooled)
     service.retrieve = _tie_retrieve({"en": 0.86, "ja": 0.80})
 
     result = service.retrieve_video_first("starter timing", k=1, video_top_k=2, agentic=False)
@@ -1392,8 +1390,8 @@ def test_merge_that_drops_the_passing_chunk_is_not_sufficient(monkeypatch):
     # A source outside the routed pair, so a wider scope exists to fall back to.
     service.engine.library.videos["other_video"] = {"language": "en"}
     monkeypatch.setenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, "dense")
-    monkeypatch.setattr(search, "assess_grounded_answer_evidence", _japanese_only_evidence)
-    monkeypatch.setattr(search, "assess_scoped_evidence", _japanese_only_pooled)
+    monkeypatch.setattr(grounded_answer, "assess_grounded_answer_evidence", _japanese_only_evidence)
+    monkeypatch.setattr(grounded_answer, "assess_scoped_evidence", _japanese_only_pooled)
     service.retrieve = _tie_retrieve({"en": 0.86, "ja": 0.80})
 
     result = service.retrieve_video_first("starter timing", k=1, video_top_k=2, agentic=False)
@@ -1418,8 +1416,7 @@ def test_one_language_merge_grounds_the_final_check_in_that_language(monkeypatch
         return {"sufficient": bool(kwargs["rows"]) and kwargs["question"] == "発酵のタイミング",
                 "reason_code": "fixture", "warnings": [], "confidence_cap": "medium"}
 
-    monkeypatch.setattr(search, "assess_grounded_answer_evidence", assess)
-    monkeypatch.setattr(ask, "assess_grounded_answer_evidence", assess)
+    monkeypatch.setattr(grounded_answer, "assess_grounded_answer_evidence", assess)
 
     def retrieve(query, **kwargs):
         language = kwargs["language"]
@@ -1490,8 +1487,7 @@ def test_mixed_merge_checks_each_language_against_its_own_question(monkeypatch):
         return {"sufficient": passed, "reason_code": "fixture", "warnings": [],
                 "confidence_cap": "medium"}
 
-    monkeypatch.setattr(search, "assess_grounded_answer_evidence", assess)
-    monkeypatch.setattr(ask, "assess_grounded_answer_evidence", assess)
+    monkeypatch.setattr(grounded_answer, "assess_grounded_answer_evidence", assess)
 
     def retrieve(query, **kwargs):
         language = kwargs["language"]
@@ -1575,8 +1571,7 @@ def test_final_check_uses_each_chunks_rank_in_its_own_scope(monkeypatch):
         return {"sufficient": passed, "reason_code": "fixture", "warnings": [],
                 "confidence_cap": "high"}
 
-    monkeypatch.setattr(search, "assess_grounded_answer_evidence", assess)
-    monkeypatch.setattr(ask, "assess_grounded_answer_evidence", assess)
+    monkeypatch.setattr(grounded_answer, "assess_grounded_answer_evidence", assess)
 
     def retrieve(query, **kwargs):
         language = kwargs["language"]
@@ -1620,7 +1615,7 @@ def test_final_check_keeps_the_strongest_passing_scope(monkeypatch, order):
             return {"sufficient": True, "warnings": [], "confidence_cap": "high"}
         return {"sufficient": True, "warnings": [single], "confidence_cap": "medium"}
 
-    monkeypatch.setattr(ask, "assess_grounded_answer_evidence", assess)
+    monkeypatch.setattr(grounded_answer, "assess_grounded_answer_evidence", assess)
     sources = [
         {"video_id": "en_video", "chunk_index": 0, "text": "starter timing", "language": "en",
          "rank": 1, "scope_rank": 1, "start": 0.0, "end": 1.0},
@@ -1844,7 +1839,7 @@ def test_failed_scoped_check_is_not_retried_unscoped(monkeypatch):
         return {"sufficient": kwargs["retrieval_mode"] == "lexical", "reason_code": "fixture",
                 "warnings": [], "confidence_cap": "medium"}
 
-    monkeypatch.setattr(ask, "assess_grounded_answer_evidence", assess)
+    monkeypatch.setattr(grounded_answer, "assess_grounded_answer_evidence", assess)
     sources = [{"video_id": "ja_video", "chunk_index": 0, "language": "ja", "rank": 1,
                 "scope_rank": 1, "text": "x", "dense_score": 0.5, "start": 0.0, "end": 1.0}]
     scopes = [{"language": "ja", "question": "q", "query_language": "ja",
@@ -1869,8 +1864,8 @@ def test_routing_rechecks_a_scope_that_failed_before_the_cut(monkeypatch):
         return {"sufficient": passed, "reason_code": "fixture", "warnings": [],
                 "confidence_cap": "medium"}
 
-    monkeypatch.setattr(search, "assess_grounded_answer_evidence", assess)
-    monkeypatch.setattr(search, "assess_scoped_evidence",
+    monkeypatch.setattr(grounded_answer, "assess_grounded_answer_evidence", assess)
+    monkeypatch.setattr(grounded_answer, "assess_scoped_evidence",
                         lambda scopes, **kwargs: {"sufficient": False, "warnings": [],
                                                   "confidence_cap": "low"})
     texts = {"en": ["strong", "runner-up"], "ja": ["borderline"]}
@@ -1918,8 +1913,7 @@ def test_agentic_grounding_uses_the_language_routing_assessed_in(monkeypatch):
         return {"sufficient": passed, "reason_code": "fixture", "warnings": [],
                 "confidence_cap": "medium"}
 
-    monkeypatch.setattr(search, "assess_grounded_answer_evidence", assess)
-    monkeypatch.setattr(ask, "assess_grounded_answer_evidence", assess)
+    monkeypatch.setattr(grounded_answer, "assess_grounded_answer_evidence", assess)
 
     def retrieve_agentic(query, **kwargs):
         language = kwargs["language"]
@@ -1960,7 +1954,7 @@ def test_reused_decision_requires_the_same_chunk_text(monkeypatch):
         return {"sufficient": False, "reason_code": "fixture", "warnings": [],
                 "confidence_cap": "low"}
 
-    monkeypatch.setattr(ask, "assess_grounded_answer_evidence", assess)
+    monkeypatch.setattr(grounded_answer, "assess_grounded_answer_evidence", assess)
     row = {"video_id": "en_video", "chunk_index": 0, "language": "en", "rank": 1,
            "text": "Expanded context that supports the answer.", "start": 0.0, "end": 9.0}
     decision = {"question": "q",
@@ -2037,12 +2031,12 @@ def _gate_lift_setup(monkeypatch, service):
     monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
     monkeypatch.setenv(local_api.MULTILINGUAL_POOL_GAP_ENV, "0.02")
     monkeypatch.setattr(
-        search, "assess_grounded_answer_evidence",
+        grounded_answer, "assess_grounded_answer_evidence",
         lambda **kwargs: {"sufficient": False, "reason_code": "fixture", "warnings": [],
                           "confidence_cap": "low"})
     # Only an English and a Japanese chunk together pass.
     monkeypatch.setattr(
-        search, "assess_scoped_evidence",
+        grounded_answer, "assess_scoped_evidence",
         lambda scopes, **kwargs: {
             "sufficient": sum(1 for scope in scopes if scope["rows"]) > 1,
             "reason_code": "fixture", "warnings": [], "confidence_cap": "medium"})
@@ -2124,7 +2118,7 @@ def test_reused_grounding_requires_the_same_question(monkeypatch):
         return {"sufficient": False, "reason_code": "fixture", "warnings": [],
                 "confidence_cap": "low"}
 
-    monkeypatch.setattr(ask, "assess_grounded_answer_evidence", assess)
+    monkeypatch.setattr(grounded_answer, "assess_grounded_answer_evidence", assess)
     row = {"video_id": "en_video", "chunk_index": 0, "language": "en", "rank": 1,
            "text": "Feed the starter four hours before baking.", "start": 0.0, "end": 1.0}
     retrieval = {"details": {"answer_grounding": {
@@ -2174,8 +2168,8 @@ def test_lexical_only_fallback_is_judged_as_lexical(monkeypatch):
         return {"sufficient": False, "reason_code": "fixture", "warnings": [],
                 "confidence_cap": "low"}
 
-    monkeypatch.setattr(search, "assess_grounded_answer_evidence", assess)
-    monkeypatch.setattr(search, "assess_scoped_evidence", pooled)
+    monkeypatch.setattr(grounded_answer, "assess_grounded_answer_evidence", assess)
+    monkeypatch.setattr(grounded_answer, "assess_scoped_evidence", pooled)
 
     def retrieve(query, **kwargs):
         language = kwargs["language"]
@@ -2224,7 +2218,7 @@ def test_rescored_chunk_is_reassessed(monkeypatch):
         return {"sufficient": False, "reason_code": "fixture", "warnings": [],
                 "confidence_cap": "low"}
 
-    monkeypatch.setattr(ask, "assess_grounded_answer_evidence", assess)
+    monkeypatch.setattr(grounded_answer, "assess_grounded_answer_evidence", assess)
     row = {"video_id": "ja_video", "chunk_index": 0, "language": "ja", "rank": 1,
            "dense_score": 0.9, "text": "x", "start": 0.0, "end": 1.0}
     decision = {"question": "q", "chunk_ids": ["ja_video:0"],
@@ -2270,8 +2264,7 @@ def test_single_scope_ask_reuses_routings_effective_mode_decision(monkeypatch):
         return {"sufficient": kwargs["retrieval_mode"] == "lexical", "reason_code": "fixture",
                 "warnings": [], "confidence_cap": "medium"}
 
-    monkeypatch.setattr(search, "assess_grounded_answer_evidence", assess)
-    monkeypatch.setattr(ask, "assess_grounded_answer_evidence", assess)
+    monkeypatch.setattr(grounded_answer, "assess_grounded_answer_evidence", assess)
 
     def retrieve(query, **kwargs):
         rows = [{"video_id": "en_video", "chunk_index": 0, "language": "en", "rank": 1,

@@ -10,6 +10,7 @@ This is intentionally local-only and does not require Cloudflare bindings.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -36,10 +37,6 @@ from local_preview.services import _shared  # noqa: E402
 from local_preview.services._shared import (  # noqa: E402, F401
     ASK_PROVIDERS,
     DEFAULT_ASK_PROVIDER,
-    FEEDBACK_ALPHA_QUERY,
-    FEEDBACK_BETA_GLOBAL,
-    FEEDBACK_MAX_ADJUST,
-    FEEDBACK_MIN_SIMILARITY,
     STUDY_DEFAULT_CARD_COUNT,
     STUDY_DEFAULT_FOCUS_PRESET,
     SUMMARY_ALLOWED_POINTS,
@@ -109,7 +106,6 @@ from local_preview.codex_runner import CodexRunnerError  # noqa: E402
 from local_preview.label_drafts import LabelDraftError, LabelDraftService  # noqa: E402
 
 # Keep domain definitions and the timestamp helper available to API callers.
-from local_preview.services import search as _search  # noqa: E402
 from local_preview.services.ask import (  # noqa: E402, F401
     ASK_HISTORY_LIMIT_PER_VIDEO,
     ASK_HISTORY_LIST_LIMIT_MAX,
@@ -391,14 +387,6 @@ class LocalRAGService(
     AskServiceMixin,
 ):
     CHUNKING_STRATEGIES = {"time", "sentence", "token"}
-
-    # Search fills these lazily on each instance via getattr(self, name, None).
-    _evidence_reranker = None
-    _lexical_index_state = None
-    _reranker = None
-    _transcript_retrieval_tools = None
-    query_translation_cache = None
-    source_background_cache = None
 
     def __init__(self, *, engine=None, data_dir=None):
         self.lock = threading.Lock()
@@ -1228,6 +1216,62 @@ class LocalRAGService(
         rows.sort(key=lambda row: str(row.get("created_at") or ""), reverse=True)
         return rows[:safe_limit]
 
+    @staticmethod
+    def _evidence_fingerprint(rows: List[dict]) -> str:
+        """Hash the chunks an evidence decision was made on: identity, text, times.
+
+        A chunk can keep its identity while its text or scores change (an
+        agentic context read widens it, a new search rescored it), so a decision
+        is only reused for identical content and assessment inputs.
+        """
+        parts = sorted(
+            json.dumps(
+                [
+                    LocalRAGService._chunk_identity(row),
+                    str(row.get("text") or ""),
+                    row.get("start"),
+                    row.get("end"),
+                    # A missing score and an explicit null score are scored
+                    # differently, so key presence is part of the fingerprint.
+                    *(
+                        [key in row, row.get(key)]
+                        for key in ("language", "dense_score", "lexical_score")
+                    ),
+                    # The scope's own rank and score, which the decision used,
+                    # not the merge's rewritten display values.
+                    row.get("scope_rank") or row.get("rank"),
+                    ["scope_score" in row or "score" in row,
+                     row.get("scope_score", row.get("score"))],
+                ],
+                ensure_ascii=False,
+                default=str,
+            )
+            for row in rows
+        )
+        return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _normalize_reranker_mode(value: Optional[str]) -> str:
+        scoped = str(value or "").strip().lower()
+        if not scoped:
+            return LocalRAGService._default_reranker_mode()
+        if scoped in {"1", "true", "yes", "on"}:
+            return "cross_encoder"
+        if scoped in {"0", "false", "no", "off"}:
+            return "none"
+        if scoped in RERANKER_MODES:
+            return scoped
+        raise ValueError(
+            f"reranker must be one of: {', '.join(sorted(RERANKER_MODES))}"
+        )
+
+    @staticmethod
+    def _default_hybrid_profile() -> str:
+        configured = os.getenv(HYBRID_PROFILE_ENV, HYBRID_BASELINE_PROFILE)
+        return LocalRAGService._normalize_hybrid_profile(
+            configured, fallback=HYBRID_BASELINE_PROFILE
+        )
+
     def _resolve_llm_model(self, provider: str, model: Optional[str]) -> str:
         scoped_provider = str(provider or DEFAULT_ASK_PROVIDER).strip().lower()
         if scoped_provider in CLI_MODELS:
@@ -1662,9 +1706,6 @@ class LocalRAGService(
         )
         return response
 
-
-# Preserve class-level overrides in search's three static LocalRAGService calls.
-_search.LocalRAGService = LocalRAGService
 
 SERVICE = (
     None
