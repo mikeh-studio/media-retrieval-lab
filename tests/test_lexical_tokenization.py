@@ -15,12 +15,13 @@ if str(LOCAL_PREVIEW_DIR) not in sys.path:
 
 os.environ["YT_RAG_SKIP_GLOBAL_SERVICE"] = "1"
 local_api = importlib.import_module("local_api")
+search = importlib.import_module("local_preview.services.search")
 
 
 @pytest.fixture
 def bigram_fallback(monkeypatch):
     """Force the bigram fallback path as if fugashi were unavailable."""
-    monkeypatch.setattr(local_api, "_ja_lexical_tokenizer", lambda: None)
+    monkeypatch.setattr(search, "_ja_lexical_tokenizer", lambda: None)
 
 
 def test_japanese_morphological_tokens():
@@ -94,13 +95,13 @@ def test_service_cache_invalidates_when_japanese_tokenizer_backend_changes(monke
         return instance
 
     cached = service()
-    monkeypatch.setattr(local_api, "_ja_lexical_tokenizer", lambda: MorphTokenizer())
+    monkeypatch.setattr(search, "_ja_lexical_tokenizer", lambda: MorphTokenizer())
     assert cached._lexical_bm25_search("機械", k=5, language="ja")
     assert cached._lexical_bm25_search("械学", k=5, language="ja") == []
-    monkeypatch.setattr(local_api, "_ja_lexical_tokenizer", lambda: None)
+    monkeypatch.setattr(search, "_ja_lexical_tokenizer", lambda: None)
     warmed = cached._lexical_bm25_search("械学", k=5, language="ja")
     assert warmed and warmed == service()._lexical_bm25_search(
         "械学", k=5, language="ja"
     )
-    monkeypatch.setattr(local_api, "_ja_lexical_tokenizer", lambda: MorphTokenizer())
+    monkeypatch.setattr(search, "_ja_lexical_tokenizer", lambda: MorphTokenizer())
     assert cached._lexical_bm25_search("械学", k=5, language="ja") == []

@@ -135,10 +135,9 @@ class StudyServiceMixin:
         "_resolve_summary_full_transcript",
         "_summary_source_fingerprint",
         "engine",
-        "study_section_cache_dir",
     )
     # Read with getattr(self, name, default); the host may leave these unset.
-    OPTIONAL_HOST = ("cache_data_dir",)
+    OPTIONAL_HOST = ("cache_data_dir", "study_section_cache_dir")
 
     @staticmethod
     def _study_clean_text(value: str) -> str:

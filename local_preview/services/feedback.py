@@ -1,0 +1,572 @@
+"""Search feedback storage and feedback-based reranking."""
+
+from __future__ import annotations
+
+import json
+import math
+import uuid
+from datetime import datetime, timezone
+from typing import Dict, List, Optional
+
+from local_preview.feedback_keys import (
+    feedback_chunk_key,
+    feedback_query_hash,
+    feedback_record_key,
+    normalize_feedback_query,
+)
+from local_preview.services import _shared
+from local_preview.services._shared import _chmod_private, now_iso
+from local_preview.services.search import RETRIEVAL_MODES, lexical_token_version, normalize_language
+from multilingual.source_model import timestamp_url
+
+
+REVIEW_LABELS = {"relevant", "not_relevant"}
+FEEDBACK_RECENCY_HALFLIFE_DAYS = 30.0
+
+
+class FeedbackServiceMixin:
+    """Search feedback storage and feedback-based reranking."""
+
+    REQUIRES_HOST = (
+        "_chunk_identity",
+        "_infer_query_language",
+        "_library_source",
+        "_resolve_existing_path",
+        "_tokenize_for_lexical",
+        "engine",
+        "feedback",
+        "feedback_index",
+        "feedback_lock",
+        "feedback_path",
+        "feedback_tuning_enabled",
+        "legacy_feedback_path",
+    )
+    OPTIONAL_HOST = ()
+
+    def _load_feedback(self) -> None:
+        self.feedback_path.parent.mkdir(parents=True, exist_ok=True)
+        source_path = self._resolve_existing_path(
+            self.feedback_path, self.legacy_feedback_path
+        )
+        if source_path is None:
+            return
+        try:
+            raw = json.loads(source_path.read_text(encoding="utf-8"))
+            normalized: Dict[str, dict] = {}
+
+            if isinstance(raw, dict):
+                iterable = raw.values()
+            elif isinstance(raw, list):
+                iterable = raw
+            else:
+                iterable = []
+
+            for row in iterable:
+                record = self._normalize_feedback_record(row)
+                if not record:
+                    continue
+                existing = normalized.get(record["key"])
+                if existing:
+                    # Query-less legacy rows for the same chunk/mode collapse to one
+                    # query-aware key. Keep the newest parseable timestamp; if both
+                    # timestamps are malformed, later file order intentionally wins.
+                    existing_dt = self._parse_iso_datetime(
+                        existing.get("updated_at")
+                    ) or self._parse_iso_datetime(existing.get("created_at"))
+                    record_dt = self._parse_iso_datetime(
+                        record.get("updated_at")
+                    ) or self._parse_iso_datetime(record.get("created_at"))
+                    if existing_dt and record_dt and existing_dt > record_dt:
+                        continue
+                normalized[record["key"]] = record
+
+            self.feedback = normalized
+        except Exception:
+            self.feedback = {}
+        self._rebuild_feedback_index()
+
+    def _persist_feedback(self) -> None:
+        self.feedback_path.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = self.feedback_path.with_suffix(".tmp")
+        temp_path.write_text(
+            json.dumps(self.feedback, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        _chmod_private(temp_path)
+        temp_path.replace(self.feedback_path)
+        _chmod_private(self.feedback_path)
+
+    @staticmethod
+    def _coerce_optional_float(value):
+        if value is None or value == "":
+            return None
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _coerce_optional_int(value):
+        if value is None or value == "":
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _feedback_key(
+        video_id: str, chunk_index: Optional[int], start: float, end: float
+    ) -> str:
+        return feedback_chunk_key(video_id, chunk_index, start, end)
+
+    @staticmethod
+    def _normalize_feedback_query(query: str) -> str:
+        return normalize_feedback_query(query)
+
+    @staticmethod
+    def _feedback_query_hash(query: str, retrieval_mode: str) -> str:
+        return feedback_query_hash(query, retrieval_mode)
+
+    @staticmethod
+    def _feedback_record_key(chunk_key: str, query_hash: str) -> str:
+        return feedback_record_key(chunk_key, query_hash)
+
+    def _normalize_feedback_record(self, row: dict) -> Optional[dict]:
+        if not isinstance(row, dict):
+            return None
+
+        video_id = str(row.get("video_id") or "").strip()
+        if not video_id:
+            return None
+
+        label = str(row.get("label") or "").strip().lower()
+        if label not in REVIEW_LABELS:
+            return None
+
+        try:
+            chunk_index = self._coerce_optional_int(row.get("chunk_index"))
+            start = float(row.get("start", 0.0))
+            end = float(row.get("end", start))
+        except Exception:
+            return None
+
+        chunk_key = str(
+            row.get("chunk_key") or row.get("feedback_key") or ""
+        ).strip() or self._feedback_key(video_id, chunk_index, start, end)
+        created_at = str(row.get("created_at") or now_iso())
+        updated_at = str(row.get("updated_at") or created_at)
+        query = str(row.get("query") or "")
+        retrieval_mode = str(row.get("retrieval_mode") or "hybrid").strip().lower()
+        if retrieval_mode not in RETRIEVAL_MODES:
+            retrieval_mode = "hybrid"
+        query_hash = str(row.get("query_hash") or "").strip() or (
+            self._feedback_query_hash(query, retrieval_mode)
+        )
+        key = self._feedback_record_key(chunk_key, query_hash)
+        query_language = normalize_language(
+            row.get("query_language"),
+            fallback=self._infer_query_language(query),
+        )
+        query_tokens = row.get("query_tokens")
+        token_version = str(row.get("token_version") or "").strip()
+        # Stored tokens are only comparable to freshly tokenized queries when
+        # they were produced by the active tokenizer; otherwise recompute from
+        # the persisted query text.
+        if isinstance(query_tokens, list) and token_version == lexical_token_version():
+            normalized_tokens = [
+                str(tok).strip().lower() for tok in query_tokens if str(tok).strip()
+            ]
+        else:
+            normalized_tokens = self._tokenize_for_lexical(
+                query, language=query_language
+            )
+
+        return {
+            "id": str(row.get("id") or f"fb_{uuid.uuid4().hex[:12]}"),
+            "key": key,
+            "chunk_key": chunk_key,
+            "query_hash": query_hash,
+            "query": query,
+            "query_language": query_language,
+            "query_tokens": normalized_tokens,
+            "token_version": lexical_token_version(),
+            "retrieval_mode": retrieval_mode,
+            "model": str(row.get("model") or row.get("retrieval_mode") or "hybrid"),
+            "label": label,
+            "video_id": video_id,
+            "chunk_index": chunk_index,
+            "start": start,
+            "end": end,
+            "url": str(
+                row.get("url")
+                or timestamp_url(self._library_source(video_id, row.get("source")), start)
+            ),
+            "video_title": str(row.get("video_title") or f"Video {video_id}"),
+            "language": normalize_language(row.get("language"), fallback="ja"),
+            "score": self._coerce_optional_float(row.get("score")),
+            "dense_score": self._coerce_optional_float(row.get("dense_score")),
+            "lexical_score": self._coerce_optional_float(row.get("lexical_score")),
+            "hybrid_score": self._coerce_optional_float(row.get("hybrid_score")),
+            "rank": self._coerce_optional_int(row.get("rank")),
+            "created_at": created_at,
+            "updated_at": updated_at,
+        }
+
+    @staticmethod
+    def _parse_iso_datetime(value: str) -> Optional[datetime]:
+        text = str(value or "").strip()
+        if not text:
+            return None
+        try:
+            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except Exception:
+            return None
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+
+    def _rebuild_feedback_index(self) -> None:
+        index: Dict[str, dict] = {}
+        for record in self.feedback.values():
+            key = str(record.get("chunk_key") or record.get("key") or "").strip()
+            label = str(record.get("label") or "").strip().lower()
+            if not key or label not in REVIEW_LABELS:
+                continue
+            entry = index.setdefault(
+                key,
+                {
+                    "relevant_count": 0,
+                    "not_relevant_count": 0,
+                    "entries": [],
+                },
+            )
+            if label == "relevant":
+                entry["relevant_count"] += 1
+            else:
+                entry["not_relevant_count"] += 1
+            entry["entries"].append(record)
+        self.feedback_index = index
+
+    @staticmethod
+    def _jaccard_similarity(left: List[str], right: List[str]) -> float:
+        left_set = {tok for tok in left if tok}
+        right_set = {tok for tok in right if tok}
+        if not left_set or not right_set:
+            return 0.0
+        union = left_set | right_set
+        if not union:
+            return 0.0
+        return len(left_set & right_set) / len(union)
+
+    def _compute_feedback_adjustment(
+        self, *, query_tokens: List[str], chunk_key: str
+    ) -> dict:
+        feedback = self.feedback_index.get(chunk_key)
+        if not feedback:
+            return {
+                "adjustment": 0.0,
+                "query_matches": 0,
+                "relevant_count": 0,
+                "not_relevant_count": 0,
+                "applied": False,
+            }
+
+        relevant_count = int(feedback.get("relevant_count", 0))
+        not_relevant_count = int(feedback.get("not_relevant_count", 0))
+        query_weight_sum = 0.0
+        query_signal_sum = 0.0
+        query_matches = 0
+        now_dt = datetime.now(timezone.utc)
+
+        for record in feedback.get("entries", []):
+            label = str(record.get("label") or "").strip().lower()
+            if label not in REVIEW_LABELS:
+                continue
+            past_tokens = record.get("query_tokens")
+            if not isinstance(past_tokens, list):
+                continue
+            similarity = self._jaccard_similarity(
+                query_tokens, [str(tok).strip().lower() for tok in past_tokens]
+            )
+            if similarity < _shared.FEEDBACK_MIN_SIMILARITY:
+                continue
+            updated_dt = self._parse_iso_datetime(
+                record.get("updated_at")
+            ) or self._parse_iso_datetime(record.get("created_at"))
+            if updated_dt is None:
+                age_days = 0.0
+            else:
+                age_days = max(0.0, (now_dt - updated_dt).total_seconds() / 86400.0)
+            recency_weight = math.exp(
+                -math.log(2.0) * age_days / FEEDBACK_RECENCY_HALFLIFE_DAYS
+            )
+            weight = similarity * recency_weight
+            if weight <= 0.0:
+                continue
+            label_value = 1.0 if label == "relevant" else -1.0
+            query_signal_sum += label_value * weight
+            query_weight_sum += weight
+            query_matches += 1
+
+        query_component = (
+            (query_signal_sum / query_weight_sum) if query_weight_sum > 0.0 else 0.0
+        )
+        global_component = (relevant_count - not_relevant_count) / float(
+            relevant_count + not_relevant_count + 2
+        )
+        adjustment = (_shared.FEEDBACK_ALPHA_QUERY * query_component) + (
+            _shared.FEEDBACK_BETA_GLOBAL * global_component
+        )
+        adjustment = max(
+            -_shared.FEEDBACK_MAX_ADJUST, min(_shared.FEEDBACK_MAX_ADJUST, adjustment)
+        )
+        return {
+            "adjustment": float(adjustment),
+            "query_matches": query_matches,
+            "relevant_count": relevant_count,
+            "not_relevant_count": not_relevant_count,
+            "applied": (query_matches > 0) or (relevant_count + not_relevant_count > 0),
+        }
+
+    def _apply_feedback_rerank(
+        self, *, query: str, rows: List[dict], enabled: Optional[bool] = None
+    ) -> dict:
+        tuning_enabled = self.feedback_tuning_enabled if enabled is None else bool(enabled)
+        if not rows:
+            return {"results": [], "adjusted_count": 0}
+
+        query_language = self._infer_query_language(query)
+        query_tokens = self._tokenize_for_lexical(query, language=query_language)
+        annotated: List[dict] = []
+        adjusted_count = 0
+        for row in rows:
+            item = dict(row)
+            base_score = float(item.get("score", 0.0))
+            item["base_score"] = base_score
+            if tuning_enabled:
+                feedback = self._compute_feedback_adjustment(
+                    query_tokens=query_tokens, chunk_key=self._chunk_identity(item)
+                )
+                adjustment = float(feedback["adjustment"])
+            else:
+                feedback = {
+                    "query_matches": 0,
+                    "relevant_count": 0,
+                    "not_relevant_count": 0,
+                    "applied": False,
+                }
+                adjustment = 0.0
+            item["feedback_adjustment"] = adjustment
+            item["feedback_signal"] = {
+                "applied": bool(feedback["applied"] and tuning_enabled),
+                "query_matches": int(feedback["query_matches"]),
+                "relevant_count": int(feedback["relevant_count"]),
+                "not_relevant_count": int(feedback["not_relevant_count"]),
+            }
+            item["score"] = base_score + adjustment
+            if abs(adjustment) > 1e-12:
+                adjusted_count += 1
+            annotated.append(item)
+
+        annotated.sort(
+            key=lambda row: (
+                float(row.get("score", 0.0)),
+                -int(row.get("rank", 10**9)),
+            ),
+            reverse=True,
+        )
+        for idx, row in enumerate(annotated, start=1):
+            row["rank"] = idx
+        return {
+            "results": annotated,
+            "adjusted_count": adjusted_count,
+        }
+
+    def save_search_feedback(self, payload: dict) -> dict:
+        query = str(payload.get("query") or "").strip()
+        retrieval_mode = str(payload.get("retrieval_mode") or "").strip().lower()
+        model = str(payload.get("model") or "").strip().lower()
+        label = str(payload.get("label") or "").strip().lower()
+        video_id = str(payload.get("video_id") or "").strip()
+
+        if not query:
+            raise ValueError("query is required")
+        if retrieval_mode not in RETRIEVAL_MODES:
+            raise ValueError("retrieval_mode must be one of: dense, hybrid, lexical")
+        if label not in REVIEW_LABELS:
+            raise ValueError("label must be one of: relevant, not_relevant")
+        if not video_id:
+            raise ValueError("video_id is required")
+
+        chunk_index = self._coerce_optional_int(payload.get("chunk_index"))
+        start = float(payload.get("start", 0.0))
+        end = float(payload.get("end", start))
+        rank = self._coerce_optional_int(payload.get("rank"))
+        chunk_key = self._feedback_key(video_id, chunk_index, start, end)
+        query_hash = self._feedback_query_hash(query, retrieval_mode)
+        identity = self._feedback_record_key(chunk_key, query_hash)
+        now = now_iso()
+        query_language = self._infer_query_language(query)
+        query_tokens = self._tokenize_for_lexical(query, language=query_language)
+
+        with self.feedback_lock:
+            existing = self.feedback.get(identity)
+            resolved_model = (
+                model
+                or (
+                    str(existing.get("model") or "").strip().lower()
+                    if isinstance(existing, dict)
+                    else ""
+                )
+                or retrieval_mode
+            )
+            record = {
+                "id": existing.get("id")
+                if isinstance(existing, dict)
+                else f"fb_{uuid.uuid4().hex[:12]}",
+                "key": identity,
+                "chunk_key": chunk_key,
+                "query_hash": query_hash,
+                "query": query,
+                "query_language": query_language,
+                "query_tokens": query_tokens,
+                "retrieval_mode": retrieval_mode,
+                "model": resolved_model,
+                "label": label,
+                "video_id": video_id,
+                "chunk_index": chunk_index,
+                "start": start,
+                "end": end,
+                "url": str(
+                    payload.get("url")
+                    or timestamp_url(self._library_source(video_id, payload.get("source")), start)
+                ),
+                "video_title": str(payload.get("video_title") or f"Video {video_id}"),
+                "language": normalize_language(payload.get("language"), fallback="ja"),
+                "score": self._coerce_optional_float(payload.get("score")),
+                "dense_score": self._coerce_optional_float(payload.get("dense_score")),
+                "lexical_score": self._coerce_optional_float(
+                    payload.get("lexical_score")
+                ),
+                "hybrid_score": self._coerce_optional_float(
+                    payload.get("hybrid_score")
+                ),
+                "rank": rank,
+                "created_at": existing.get("created_at")
+                if isinstance(existing, dict)
+                else now,
+                "updated_at": now,
+            }
+            self.feedback[identity] = record
+            self._persist_feedback()
+            self._rebuild_feedback_index()
+            return record
+
+    def list_search_feedback(
+        self,
+        *,
+        video_id: Optional[str] = None,
+        label: Optional[str] = None,
+        query: Optional[str] = None,
+        limit: int = 500,
+    ) -> List[dict]:
+        scoped_video = str(video_id or "").strip()
+        scoped_label = str(label or "").strip().lower()
+        scoped_query = self._normalize_feedback_query(query or "")
+        safe_limit = max(1, min(int(limit), 5000))
+
+        with self.feedback_lock:
+            rows = list(self.feedback.values())
+
+        if scoped_video:
+            rows = [
+                row for row in rows if str(row.get("video_id") or "") == scoped_video
+            ]
+        if scoped_label in REVIEW_LABELS:
+            rows = [
+                row
+                for row in rows
+                if str(row.get("label") or "").lower() == scoped_label
+            ]
+        if scoped_query:
+            rows = [
+                row
+                for row in rows
+                if self._normalize_feedback_query(row.get("query") or "")
+                == scoped_query
+            ]
+
+        rows.sort(key=lambda row: str(row.get("updated_at") or ""), reverse=True)
+        return rows[:safe_limit]
+
+    def delete_search_feedback(
+        self,
+        *,
+        video_id: Optional[str] = None,
+        label: Optional[str] = None,
+    ) -> int:
+        scoped_video = str(video_id or "").strip()
+        scoped_label = str(label or "").strip().lower()
+
+        if scoped_label and scoped_label not in REVIEW_LABELS:
+            raise ValueError("label must be one of: relevant, not_relevant")
+        if not scoped_video and not scoped_label:
+            raise ValueError("at least one filter is required: video_id or label")
+
+        with self.feedback_lock:
+            keys = [
+                key
+                for key, row in self.feedback.items()
+                if (not scoped_video or str(row.get("video_id") or "") == scoped_video)
+                and (
+                    not scoped_label
+                    or str(row.get("label") or "").lower() == scoped_label
+                )
+            ]
+            if not keys:
+                return 0
+            for key in keys:
+                self.feedback.pop(key, None)
+            self._persist_feedback()
+            self._rebuild_feedback_index()
+            return len(keys)
+
+    def list_feedback_videos(self) -> List[dict]:
+        with self.feedback_lock:
+            rows = list(self.feedback.values())
+
+        by_video: Dict[str, dict] = {}
+        for row in rows:
+            video_id = str(row.get("video_id") or "").strip()
+            if not video_id:
+                continue
+
+            entry = by_video.setdefault(
+                video_id,
+                {
+                    "video_id": video_id,
+                    "title": str(row.get("video_title") or f"Video {video_id}"),
+                    "video_title": str(row.get("video_title") or f"Video {video_id}"),
+                    "review_count": 0,
+                    "relevant_count": 0,
+                    "not_relevant_count": 0,
+                },
+            )
+            entry["review_count"] += 1
+            if row.get("label") == "relevant":
+                entry["relevant_count"] += 1
+            elif row.get("label") == "not_relevant":
+                entry["not_relevant_count"] += 1
+
+        for video_id, video_data in self.engine.library.videos.items():
+            if video_id not in by_video:
+                continue
+            title = str(video_data.get("title") or "").strip()
+            if title:
+                by_video[video_id]["title"] = title
+                by_video[video_id]["video_title"] = title
+
+        results = list(by_video.values())
+        results.sort(key=lambda row: (-row["review_count"], row["video_id"]))
+        return results

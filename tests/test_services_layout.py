@@ -57,13 +57,19 @@ def test_local_api_patch_targets():
             )
 
 
-SEAM_NAMES = {"OpenAI", "openai", "anthropic", "ROOT_DIR", "CLI_LLM"}
+SEAM_NAMES = {
+    "OpenAI", "openai", "anthropic", "ROOT_DIR", "CLI_LLM",
+    "assess_grounded_answer_evidence", "assess_scoped_evidence",
+    "FEEDBACK_ALPHA_QUERY", "FEEDBACK_BETA_GLOBAL",
+    "FEEDBACK_MAX_ADJUST", "FEEDBACK_MIN_SIMILARITY",
+}
 
 
 def _module_bindings(path):
     names = set()
     for node in ast.parse(path.read_text(encoding="utf-8")).body:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names.update(alias.name for alias in node.names)
             names.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, (ast.Assign, ast.AnnAssign)):
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -72,7 +78,7 @@ def _module_bindings(path):
 
 
 def test_seams_are_read_from_their_owner():
-    """Seams live only in services._shared and cli_llm; a by-value copy would split overrides."""
+    """A by-value copy would split overrides between callers."""
     consumers = [ROOT / "local_preview" / "local_api.py",
                  *sorted((ROOT / "local_preview" / "services").glob("*.py"))]
     for path in consumers:
@@ -92,14 +98,14 @@ def _self_getattr_names(tree, *, with_default):
     }
 
 
-def _self_attributes(obj, context=ast.expr_context):
+def _self_attributes(obj, context=ast.Load):
     tree = ast.parse(dedent(inspect.getsource(obj)))
     names = {
         node.attr for node in ast.walk(tree)
         if isinstance(node, ast.Attribute) and isinstance(node.ctx, context)
         and isinstance(node.value, ast.Name) and node.value.id == "self"
     }
-    if context is ast.expr_context:
+    if context is ast.Load:
         names |= _self_getattr_names(tree, with_default=False)
     return names
 
@@ -109,23 +115,53 @@ def _optional_self_attributes(obj):
     return _self_getattr_names(tree, with_default=True)
 
 
+def test_static_override_survives_bare_api_import(monkeypatch):
+    """Import both module names in order, independent of pytest collection."""
+    monkeypatch.setenv("YT_RAG_SKIP_GLOBAL_SERVICE", "1")
+    probe = """
+import sys
+from local_preview.local_api import LocalRAGService
+
+LocalRAGService._default_reranker_mode = staticmethod(lambda: "patched")
+assert LocalRAGService._normalize_reranker_mode(None) == "patched"
+sys.path.insert(0, "local_preview")
+import local_api
+assert local_api.LocalRAGService is not LocalRAGService
+assert LocalRAGService._normalize_reranker_mode(None) == "patched"
+"""
+    subprocess.run([sys.executable, "-c", probe], check=True, cwd=ROOT)
+
+
 def test_services_layout(monkeypatch):
     monkeypatch.setenv("YT_RAG_SKIP_GLOBAL_SERVICE", "1")
     # Other tests may already have loaded the API in the pytest process.
     check_imports = """
 import sys
+import local_preview.services.ask
+import local_preview.services.feedback
+import local_preview.services.search
 import local_preview.services.study
 import local_preview.services.summaries
 assert "local_preview.local_api" not in sys.modules
+assert "local_api" not in sys.modules
 """
     subprocess.run([sys.executable, "-c", check_imports], check=True, cwd=ROOT)
 
     from local_preview.local_api import LocalRAGService
+    from local_preview.services.ask import AskServiceMixin
+    from local_preview.services.feedback import FeedbackServiceMixin
+    from local_preview.services.search import SearchServiceMixin
     from local_preview.services.study import StudyServiceMixin
     from local_preview.services.summaries import SummaryServiceMixin
 
     initialized = _self_attributes(LocalRAGService.__init__, ast.Store)
-    for mixin in (StudyServiceMixin, SummaryServiceMixin):
+    for mixin in (
+        StudyServiceMixin,
+        SummaryServiceMixin,
+        SearchServiceMixin,
+        FeedbackServiceMixin,
+        AskServiceMixin,
+    ):
         assert issubclass(LocalRAGService, mixin)
         assert "__init__" not in vars(mixin)
         assert isinstance(mixin.REQUIRES_HOST, tuple)
@@ -133,6 +169,10 @@ assert "local_preview.local_api" not in sys.modules
         assert set(mixin.REQUIRES_HOST) == required
         assert isinstance(mixin.OPTIONAL_HOST, tuple)
         assert set(mixin.OPTIONAL_HOST) == _optional_self_attributes(mixin) - required - set(vars(mixin))
+        # Attributes a mixin only writes (or augments) must still be declared, so a
+        # reader elsewhere can rely on the host providing them.
+        written = _self_attributes(mixin, ast.Store) - set(vars(mixin))
+        assert written <= set(mixin.REQUIRES_HOST) | set(mixin.OPTIONAL_HOST), (mixin, written)
         for name in mixin.REQUIRES_HOST:
             assert hasattr(LocalRAGService, name) or name in initialized, (mixin, name)
         for name, method in vars(mixin).items():

@@ -41,7 +41,8 @@ from evals.scoring import (  # noqa: E402
     score_query_results,
     select_optimized_run,
 )
-from local_preview.local_api import LocalRAGService, normalize_language  # noqa: E402
+from local_preview.local_api import LocalRAGService  # noqa: E402
+from local_preview.services.search import normalize_language  # noqa: E402
 from local_preview.retrieval_diagnostics import has_retrieval_failure  # noqa: E402
 
 

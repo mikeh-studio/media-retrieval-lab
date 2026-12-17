@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from local_preview import ask_telemetry, evidence_selection
+from local_preview import ask_telemetry, evidence_selection, grounded_answer
 from local_preview.evidence_selection import EvidenceSelection, name_pattern, select_evidence, strip_names
 from local_preview.grounded_answer import assess_grounded_answer_evidence
 from multilingual.reranker import (
@@ -21,6 +21,7 @@ from multilingual.reranker import (
 
 os.environ["YT_RAG_SKIP_GLOBAL_SERVICE"] = "1"
 from local_preview import local_api  # noqa: E402
+from local_preview.services import search  # noqa: E402
 
 
 QUESTION = "On Quiet Show, North Channel and Episode One discuss motor timing?"
@@ -45,12 +46,12 @@ def service(monkeypatch):
         elapsed += 0.040  # Pool construction, scoring and final selection.
         return result
 
-    monkeypatch.setattr(local_api, "name_pattern", timed_pattern)
-    monkeypatch.setattr(local_api, "select_evidence", timed_selection)
+    monkeypatch.setattr(search, "name_pattern", timed_pattern)
+    monkeypatch.setattr(search, "select_evidence", timed_selection)
     monkeypatch.setattr(local_api.time, "perf_counter", lambda: elapsed)
     monkeypatch.setattr(evidence_selection, "perf_counter", count(0.0, 0.025).__next__)
     monkeypatch.setattr(
-        local_api, "assess_grounded_answer_evidence",
+        grounded_answer, "assess_grounded_answer_evidence",
         lambda **kwargs: {"sufficient": bool(kwargs["rows"]), "reason_code": "fixture"},
     )
     svc = local_api.LocalRAGService.__new__(local_api.LocalRAGService)
@@ -267,7 +268,7 @@ def test_ask_rechecks_single_scope_at_its_retrieval_rank(service, monkeypatch):
     ]
     videos["en1"]["chunks"] = rows
     monkeypatch.setattr(service, "_dense_search", lambda *args, **kw: rows[:kw["k"]])
-    monkeypatch.setattr(local_api, "assess_grounded_answer_evidence",
+    monkeypatch.setattr(grounded_answer, "assess_grounded_answer_evidence",
                         assess_grounded_answer_evidence)
     monkeypatch.setattr(service, "_llm_text_response", lambda **kw: pytest.fail("LLM called"))
     monkeypatch.setattr(service, "_resolve_llm_model", lambda *args: "test-model")
@@ -421,7 +422,7 @@ def test_routing_rechecks_selected_chunks_before_expanding(
     if empty_first:
         service.engine.library.videos["en1"]["chunks"] = []
     monkeypatch.setattr(
-        local_api, "assess_grounded_answer_evidence",
+        grounded_answer, "assess_grounded_answer_evidence",
         lambda **kw: {"sufficient": any(row["video_id"] == "en2" for row in kw["rows"])},
     )
     scorer = CrossEncoderReranker(

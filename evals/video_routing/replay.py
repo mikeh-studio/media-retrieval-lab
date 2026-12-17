@@ -349,7 +349,7 @@ def main(argv=None):
         groups = {"ask": ask, "key_points": load_key_points(args.key_points)}
         translations = load_translations(args.translations)
         with snapshot_service(args, options, offline=True) as (service, embedding):
-            from local_preview.local_api import multilingual_pool_gap
+            from local_preview.services.search import multilingual_pool_gap
 
             pool_gap = multilingual_pool_gap()
             result = {
