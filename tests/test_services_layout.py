@@ -169,6 +169,10 @@ assert "local_api" not in sys.modules
         assert set(mixin.REQUIRES_HOST) == required
         assert isinstance(mixin.OPTIONAL_HOST, tuple)
         assert set(mixin.OPTIONAL_HOST) == _optional_self_attributes(mixin) - required - set(vars(mixin))
+        # Attributes a mixin only writes (or augments) must still be declared, so a
+        # reader elsewhere can rely on the host providing them.
+        written = _self_attributes(mixin, ast.Store) - set(vars(mixin))
+        assert written <= set(mixin.REQUIRES_HOST) | set(mixin.OPTIONAL_HOST), (mixin, written)
         for name in mixin.REQUIRES_HOST:
             assert hasattr(LocalRAGService, name) or name in initialized, (mixin, name)
         for name, method in vars(mixin).items():
