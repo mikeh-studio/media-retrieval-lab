@@ -199,9 +199,9 @@ def _adapter(root, patch, transport, route=None):
     patch.setattr(socket.socket, "connect", _blocked)
     patch.setattr(socket, "getaddrinfo", _blocked)
     patch.setattr(subprocess, "Popen", _blocked)
-    patch.setattr(local_api, "ROOT_DIR", root)
-    patch.setattr(local_api.CLI_LLM, "installed", lambda: [])
-    patch.setattr(local_api.CLI_LLM, "text_response", _blocked)
+    patch.setattr("local_preview.services._shared.ROOT_DIR", root)
+    patch.setattr("local_preview.cli_llm.CLI_LLM.installed", lambda: [])
+    patch.setattr("local_preview.cli_llm.CLI_LLM.text_response", _blocked)
     patch.setattr(catalog_client, "fetch_catalog", _catalog)
 
     library = VideoLibrary(data_dir=root, metadata_client=Mock(fetch_many=_blocked))

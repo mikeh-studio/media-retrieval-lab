@@ -61,7 +61,7 @@ def app(tmp_path, monkeypatch):
         timer=iter(index * 0.75 for index in range(100)).__next__,
     ))
     monkeypatch.setattr(local_api, "SERVICE", service)
-    monkeypatch.setattr(local_api, "ROOT_DIR", tmp_path)
+    monkeypatch.setattr("local_preview.services._shared.ROOT_DIR", tmp_path)
     events = []
     done = threading.Event()
     update_job = service._update_job

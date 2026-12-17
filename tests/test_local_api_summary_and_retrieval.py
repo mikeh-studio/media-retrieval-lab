@@ -610,7 +610,7 @@ def test_study_summary_sections_reject_transcriptless_video():
 
 
 def test_generate_study_flashcards_uses_chatgpt_when_key_is_configured(monkeypatch):
-    monkeypatch.setattr(local_api, "OpenAI", object())
+    monkeypatch.setattr("local_preview.services._shared.OpenAI", object())
     monkeypatch.setenv("OPENAI_API_KEY", "openai-test-key")
     service = _make_study_service()
     captured = {}
@@ -842,7 +842,7 @@ def test_generate_study_topics_accepts_local_provider_without_llm_validation():
 
 
 def test_generate_study_topics_explain_uses_llm_when_key_is_configured(monkeypatch):
-    monkeypatch.setattr(local_api, "OpenAI", object())
+    monkeypatch.setattr("local_preview.services._shared.OpenAI", object())
     monkeypatch.setenv("OPENAI_API_KEY", "openai-test-key")
     service = _make_study_service()
     captured = {}
@@ -2503,7 +2503,7 @@ def test_summary_reduce_can_copy_timestamp_string_from_map_candidate(monkeypatch
         {"text": "Place seeds in trays.", "start": 0, "end": 5},
         {"text": "Leave a gap between planters.", "start": 2797, "end": 2810},
     ]
-    monkeypatch.setattr(local_api, "SUMMARY_WINDOW_MAX_CHARS", 60)
+    monkeypatch.setattr("local_preview.services.summaries.SUMMARY_WINDOW_MAX_CHARS", 60)
     calls = []
 
     def fake_llm(*, system_prompt, user_message, **kwargs):
@@ -3144,7 +3144,7 @@ def test_sakana_client_uses_sakana_key_and_base_url(monkeypatch):
         def __init__(self, **kwargs):
             captured.update(kwargs)
 
-    monkeypatch.setattr(local_api, "OpenAI", FakeOpenAI)
+    monkeypatch.setattr("local_preview.services._shared.OpenAI", FakeOpenAI)
     monkeypatch.setenv("SAKANA_API_KEY", "sakana-test-key")
     monkeypatch.delenv("FUGU_API_KEY", raising=False)
 
@@ -3303,7 +3303,7 @@ def test_summary_cache_ignores_rows_from_before_the_prompt_version(old_prefix):
 
 @pytest.mark.parametrize("installed", [[], ["codex_cli", "claude_cli"]])
 def test_llm_options_route_returns_models_and_defaults(monkeypatch, installed):
-    monkeypatch.setattr(local_api.CLI_LLM, "installed", lambda: installed)
+    monkeypatch.setattr("local_preview.cli_llm.CLI_LLM.installed", lambda: installed)
     monkeypatch.delenv("YT_RAG_CODEX_LLM_MODEL", raising=False)
     monkeypatch.delenv("YT_RAG_CLAUDE_CLI_MODEL", raising=False)
     class StubService:

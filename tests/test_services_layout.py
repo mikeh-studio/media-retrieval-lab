@@ -1,0 +1,140 @@
+"""Check domain imports and method lookup on the assembled service."""
+
+import ast
+import inspect
+import subprocess
+import sys
+from pathlib import Path
+from textwrap import dedent
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _local_api_bindings():
+    """Only module bindings outside the service re-exports can be patched here."""
+    source = ROOT / "local_preview" / "local_api.py"
+    names = set()
+    for node in ast.parse(source.read_text(encoding="utf-8")).body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            names.update(target.id for target in targets if isinstance(target, ast.Name))
+        elif isinstance(node, ast.Import):
+            names.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if (node.module or "").startswith("local_preview.services"):
+                continue
+            names.update(alias.asname or alias.name for alias in node.names)
+    return names
+
+
+def _local_api_patch_targets(tree):
+    for node in ast.walk(tree):
+        match node:
+            case ast.Call(
+                func=ast.Attribute(attr="setattr") | ast.Name(id="setattr"),
+                args=[target, ast.Constant(value=str(name)), *_],
+            ):
+                if isinstance(target, ast.Name) and target.id == "local_api":
+                    yield node.lineno, name
+                elif isinstance(target, ast.Attribute) and ast.unparse(target.value) == "local_api":
+                    yield node.lineno, target.attr
+            case ast.Constant(value=str(target)) if target.startswith("local_preview.local_api."):
+                name = target.removeprefix("local_preview.local_api.").split(".")[0]
+                if name:
+                    yield node.lineno, name
+
+
+def test_local_api_patch_targets():
+    bindings = _local_api_bindings()
+    for path in (ROOT / "tests").rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for line, name in _local_api_patch_targets(tree):
+            assert name in bindings, (
+                f"{path.relative_to(ROOT)}:{line}: patch {name} in its owning module"
+            )
+
+
+SEAM_NAMES = {"OpenAI", "openai", "anthropic", "ROOT_DIR", "CLI_LLM"}
+
+
+def _module_bindings(path):
+    names = set()
+    for node in ast.parse(path.read_text(encoding="utf-8")).body:
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            names.update(alias.asname or alias.name.split(".")[0] for alias in node.names)
+        elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            names.update(target.id for target in targets if isinstance(target, ast.Name))
+    return names
+
+
+def test_seams_are_read_from_their_owner():
+    """Seams live only in services._shared and cli_llm; a by-value copy would split overrides."""
+    consumers = [ROOT / "local_preview" / "local_api.py",
+                 *sorted((ROOT / "local_preview" / "services").glob("*.py"))]
+    for path in consumers:
+        if path.name == "_shared.py":
+            continue
+        copied = SEAM_NAMES & _module_bindings(path)
+        assert not copied, f"{path.relative_to(ROOT)} binds seam(s) {sorted(copied)} by value"
+
+
+def _self_getattr_names(tree, *, with_default):
+    return {
+        node.args[1].value for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "getattr"
+        and len(node.args) >= 2 and isinstance(node.args[0], ast.Name) and node.args[0].id == "self"
+        and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)
+        and (len(node.args) >= 3) == with_default
+    }
+
+
+def _self_attributes(obj, context=ast.expr_context):
+    tree = ast.parse(dedent(inspect.getsource(obj)))
+    names = {
+        node.attr for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and isinstance(node.ctx, context)
+        and isinstance(node.value, ast.Name) and node.value.id == "self"
+    }
+    if context is ast.expr_context:
+        names |= _self_getattr_names(tree, with_default=False)
+    return names
+
+
+def _optional_self_attributes(obj):
+    tree = ast.parse(dedent(inspect.getsource(obj)))
+    return _self_getattr_names(tree, with_default=True)
+
+
+def test_services_layout(monkeypatch):
+    monkeypatch.setenv("YT_RAG_SKIP_GLOBAL_SERVICE", "1")
+    # Other tests may already have loaded the API in the pytest process.
+    check_imports = """
+import sys
+import local_preview.services.study
+import local_preview.services.summaries
+assert "local_preview.local_api" not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", check_imports], check=True, cwd=ROOT)
+
+    from local_preview.local_api import LocalRAGService
+    from local_preview.services.study import StudyServiceMixin
+    from local_preview.services.summaries import SummaryServiceMixin
+
+    initialized = _self_attributes(LocalRAGService.__init__, ast.Store)
+    for mixin in (StudyServiceMixin, SummaryServiceMixin):
+        assert issubclass(LocalRAGService, mixin)
+        assert "__init__" not in vars(mixin)
+        assert isinstance(mixin.REQUIRES_HOST, tuple)
+        required = _self_attributes(mixin).difference(vars(mixin))
+        assert set(mixin.REQUIRES_HOST) == required
+        assert isinstance(mixin.OPTIONAL_HOST, tuple)
+        assert set(mixin.OPTIONAL_HOST) == _optional_self_attributes(mixin) - required - set(vars(mixin))
+        for name in mixin.REQUIRES_HOST:
+            assert hasattr(LocalRAGService, name) or name in initialized, (mixin, name)
+        for name, method in vars(mixin).items():
+            if inspect.isroutine(method):
+                assert inspect.getattr_static(LocalRAGService, name) is method

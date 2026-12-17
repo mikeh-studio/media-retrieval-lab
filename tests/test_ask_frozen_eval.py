@@ -693,7 +693,7 @@ def test_draft_cli_and_owner_review_preserve_types_and_provenance(tmp_path, monk
         return {"text": json.dumps(proposal), "provider": "codex_cli",
                 "model": kwargs["model"], "cli_version": "test"}
 
-    monkeypatch.setattr(answer_runner.CLI_LLM, "text_response", fake)
+    monkeypatch.setattr("local_preview.cli_llm.CLI_LLM.text_response", fake)
     workspace = tmp_path / WORKSPACE
     invoke("draft", "--sources", "a", "b", "--types",
            "single_source=1", "unanswerable=1", "false_premise=1", "cross_language=1",
