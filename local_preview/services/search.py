@@ -223,6 +223,8 @@ def tokenize_for_lexical(text: str, language: Optional[str] = None) -> List[str]
 class SearchServiceMixin:
     """Transcript retrieval, video routing, reranking, and chunking previews."""
 
+    CHUNKING_STRATEGIES = {"time", "sentence", "token"}
+
     REQUIRES_HOST = (
         "_apply_feedback_rerank",
         "_feedback_tunables",

@@ -10,9 +10,9 @@ Read them from their owner at call time and override them there, never as `local
 and `grounded_answer.assess_*`. Helpers used by a single module are imported normally and
 patched in the module that uses them (for example `search.select_evidence`).
 Services never name the assembled `LocalRAGService` class.
-Mixins hold no state and define no `__init__`. List the host members each mixin
-uses in its `REQUIRES_HOST` tuple, and any member it reads with `getattr(self, name, default)`
-in `OPTIONAL_HOST`.
+Mixins hold no state and define no `__init__`. Put pure helpers at module scope.
+List host members accessed through `self` or `cls` in `REQUIRES_HOST`. Use
+`OPTIONAL_HOST` for members read only through `getattr` with a default.
 
 | Domain | Module |
 | --- | --- |
@@ -22,7 +22,20 @@ in `OPTIONAL_HOST`.
 | search | `search.py` (`SearchServiceMixin`) |
 | feedback | `feedback.py` (`FeedbackServiceMixin`) |
 | ask | `ask.py` (`AskServiceMixin`) |
-| labels_eval | still in local_api.py |
-| subscriptions | still in local_api.py |
 | ocr | `ocr.py` (`OcrServiceMixin`) |
-| catalog | still in local_api.py |
+| evidence curation | `evidence.py` (`EvidenceCurationServiceMixin`) |
+| key areas and digests | `digest.py` (`DigestServiceMixin`), backed by `../key_areas.py` and `../digest.py` |
+| labels and evaluation | `../label_drafts.py` and `../eval_generator.py` |
+| subscriptions | `../subscriptions.py` and `../subscription_ingest.py` |
+| catalog | `../catalog_client.py`, called directly by the HTTP handler |
+
+## Host (composition root)
+
+`LocalRAGService.__init__` owns instance state and locks. The host connects
+provider clients (`openai_client`, `sakana_client`) to the shared LLM gateway
+(`_resolve_llm_model`, `_llm_text_response`) and wires the factories
+(`subscription_store`, `_eval_generator_service`, `_label_draft_service`,
+`_digest_service`). Labels and digest requests share one digest feedback writer.
+Mixins use the host's file and library helpers (`_read_json_file`,
+`_read_jsonl_file`, `_count_jsonl_file`, `_resolve_existing_path`, `_library_source`)
+to read the same configured library and artifacts.

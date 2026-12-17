@@ -203,6 +203,8 @@ def test_services_layout(monkeypatch):
     check_imports = """
 import sys
 import local_preview.services.ask
+import local_preview.services.digest
+import local_preview.services.evidence
 import local_preview.services.feedback
 import local_preview.services.ingest
 import local_preview.services.ocr
@@ -216,6 +218,8 @@ assert "local_api" not in sys.modules
 
     from local_preview.local_api import LocalRAGService
     from local_preview.services.ask import AskServiceMixin
+    from local_preview.services.digest import DigestServiceMixin
+    from local_preview.services.evidence import EvidenceCurationServiceMixin
     from local_preview.services.feedback import FeedbackServiceMixin
     from local_preview.services.ingest import IngestServiceMixin
     from local_preview.services.ocr import OcrServiceMixin
@@ -232,6 +236,8 @@ assert "local_api" not in sys.modules
         IngestServiceMixin,
         OcrServiceMixin,
         AskServiceMixin,
+        EvidenceCurationServiceMixin,
+        DigestServiceMixin,
     ):
         assert issubclass(LocalRAGService, mixin)
         assert "__init__" not in vars(mixin)

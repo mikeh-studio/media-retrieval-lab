@@ -51,7 +51,7 @@ from local_preview.audio_ingest import IngestJob  # noqa: E402
 from local_preview.audio_media import serve_media  # noqa: E402
 from local_preview.collection_summary import CollectionSummaryError  # noqa: E402
 from local_preview.feeds import preview_feed  # noqa: E402
-from local_preview.key_areas import KeyAreasGenerationError, cached_key_areas  # noqa: E402
+from local_preview.key_areas import KeyAreasGenerationError  # noqa: E402
 from local_preview.digest import DigestNotFound, DigestService  # noqa: E402
 from local_preview.evidence_selection import EvidenceSelection  # noqa: E402
 from local_preview.novelty import NoveltyError  # noqa: E402
@@ -90,6 +90,12 @@ from local_preview.services.ask import (  # noqa: E402, F401
     QUERY_SCORE_KEYS,
     answer_grounding_kwargs,
     answer_retrieval,
+)
+from local_preview.services.digest import DigestServiceMixin  # noqa: E402
+from local_preview.services.evidence import (  # noqa: E402, F401
+    EVIDENCE_INCLUDED_FALSE,
+    EVIDENCE_INCLUDED_TRUE,
+    EvidenceCurationServiceMixin,
 )
 from local_preview.services.feedback import (  # noqa: E402, F401
     FEEDBACK_RECENCY_HALFLIFE_DAYS,
@@ -232,8 +238,6 @@ def _model_supports_temperature(provider: str, model: str) -> bool:
 
 
 LOCALHOST_CORS_HOSTS = {"127.0.0.1", "localhost", "::1"}
-EVIDENCE_INCLUDED_TRUE = {"1", "true", "yes", "included", "eligible"}
-EVIDENCE_INCLUDED_FALSE = {"0", "false", "no", "excluded", "ineligible"}
 
 
 def _allowed_local_origin(origin: Optional[str]) -> Optional[str]:
@@ -279,9 +283,9 @@ class LocalRAGService(
     AskServiceMixin,
     IngestServiceMixin,
     OcrServiceMixin,
+    EvidenceCurationServiceMixin,
+    DigestServiceMixin,
 ):
-    CHUNKING_STRATEGIES = {"time", "sentence", "token"}
-
     def __init__(self, *, engine=None, data_dir=None):
         self.lock = threading.Lock()
         self.library_write_lock = threading.RLock()
@@ -453,19 +457,6 @@ class LocalRAGService(
                 return path
         return None
 
-    # ------------------------------------------------------------------
-    # Evidence curation artifacts (read-only)
-    # ------------------------------------------------------------------
-
-    def _evidence_artifact_paths(self) -> Dict[str, Path]:
-        return {
-            "pipeline_runs": self.runtime_data_dir / "pipeline_runs.jsonl",
-            "model_inference_results": self.runtime_data_dir
-            / "model_inference_results.jsonl",
-            "manifest": self.runtime_data_dir / "curated_evidence_manifest.jsonl",
-            "quality_report": self.runtime_data_dir / "evidence_quality_report.json",
-        }
-
     @staticmethod
     def _read_jsonl_file(path: Path) -> List[dict]:
         if not path.exists():
@@ -500,146 +491,6 @@ class LocalRAGService(
         except json.JSONDecodeError:
             return None
         return payload if isinstance(payload, dict) else None
-
-    @staticmethod
-    def _coerce_evidence_bool_filter(value: Optional[str]) -> Optional[bool]:
-        scoped = str(value or "").strip().lower()
-        if not scoped:
-            return None
-        if scoped in EVIDENCE_INCLUDED_TRUE:
-            return True
-        if scoped in EVIDENCE_INCLUDED_FALSE:
-            return False
-        raise ValueError("included must be one of: true, false, included, excluded")
-
-    def evidence_curation_summary(self) -> dict:
-        paths = self._evidence_artifact_paths()
-        report = self._read_json_file(paths["quality_report"]) or {}
-        runs = self._read_jsonl_file(paths["pipeline_runs"])
-        latest_run = runs[-1] if runs else None
-        artifacts = {
-            name: {
-                "path": str(path),
-                "exists": path.exists(),
-                "row_count": self._count_jsonl_file(path)
-                if path.suffix == ".jsonl"
-                else (1 if path.exists() else 0),
-            }
-            for name, path in paths.items()
-        }
-        return {
-            "available": bool(report or artifacts["manifest"]["row_count"]),
-            "report": report,
-            "latest_run": latest_run,
-            "artifacts": artifacts,
-        }
-
-    def list_evidence_curation_runs(self, *, limit: int = 25) -> List[dict]:
-        safe_limit = max(1, min(int(limit), 500))
-        rows = self._read_jsonl_file(self._evidence_artifact_paths()["pipeline_runs"])
-        rows.sort(key=lambda row: str(row.get("started_at") or ""), reverse=True)
-        return rows[:safe_limit]
-
-    def list_evidence_manifest(
-        self,
-        *,
-        video_id: Optional[str] = None,
-        quality_label: Optional[str] = None,
-        included: Optional[str] = None,
-        topic: Optional[str] = None,
-        q: Optional[str] = None,
-        limit: int = 500,
-        offset: int = 0,
-    ) -> dict:
-        safe_limit = max(1, min(int(limit), 5000))
-        safe_offset = max(0, int(offset))
-        scoped_video = str(video_id or "").strip()
-        scoped_quality = str(quality_label or "").strip()
-        scoped_topic = str(topic or "").strip().lower()
-        scoped_query = str(q or "").strip().lower()
-        scoped_included = self._coerce_evidence_bool_filter(included)
-
-        rows = self._read_jsonl_file(self._evidence_artifact_paths()["manifest"])
-        if scoped_video:
-            rows = [
-                row for row in rows if str(row.get("video_id") or "") == scoped_video
-            ]
-        if scoped_quality:
-            rows = [
-                row
-                for row in rows
-                if str(row.get("quality_label") or "") == scoped_quality
-            ]
-        if scoped_included is not None:
-            rows = [
-                row
-                for row in rows
-                if bool(
-                    row.get("included")
-                    if "included" in row
-                    else row.get("retrieval_eligible")
-                )
-                is scoped_included
-            ]
-        if scoped_topic:
-            rows = [
-                row
-                for row in rows
-                if scoped_topic
-                in {str(tag).lower() for tag in row.get("topic_tags") or []}
-            ]
-        if scoped_query:
-            rows = [
-                row
-                for row in rows
-                if scoped_query
-                in " ".join(
-                    [
-                        str(row.get("evidence_id") or ""),
-                        str(row.get("video_id") or ""),
-                        str(row.get("video_title") or ""),
-                        str(row.get("text") or ""),
-                    ]
-                ).lower()
-            ]
-
-        total = len(rows)
-        paged_rows = rows[safe_offset : safe_offset + safe_limit]
-        return {
-            "count": len(paged_rows),
-            "total": total,
-            "limit": safe_limit,
-            "offset": safe_offset,
-            "rows": paged_rows,
-        }
-
-    def list_evidence_inferences(
-        self,
-        *,
-        evidence_id: Optional[str] = None,
-        pipeline_run_id: Optional[str] = None,
-        limit: int = 100,
-    ) -> List[dict]:
-        safe_limit = max(1, min(int(limit), 1000))
-        scoped_evidence_id = str(evidence_id or "").strip()
-        scoped_pipeline_run_id = str(pipeline_run_id or "").strip()
-        rows = self._read_jsonl_file(
-            self._evidence_artifact_paths()["model_inference_results"]
-        )
-        if scoped_evidence_id:
-            rows = [
-                row
-                for row in rows
-                if str(row.get("evidence_id") or "") == scoped_evidence_id
-            ]
-        if scoped_pipeline_run_id:
-            rows = [
-                row
-                for row in rows
-                if str(row.get("pipeline_run_id") or "") == scoped_pipeline_run_id
-            ]
-        rows.sort(key=lambda row: str(row.get("created_at") or ""), reverse=True)
-        return rows[:safe_limit]
 
     def _resolve_llm_model(self, provider: str, model: Optional[str]) -> str:
         scoped_provider = str(provider or DEFAULT_ASK_PROVIDER).strip().lower()
@@ -758,44 +609,6 @@ class LocalRAGService(
             "text": text,
         }
 
-    def generate_key_areas(
-        self,
-        source_id: str,
-        language: str = "en",
-        provider: str = DEFAULT_ASK_PROVIDER,
-        model: Optional[str] = None,
-    ) -> dict:
-        """Generate or load cited episode sections for one stored source."""
-        source_id = str(source_id or "").strip()
-        if not source_id:
-            raise ValueError("source_id or video_id is required")
-        video = self.engine.library.videos.get(source_id)
-        if video is None:
-            raise KeyError(f"video_id not found: {source_id}")
-        language = str(language or "en").strip().lower()
-        if language not in SUMMARY_LANGUAGES:
-            raise ValueError("language must be one of: en, ja")
-        provider = str(provider or DEFAULT_ASK_PROVIDER).strip().lower()
-        model = self._resolve_llm_model(provider, model)
-        transcript, _ = self._resolve_summary_full_transcript(
-            video=video, preserve_line_ids=True
-        )
-        episode = self._study_episode_context_pack(context={"video": video})
-        return cached_key_areas(
-            transcript["segments"],
-            cache_dir=self.cache_data_dir / "key_areas",
-            language=language,
-            source_meta={
-                "source_id": source_id,
-                "title": episode["video_title"],
-                "source": video.get("source"),
-            },
-            participants=episode["participants_from_title"],
-            llm=self._llm_text_response,
-            provider=provider,
-            model=model,
-        )
-
     def _digest_service(self):
         """Return the digest workflow and its single feedback writer."""
         with self.lock:
@@ -812,21 +625,6 @@ class LocalRAGService(
                 )
                 self.digest_service = service
             return service
-
-    def build_digest(self, payload):
-        """Validate model options and build a local novelty digest."""
-        language = payload.get("language", "en")
-        if not isinstance(language, str) or language not in SUMMARY_LANGUAGES:
-            raise ValueError("language must be one of: en, ja")
-        provider = payload.get("provider", DEFAULT_ASK_PROVIDER)
-        model = payload.get("model")
-        if not isinstance(provider, str) or (model is not None and not isinstance(model, str)):
-            raise ValueError("provider and model must be strings")
-        provider = provider.strip().lower() or DEFAULT_ASK_PROVIDER
-        return self._digest_service().build_digest(
-            window=payload.get("window"), source_ids=payload.get("source_ids"),
-            language=language, provider=provider, model=self._resolve_llm_model(provider, model),
-        )
 
 
 SERVICE = (
