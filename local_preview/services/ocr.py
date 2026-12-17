@@ -54,34 +54,22 @@ class OcrServiceMixin:
     REQUIRES_HOST = (
         "_append_ingest_log",
         "engine",
-        "ocr_jobs",
-        "ocr_lock",
+        "ocr_job_store",
         "retrieve",
     )
     OPTIONAL_HOST = ()
 
     def list_ocr_jobs(self) -> List[LocalVideoOCRJob]:
-        with self.ocr_lock:
-            return sorted(
-                self.ocr_jobs.values(),
-                key=lambda job: job.created_at,
-                reverse=True,
-            )
+        return self.ocr_job_store.list()
 
     def get_ocr_job(self, job_id: str) -> Optional[LocalVideoOCRJob]:
-        with self.ocr_lock:
-            return self.ocr_jobs.get(job_id)
+        return self.ocr_job_store.get(job_id)
 
     def _store_ocr_job(self, job: LocalVideoOCRJob) -> None:
-        with self.ocr_lock:
-            self.ocr_jobs[job.job_id] = job
+        self.ocr_job_store.put(job)
 
     def _update_ocr_job(self, job_id: str, **updates) -> None:
-        with self.ocr_lock:
-            job = self.ocr_jobs[job_id]
-            for key, value in updates.items():
-                setattr(job, key, value)
-            job.updated_at = now_iso()
+        self.ocr_job_store.update(job_id, **updates)
 
     @staticmethod
     def _normalize_local_video_path(video_path: str) -> Path:
@@ -151,7 +139,7 @@ class OcrServiceMixin:
             daemon=True,
         )
         thread.start()
-        return {"job": asdict(job)}
+        return {"job": asdict(self.get_ocr_job(job_id) or job)}
 
     def _run_local_video_ocr_job(self, job_id: str) -> None:
         job = self.get_ocr_job(job_id)

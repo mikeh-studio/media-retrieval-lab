@@ -6,7 +6,6 @@ import json
 import re
 import time
 import uuid
-from dataclasses import replace
 from html import unescape
 from pathlib import Path
 from typing import List, Optional
@@ -112,9 +111,8 @@ class IngestServiceMixin:
         "_mark_video_router_stale",
         "ask_history_summary",
         "engine",
+        "ingest_job_store",
         "ingest_log_path",
-        "jobs",
-        "jobs_lock",
         "legacy_ingest_log_path",
         "library_write_lock",
         "lock",
@@ -125,20 +123,16 @@ class IngestServiceMixin:
     OPTIONAL_HOST = ()
 
     def list_jobs(self) -> List[IngestJob]:
-        with self.jobs_lock:
-            return sorted(self.jobs.values(), key=lambda j: j.created_at, reverse=True)
+        return self.ingest_job_store.list()
 
     def get_job(self, job_id: str) -> Optional[IngestJob]:
-        with self.jobs_lock:
-            return self.jobs.get(job_id)
+        return self.ingest_job_store.get(job_id)
 
     def _store_job(self, job: IngestJob) -> None:
-        with self.jobs_lock:
-            self.jobs[job.job_id] = job
+        self.ingest_job_store.put(job)
 
     def _update_job(self, job_id: str, **updates) -> None:
-        with self.jobs_lock:
-            self.jobs[job_id] = replace(self.jobs[job_id], updated_at=now_iso(), **updates)
+        self.ingest_job_store.update(job_id, **updates)
 
     def start_audio_ingest(self, payload: dict) -> IngestJob:
         """Submit audio to the server's single background worker."""

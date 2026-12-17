@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional
 
 from local_preview.codex_runner import CodexRunner, CodexRunnerError, _safe_error_text
+from local_preview.job_store import InMemoryJobStore, JobBusyError, JobStore
 from multilingual.source_model import canonical_url, normalize_source, timestamp_url
 
 
@@ -85,6 +86,7 @@ class EvalGeneratorService:
         video_getter: Callable[[str], Optional[dict]],
         schema_path: Optional[Path] = None,
         command_runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+        job_store: Optional[JobStore[EvalGeneratorJob]] = None,
     ):
         self.root_dir = Path(root_dir).resolve()
         self.runtime_dir = Path(runtime_dir).resolve() / "eval_generator"
@@ -101,9 +103,7 @@ class EvalGeneratorService:
         self.codex_runner = CodexRunner(
             command_runner, lambda: self._codex_path(), include_diagnostics=True
         )
-        self.lock = threading.Lock()
-        self.jobs: Dict[str, EvalGeneratorJob] = {}
-        self.active_job_id: Optional[str] = None
+        self.job_store = InMemoryJobStore() if job_store is None else job_store
 
     _codex_path = staticmethod(CodexRunner._codex_path)
 
@@ -115,23 +115,14 @@ class EvalGeneratorService:
     # ------------------------------------------------------------------
 
     def list_jobs(self) -> List[dict]:
-        with self.lock:
-            jobs = sorted(
-                self.jobs.values(), key=lambda row: row.created_at, reverse=True
-            )
-            return [asdict(row) for row in jobs]
+        return [asdict(job) for job in self.job_store.list()]
 
     def get_job(self, job_id: str) -> Optional[dict]:
-        with self.lock:
-            job = self.jobs.get(str(job_id or "").strip())
-            return asdict(job) if job else None
+        job = self.job_store.get(str(job_id or "").strip())
+        return asdict(job) if job else None
 
     def _update_job(self, job_id: str, **updates) -> None:
-        with self.lock:
-            job = self.jobs[job_id]
-            for key, value in updates.items():
-                setattr(job, key, value)
-            job.updated_at = now_iso()
+        self.job_store.update(job_id, **updates)
 
     def start_job(self, video_ids: Iterable[str]) -> dict:
         selected = []
@@ -164,18 +155,9 @@ class EvalGeneratorService:
                 "CODEX_NOT_AUTHENTICATED", capability["message"], 503
             )
 
-        with self.lock:
-            if self.active_job_id:
-                active = self.jobs.get(self.active_job_id)
-                if active and active.status in {"queued", "running"}:
-                    raise EvalGeneratorError(
-                        "GENERATOR_BUSY",
-                        "Another evaluation generator job is already running.",
-                        409,
-                    )
-            job_id = f"evalgen_{uuid.uuid4()}"
-            job = EvalGeneratorJob(
-                job_id=job_id,
+        def build_job() -> EvalGeneratorJob:
+            return EvalGeneratorJob(
+                job_id=f"evalgen_{uuid.uuid4()}",
                 video_ids=selected,
                 status="queued",
                 step="queued",
@@ -185,18 +167,27 @@ class EvalGeneratorService:
                 created_at=now_iso(),
                 updated_at=now_iso(),
             )
-            self.jobs[job_id] = job
-            self.active_job_id = job_id
 
-        thread = threading.Thread(target=self._run_job, args=(job_id,), daemon=True)
+        try:
+            job = self.job_store.claim_active(
+                build_job, is_active=lambda active: active.status in {"queued", "running"}
+            )
+        except JobBusyError as exc:
+            raise EvalGeneratorError(
+                "GENERATOR_BUSY",
+                "Another evaluation generator job is already running.",
+                409,
+            ) from exc
+
+        thread = threading.Thread(target=self._run_job, args=(job.job_id,), daemon=True)
         thread.start()
-        return asdict(job)
+        return self.get_job(job.job_id) or asdict(job)
 
     def _run_job(self, job_id: str) -> None:
-        job = self.get_job(job_id)
-        if not job:
-            return
         try:
+            job = self.get_job(job_id)
+            if not job:
+                return
             self._update_job(job_id, status="running", step="preparing_context")
             context = self._build_context(job["video_ids"])
             prompt = self._build_prompt(context)
@@ -241,9 +232,7 @@ class EvalGeneratorService:
                 completed_at=now_iso(),
             )
         finally:
-            with self.lock:
-                if self.active_job_id == job_id:
-                    self.active_job_id = None
+            self.job_store.release_active(job_id)
 
     # ------------------------------------------------------------------
     # Context and output validation

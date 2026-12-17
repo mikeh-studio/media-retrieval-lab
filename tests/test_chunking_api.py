@@ -14,6 +14,8 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 
+from local_preview.job_store import InMemoryJobStore
+
 ROOT_DIR = Path(__file__).resolve().parents[1]
 LOCAL_PREVIEW_DIR = ROOT_DIR / "local_preview"
 if str(LOCAL_PREVIEW_DIR) not in sys.path:
@@ -170,7 +172,7 @@ def _make_service_with_video(video_id="testvid12345", language="en", segment_cou
     service.legacy_ingest_log_path = service.legacy_data_dir / "ingest_jobs.log"
     service.log_lock = threading.Lock()
     service.title_cache = {}
-    service.jobs = {}
+    service.ingest_job_store = InMemoryJobStore()
 
     processor = FakeProcessor()
 

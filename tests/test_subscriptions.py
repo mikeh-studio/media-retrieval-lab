@@ -494,7 +494,6 @@ def _youtube_service(tmp_path, monkeypatch):
     library = video_library.VideoLibrary(data_dir=tmp_path / "data")
     service.engine = SimpleNamespace(library=library)
     service.lock = threading.Lock()
-    service.jobs = {}
     monkeypatch.setattr(service, "_hydrate_video_title", Mock())
     monkeypatch.setattr(library, "backfill_source_metadata", Mock())
     return service, library
@@ -515,7 +514,7 @@ def test_youtube_single_ingest_persists_date_and_removes_new_short_source(tmp_pa
     short, long = store.poll(sub["id"])["releases"]
     assert (short["status"], short["reason"], short["duration_seconds"]) == ("skipped", "min_duration_s", 5)
     assert long["status"] == "ingested" and long["duration_seconds"] == 750
-    assert all(job.mode == "single" for job in service.jobs.values())
+    assert all(job.mode == "single" for job in service.list_jobs())
     assert all(call.kwargs["stop_on_throttle"] for call in transcript.call_args_list)
     reloaded = video_library.VideoLibrary(data_dir=library.data_dir, processor=library.processor)
     assert list(reloaded.videos) == ["synthetic01"]

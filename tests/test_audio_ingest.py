@@ -42,7 +42,6 @@ def app(tmp_path, monkeypatch):
     service.engine = SimpleNamespace(library=library)
     service.lock = threading.Lock()
     service._audio_ingest = None
-    service.jobs = {}
     service.video_router = object()
     service._delete_ask_history = Mock()
     engine = FakeEngine(TranscriptionResult([SEGMENT], "en", 3, "fake", "fixture", True))
@@ -311,7 +310,7 @@ def test_preview_capabilities_validation_and_csrf(app, monkeypatch):
     status, _, data = _request("POST", "/v1/feeds/preview", {"url": FEED_URL})
     assert status == 200
     assert json.loads(data)["items"][0]["external_id"] == "fold-1"
-    assert app.service._audio_ingest is None and not app.service.jobs
+    assert app.service._audio_ingest is None and not app.service.list_jobs()
     assert _request("POST", "/v1/ingest/audio", {"kind": "invalid"})[0] == 400
     for route in ("/v1/feeds/preview", "/v1/ingest/audio"):
         assert _request(
