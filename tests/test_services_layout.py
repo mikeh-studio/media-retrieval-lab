@@ -137,6 +137,8 @@ def test_services_layout(monkeypatch):
 import sys
 import local_preview.services.ask
 import local_preview.services.feedback
+import local_preview.services.ingest
+import local_preview.services.ocr
 import local_preview.services.search
 import local_preview.services.study
 import local_preview.services.summaries
@@ -148,6 +150,8 @@ assert "local_api" not in sys.modules
     from local_preview.local_api import LocalRAGService
     from local_preview.services.ask import AskServiceMixin
     from local_preview.services.feedback import FeedbackServiceMixin
+    from local_preview.services.ingest import IngestServiceMixin
+    from local_preview.services.ocr import OcrServiceMixin
     from local_preview.services.search import SearchServiceMixin
     from local_preview.services.study import StudyServiceMixin
     from local_preview.services.summaries import SummaryServiceMixin
@@ -158,6 +162,8 @@ assert "local_api" not in sys.modules
         SummaryServiceMixin,
         SearchServiceMixin,
         FeedbackServiceMixin,
+        IngestServiceMixin,
+        OcrServiceMixin,
         AskServiceMixin,
     ):
         assert issubclass(LocalRAGService, mixin)

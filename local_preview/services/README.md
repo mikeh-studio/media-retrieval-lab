@@ -18,11 +18,11 @@ in `OPTIONAL_HOST`.
 | --- | --- |
 | study | `study.py` (`StudyServiceMixin`) |
 | summaries | `summaries.py` (`SummaryServiceMixin`) |
-| ingest | still in local_api.py |
+| ingest | `ingest.py` (`IngestServiceMixin`) |
 | search | `search.py` (`SearchServiceMixin`) |
 | feedback | `feedback.py` (`FeedbackServiceMixin`) |
 | ask | `ask.py` (`AskServiceMixin`) |
 | labels_eval | still in local_api.py |
 | subscriptions | still in local_api.py |
-| ocr | still in local_api.py |
+| ocr | `ocr.py` (`OcrServiceMixin`) |
 | catalog | still in local_api.py |

@@ -8,6 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 from local_preview.grounded_answer import build_citation_catalog, build_retrieved_chunks_payload
+from local_preview.services import ingest
 from multilingual.video_library import VideoLibrary
 from multilingual.video_routing import build_routing_profile
 from retrieval.transcript_tools import TranscriptRetrievalTools
@@ -83,7 +84,7 @@ def test_retrieval_and_citation_links_follow_the_source(library, monkeypatch):
     service.engine = SimpleNamespace(library=library)
     monkeypatch.setattr(local_api, "SERVICE", service)
     fetch_title = Mock(side_effect=AssertionError("Unexpected title lookup"))
-    monkeypatch.setattr(local_api, "fetch_video_title", fetch_title)
+    monkeypatch.setattr(ingest, "fetch_video_title", fetch_title)
     status, _, payload = _request("GET", "/v1/videos")
     assert status == 200
     listed, = json.loads(payload)["videos"]
