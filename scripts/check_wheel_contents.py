@@ -1,12 +1,17 @@
 """Check built wheels against the checkout's tracked packages and package data."""
 
 import argparse
+from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 import subprocess
 import sys
+import tomllib
 from zipfile import ZipFile
 
 from setuptools.config.pyprojecttoml import read_configuration
+
+
+PRIVATE_DIRS = {"data", "reports"}
 
 
 # Files the installed app cannot run without. They are required even if the
@@ -27,27 +32,55 @@ RUNTIME_ANCHORS = frozenset({
 })
 
 
+def _tracked_files(repo, patterns):
+    tracked = subprocess.check_output(
+        ["git", "ls-files", "-z", "--", *(f":(glob){pattern}" for pattern in patterns)],
+        cwd=repo,
+    )
+    return set(tracked.decode().split("\0")) - {""}
+
+
+def _tracked_package_modules(repo, packages):
+    """Find regular packages under shipped roots independently of subpackage includes."""
+    roots = {package.split(".", 1)[0] for package in packages}
+    if not roots:
+        return set()
+
+    # Setuptools expands packages.find to a list, losing the exclusion patterns.
+    with (repo / "pyproject.toml").open("rb") as source:
+        discovery = tomllib.load(source)["tool"]["setuptools"]["packages"]
+    exclude = discovery.get("find", {}).get("exclude", []) if isinstance(discovery, dict) else []
+
+    tracked = _tracked_files(repo, [f"{root}/**/*.py" for root in roots])
+    directories = {PurePosixPath(name).parent for name in tracked if name.endswith("/__init__.py")}
+    shipped = {
+        directory for directory in directories
+        if not PRIVATE_DIRS.intersection(directory.parts)
+        and not any(fnmatchcase(".".join(directory.parts), pattern) for pattern in exclude)
+    }
+    return {name for name in tracked if PurePosixPath(name).parent in shipped}
+
+
 def expected_files(repo):
     """Expand setuptools discovery, then match source paths against the Git index."""
     config = read_configuration(repo / "pyproject.toml")["tool"]["setuptools"]
     data = config.get("package-data", {})
     modules = config.get("py-modules") or []
     patterns = [name.replace(".", "/") + ".py" for name in modules]
-    for package in config.get("packages") or []:
+    packages = config.get("packages") or []
+    for package in packages:
         directory = package.replace(".", "/")
-        # Match only direct Python modules. Discovery handles subpackages and exclusions.
+        # Keep direct modules in configured namespace packages without __init__.py.
         for pattern in ("*.py", *data.get("", []), *data.get(package, [])):
             patterns.append(f"{directory}/{pattern}")
     if not patterns:
         raise ValueError("no modules or packages configured")
 
-    tracked = subprocess.check_output(
-        ["git", "ls-files", "-z", "--", *(f":(glob){pattern}" for pattern in patterns)],
-        cwd=repo,
-    )
+    tracked = _tracked_files(repo, patterns)
+    tracked.update(_tracked_package_modules(repo, packages))
     if not tracked:
         raise ValueError("no tracked package files found")
-    return set(tracked.decode().rstrip("\0").split("\0"))
+    return tracked
 
 
 def check_wheel(path, repo, anchors=RUNTIME_ANCHORS):
@@ -61,7 +94,7 @@ def check_wheel(path, repo, anchors=RUNTIME_ANCHORS):
         if not ("/" in name and name.split("/", 1)[0].endswith(".dist-info"))
     }
     forbidden = {
-        name for name in names if {"data", "reports"}.intersection(PurePosixPath(name).parts)
+        name for name in names if PRIVATE_DIRS.intersection(PurePosixPath(name).parts)
     }
     if missing or forbidden or unexpected:
         raise ValueError(

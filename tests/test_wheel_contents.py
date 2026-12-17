@@ -75,6 +75,34 @@ def test_check_wheel(repo, tmp_path):
     checker.check_wheel(path, repo, anchors=ANCHORS)
 
 
+def test_requires_tracked_modules_in_subpackages_omitted_from_include(repo, tmp_path):
+    # Only the top-level evals package is listed in this checkout's include list.
+    required = {"evals/services/__init__.py", "evals/services/helper.py"}
+    ignored = {
+        "app/tests/__init__.py",
+        "evals/scripts/tool.py",  # No __init__.py
+        "evals/reports/__init__.py",
+        "evals/data/__init__.py",
+        "other/__init__.py",
+    }
+    for name in required | ignored:
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    subprocess.run(["git", "add", "--", *required, *ignored], cwd=repo, check=True)
+    (repo / "evals/services/untracked.py").touch()
+
+    wheel = tmp_path / "test.whl"
+    write_wheel(wheel, SHIPPED)
+    with pytest.raises(ValueError, match="missing") as exc:
+        checker.check_wheel(wheel, repo, anchors=ANCHORS)
+    for name in required:
+        assert name in str(exc.value)
+
+    write_wheel(wheel, SHIPPED | required)
+    checker.check_wheel(wheel, repo, anchors=ANCHORS)
+
+
 def test_eval_package_data_names_tracked_files_explicitly():
     root = checker.Path(__file__).resolve().parents[1]
     config = tomllib.loads((root / "pyproject.toml").read_text())
