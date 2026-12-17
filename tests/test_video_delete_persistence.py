@@ -32,6 +32,7 @@ def test_delete_survives_restart(tmp_path):
     )
     service = LocalRAGService.__new__(LocalRAGService)
     service.library_write_lock = threading.RLock()
+    service.video_router_lock = threading.Lock()
     service.engine = SimpleNamespace(library=library)
     service._mark_video_router_stale = Mock()
     service._delete_ask_history = Mock()

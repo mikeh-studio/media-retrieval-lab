@@ -12,6 +12,7 @@ import pytest
 
 from local_preview.audio_ingest import AudioIngestQueue
 from local_preview.feeds import parse_feed
+from local_preview.services import ingest
 from local_preview.stt.base import TranscriptionResult, TranscriptionSegment
 from local_preview.stt.fake_engine import FakeEngine
 from multilingual.source_model import make_file_source_id, make_rss_source_id
@@ -56,7 +57,7 @@ def app(tmp_path, monkeypatch):
         )
 
     stream_media = Mock(side_effect=stream)
-    monkeypatch.setattr(local_api, "AudioIngestQueue", partial(
+    monkeypatch.setattr(ingest, "AudioIngestQueue", partial(
         AudioIngestQueue, engine_factory=lambda _: engine, fetch_feed=feed, stream_media=stream_media,
         timer=iter(index * 0.75 for index in range(100)).__next__,
     ))

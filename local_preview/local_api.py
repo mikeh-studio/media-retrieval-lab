@@ -10,7 +10,6 @@ This is intentionally local-only and does not require Cloudflare bindings.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -19,14 +18,11 @@ import sys
 import threading
 import time
 import traceback
-import uuid
-from dataclasses import dataclass, asdict, replace
+from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from html import unescape
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from urllib.parse import parse_qs, quote, urlparse, unquote
-from urllib.request import Request, urlopen
+from urllib.parse import parse_qs, urlparse, unquote
 
 _root_path = str(Path(__file__).resolve().parent.parent)
 if _root_path not in sys.path:
@@ -51,8 +47,8 @@ load_app_environment(_shared.ROOT_DIR)
 
 from browser_boundary import BrowserBoundary  # noqa: E402
 from local_preview.ask_telemetry import AskTelemetry, begin_provider_call, provider_usage  # noqa: E402, F401
-from local_preview.audio_ingest import AudioIngestQueue, IngestJob  # noqa: E402
-from local_preview.audio_media import VIDEO_TYPES, serve_media  # noqa: E402
+from local_preview.audio_ingest import IngestJob  # noqa: E402
+from local_preview.audio_media import serve_media  # noqa: E402
 from local_preview.collection_summary import CollectionSummaryError  # noqa: E402
 from local_preview.feeds import preview_feed  # noqa: E402
 from local_preview.key_areas import KeyAreasGenerationError, cached_key_areas  # noqa: E402
@@ -61,7 +57,6 @@ from local_preview.evidence_selection import EvidenceSelection  # noqa: E402
 from local_preview.novelty import NoveltyError  # noqa: E402
 from local_preview.stt.base import capabilities as stt_capabilities  # noqa: E402
 from local_preview.subscription_ingest import (  # noqa: E402
-    SubscriptionSourceSkipped,
     ingest_podcast,
     ingest_youtube,
     podcast_job_outcome,
@@ -76,28 +71,7 @@ from local_preview.subscriptions import (  # noqa: E402
 
 from multilingual.rag_engine import RAGEngine  # noqa: E402
 from multilingual.reranker import RERANKER_ENV  # noqa: E402, F401
-from multilingual.source_model import (  # noqa: E402
-    canonical_url,
-    is_youtube,
-    normalize_source,
-)
-from multilingual.video_library import TranscriptRequestPaused  # noqa: E402
-from multilingual.youtube_metadata import (  # noqa: E402
-    YOUTUBE_INGEST_PAUSE_SECONDS,
-    canonical_youtube_url,
-)
-from pipelines.embed_ocr import embed_ocr  # noqa: E402
-from pipelines.extract_frames import extract_frames  # noqa: E402
-from pipelines.run_ocr import run_ocr  # noqa: E402
-from pipelines.video_ocr_common import (  # noqa: E402
-    ocr_index_metadata_path,
-    ocr_index_path,
-    ocr_output_path,
-    frames_metadata_path,
-    validate_video_id as validate_local_video_id,
-)
-from retrieval.ocr_retriever import OCREvidenceRetriever  # noqa: E402
-from retrieval.search_multimodal import merge_evidence  # noqa: E402
+from multilingual.source_model import normalize_source  # noqa: E402
 from local_preview.grounded_answer import build_citation_catalog  # noqa: E402, F401
 from local_preview.eval_generator import EvalGeneratorError, EvalGeneratorService  # noqa: E402
 from local_preview import cli_llm  # noqa: E402
@@ -121,6 +95,20 @@ from local_preview.services.feedback import (  # noqa: E402, F401
     FEEDBACK_RECENCY_HALFLIFE_DAYS,
     FeedbackServiceMixin,
     REVIEW_LABELS,
+)
+from local_preview.services.ingest import (  # noqa: E402, F401
+    PLAYLIST_VIDEO_RE,
+    TITLE_PLACEHOLDER_RE,
+    VIDEO_ID_RE,
+    IngestServiceMixin,
+    expand_playlist_ids,
+    extract_video_id,
+    fetch_video_title,
+)
+from local_preview.services.ocr import (  # noqa: E402, F401
+    LOCAL_VIDEO_EXTENSIONS,
+    LocalVideoOCRJob,
+    OcrServiceMixin,
 )
 from local_preview.services.search import (  # noqa: E402, F401
     AGENTIC_RETRIEVAL_ENV,
@@ -196,9 +184,6 @@ from local_preview.services.summaries import (  # noqa: E402, F401
 )
 
 
-VIDEO_ID_RE = re.compile(r"[a-zA-Z0-9_-]{11}")
-PLAYLIST_VIDEO_RE = re.compile(r'"videoId":"([a-zA-Z0-9_-]{11})"')
-TITLE_PLACEHOLDER_RE = re.compile(r"^Video [a-zA-Z0-9_-]{11}$")
 SAKANA_DEFAULT_MODEL = "fugu"
 SAKANA_DEFAULT_BASE_URL = "https://api.sakana.ai/v1"
 # Selectable models per provider for the QA and TLDR tabs. Requests may also
@@ -247,7 +232,6 @@ def _model_supports_temperature(provider: str, model: str) -> bool:
 
 
 LOCALHOST_CORS_HOSTS = {"127.0.0.1", "localhost", "::1"}
-LOCAL_VIDEO_EXTENSIONS = VIDEO_TYPES.keys()
 EVIDENCE_INCLUDED_TRUE = {"1", "true", "yes", "included", "eligible"}
 EVIDENCE_INCLUDED_FALSE = {"0", "false", "no", "excluded", "ineligible"}
 
@@ -287,104 +271,14 @@ def _coerce_request_flag(value: Any, default: bool = False) -> bool:
     return bool(default)
 
 
-def extract_video_id(value: str) -> Optional[str]:
-    raw = (value or "").strip()
-
-    patterns = [
-        r"(?:youtube\.com/watch\?[^\s]*v=)([a-zA-Z0-9_-]{11})",
-        r"(?:youtu\.be/)([a-zA-Z0-9_-]{11})",
-        r"(?:youtube\.com/embed/)([a-zA-Z0-9_-]{11})",
-    ]
-
-    for pattern in patterns:
-        m = re.search(pattern, raw)
-        if m:
-            return m.group(1)
-
-    if VIDEO_ID_RE.fullmatch(raw):
-        return raw
-    return None
-
-
-def expand_playlist_ids(url: str) -> List[str]:
-    parsed = urlparse(url)
-    params = parse_qs(parsed.query)
-    playlist_id = (params.get("list") or [None])[0]
-    if not playlist_id:
-        raise ValueError("Playlist URL must include list=<id>")
-
-    req = Request(
-        f"https://www.youtube.com/playlist?list={playlist_id}",
-        headers={"User-Agent": "Mozilla/5.0"},
-    )
-
-    with urlopen(req, timeout=25) as response:
-        html = response.read().decode("utf-8", errors="ignore")
-
-    ids = list(dict.fromkeys(PLAYLIST_VIDEO_RE.findall(html)))
-    if not ids:
-        raise ValueError("Could not parse video IDs from playlist page")
-    return ids
-
-
-def fetch_video_title(video_id: str) -> Optional[str]:
-    watch_url = canonical_youtube_url(video_id)
-    user_agent = {"User-Agent": "Mozilla/5.0"}
-
-    # First try oEmbed (lightweight and usually reliable without API keys).
-    oembed_url = (
-        "https://www.youtube.com/oembed"
-        f"?url={quote(watch_url, safe='')}"
-        "&format=json"
-    )
-    try:
-        with urlopen(Request(oembed_url, headers=user_agent), timeout=10) as response:
-            payload = json.loads(response.read().decode("utf-8", errors="ignore"))
-            title = str(payload.get("title", "")).strip()
-            if title:
-                return title
-    except Exception:
-        pass
-
-    # Fallback to watch page OpenGraph title.
-    try:
-        with urlopen(Request(watch_url, headers=user_agent), timeout=12) as response:
-            html = response.read().decode("utf-8", errors="ignore")
-        m = re.search(r'<meta property="og:title" content="([^"]+)"', html)
-        if m:
-            title = unescape(m.group(1)).strip()
-            if title:
-                return title
-    except Exception:
-        pass
-
-    return None
-
-
-@dataclass
-class LocalVideoOCRJob:
-    job_id: str
-    video_id: str
-    video_path: str
-    interval_sec: int
-    status: str
-    step: str
-    frame_count: int
-    ocr_count: int
-    vector_count: int
-    error_code: Optional[str]
-    error_message: Optional[str]
-    created_at: str
-    updated_at: str
-    completed_at: Optional[str] = None
-
-
 class LocalRAGService(
     StudyServiceMixin,
     SummaryServiceMixin,
     SearchServiceMixin,
     FeedbackServiceMixin,
     AskServiceMixin,
+    IngestServiceMixin,
+    OcrServiceMixin,
 ):
     CHUNKING_STRATEGIES = {"time", "sentence", "token"}
 
@@ -485,40 +379,6 @@ class LocalRAGService(
             )
         return self._sakana_client
 
-    def list_jobs(self) -> List[IngestJob]:
-        with self.lock:
-            return sorted(self.jobs.values(), key=lambda j: j.created_at, reverse=True)
-
-    def get_job(self, job_id: str) -> Optional[IngestJob]:
-        with self.lock:
-            return self.jobs.get(job_id)
-
-    def _store_job(self, job: IngestJob) -> None:
-        with self.lock:
-            self.jobs[job.job_id] = job
-
-    def _update_job(self, job_id: str, **updates) -> None:
-        with self.lock:
-            self.jobs[job_id] = replace(self.jobs[job_id], updated_at=now_iso(), **updates)
-
-    def start_audio_ingest(self, payload: dict) -> IngestJob:
-        """Submit audio to the server's single background worker."""
-        return self._audio_queue().submit(payload)
-
-    def _audio_queue(self):
-        with self.lock:
-            if self._audio_ingest is None:
-                self._audio_ingest = AudioIngestQueue(
-                    library=self.engine.library,
-                    write_lock=self.library_write_lock,
-                    root_dir=_shared.ROOT_DIR,
-                    clock=now_iso,
-                    store_job=self._store_job,
-                    update_job=self._update_job,
-                    mark_router_stale=self._mark_video_router_stale,
-                )
-            return self._audio_ingest
-
     def subscription_store(self, *, wait_for_audio=False):
         """Bind feed polling to the same library and ingest jobs as the API."""
         return SubscriptionStore(
@@ -536,101 +396,6 @@ class LocalRAGService(
                 get_job=self.get_job,
             ),
         )
-
-    def _ensure_ocr_job_state(self) -> None:
-        if not hasattr(self, "ocr_lock"):
-            self.ocr_lock = threading.Lock()
-        if not hasattr(self, "ocr_jobs") or not isinstance(self.ocr_jobs, dict):
-            self.ocr_jobs = {}
-
-    def list_ocr_jobs(self) -> List[LocalVideoOCRJob]:
-        self._ensure_ocr_job_state()
-        with self.ocr_lock:
-            return sorted(
-                self.ocr_jobs.values(),
-                key=lambda job: job.created_at,
-                reverse=True,
-            )
-
-    def get_ocr_job(self, job_id: str) -> Optional[LocalVideoOCRJob]:
-        self._ensure_ocr_job_state()
-        with self.ocr_lock:
-            return self.ocr_jobs.get(job_id)
-
-    def _store_ocr_job(self, job: LocalVideoOCRJob) -> None:
-        self._ensure_ocr_job_state()
-        with self.ocr_lock:
-            self.ocr_jobs[job.job_id] = job
-
-    def _update_ocr_job(self, job_id: str, **updates) -> None:
-        self._ensure_ocr_job_state()
-        with self.ocr_lock:
-            job = self.ocr_jobs[job_id]
-            for key, value in updates.items():
-                setattr(job, key, value)
-            job.updated_at = now_iso()
-
-    @staticmethod
-    def _is_placeholder_title(video_id: str, title: Optional[str]) -> bool:
-        value = str(title or "").strip()
-        return (
-            (not value)
-            or (value == f"Video {video_id}")
-            or bool(TITLE_PLACEHOLDER_RE.fullmatch(value))
-        )
-
-    def _resolve_video_title(self, video_id: str, fallback: str) -> str:
-        if video_id in self.title_cache:
-            return self.title_cache[video_id]
-        resolved = fetch_video_title(video_id) or fallback
-        self.title_cache[video_id] = resolved
-        return resolved
-
-    def _hydrate_video_title(self, video_id: str) -> None:
-        video = self.engine.library.videos.get(video_id)
-        if not video or not is_youtube(video.get("source")):
-            return
-        current = str(video.get("title") or "").strip() or f"Video {video_id}"
-        if not self._is_placeholder_title(video_id, current):
-            return
-        resolved = self._resolve_video_title(video_id, current)
-        video["title"] = resolved
-        if resolved != current:
-            self._mark_video_router_stale()
-
-    def list_videos(self):
-        self._ensure_ask_history_state()
-        results = []
-        for video_id, data in self.engine.library.videos.items():
-            self._hydrate_video_title(video_id)
-            refreshed = self.engine.library.videos.get(video_id, data)
-            source = normalize_source(
-                video_id,
-                refreshed.get("source"),
-                legacy=not isinstance(refreshed.get("source"), dict),
-            )
-            chunking = self.engine.library.get_video_chunking_metadata(video_id)
-            history_rows = self.ask_history.get(video_id, [])
-            results.append(
-                {
-                    "video_id": video_id,
-                    "title": refreshed.get("title", f"Video {video_id}"),
-                    "url": refreshed.get("url") or canonical_url(source),
-                    "source": source,
-                    "source_type": source["platform"],
-                    "language": refreshed.get("language", "ja"),
-                    "num_chunks": len(refreshed.get("chunks", [])),
-                    "chunking_version": chunking["version"],
-                    "chunking_stale": self.engine.library.video_chunking_is_stale(
-                        video_id
-                    ),
-                    "ask_history_count": len(history_rows),
-                    "last_ask_at": history_rows[0].get("created_at")
-                    if history_rows
-                    else None,
-                }
-            )
-        return results
 
     def _eval_generator_service(self) -> EvalGeneratorService:
         """Return the lazy local Codex evaluation generator service."""
@@ -674,260 +439,6 @@ class LocalRAGService(
                 self.label_drafts = service
             return service
 
-    def delete_video(self, video_id: str):
-        if not hasattr(self, "video_router_lock"):
-            self.video_router_lock = threading.Lock()
-        with self.library_write_lock:
-            # Hold the router lock through the save so an in-flight router
-            # build cannot write the deleted source's excerpts back.
-            with self.video_router_lock:
-                self.engine.library.remove_video(video_id)
-                self.engine.library.save()
-            self._mark_video_router_stale()
-            self._delete_ask_history(video_id)
-
-    @staticmethod
-    def _normalize_local_video_path(video_path: str) -> Path:
-        raw = str(video_path or "").strip()
-        if not raw:
-            raise ValueError("video_path is required")
-        parsed = urlparse(raw)
-        if parsed.scheme in {"http", "https"}:
-            raise ValueError(
-                "Local video OCR accepts local files only; do not provide public video URLs."
-            )
-        path = Path(raw).expanduser()
-        if not path.is_absolute():
-            path = _shared.ROOT_DIR / path
-        path = path.resolve()
-        if not path.exists():
-            raise ValueError(f"video_path does not exist: {path}")
-        if not path.is_file():
-            raise ValueError(f"video_path must be a file: {path}")
-        if path.suffix.lower() not in LOCAL_VIDEO_EXTENSIONS:
-            extensions = ", ".join(sorted(LOCAL_VIDEO_EXTENSIONS))
-            raise ValueError(f"video_path must be a supported video file: {extensions}")
-        return path
-
-    def _local_ocr_data_dir(self) -> Path:
-        return _shared.ROOT_DIR / "data"
-
-    def start_local_video_ocr_job(
-        self,
-        *,
-        video_id: str,
-        video_path: str,
-        interval_sec: int = 10,
-    ) -> dict:
-        scoped_video_id = validate_local_video_id(video_id)
-        scoped_path = self._normalize_local_video_path(video_path)
-        interval = max(1, int(interval_sec or 10))
-        job_id = f"ocr_{uuid.uuid4()}"
-        job = LocalVideoOCRJob(
-            job_id=job_id,
-            video_id=scoped_video_id,
-            video_path=str(scoped_path),
-            interval_sec=interval,
-            status="queued",
-            step="queued",
-            frame_count=0,
-            ocr_count=0,
-            vector_count=0,
-            error_code=None,
-            error_message=None,
-            created_at=now_iso(),
-            updated_at=now_iso(),
-        )
-        self._store_ocr_job(job)
-        self._append_ingest_log(
-            level="info",
-            event="local_ocr.job.created",
-            message="local video OCR job created",
-            job_id=job_id,
-            video_id=scoped_video_id,
-            interval_sec=interval,
-        )
-
-        thread = threading.Thread(
-            target=self._run_local_video_ocr_job,
-            args=(job_id,),
-            daemon=True,
-        )
-        thread.start()
-        return {"job": asdict(job)}
-
-    def _run_local_video_ocr_job(self, job_id: str) -> None:
-        job = self.get_ocr_job(job_id)
-        if not job:
-            return
-        data_dir = self._local_ocr_data_dir()
-        started_at = time.time()
-        try:
-            self._update_ocr_job(job_id, status="running", step="extract_frames")
-            frames = extract_frames(
-                video_path=job.video_path,
-                video_id=job.video_id,
-                interval_sec=job.interval_sec,
-                data_dir=data_dir,
-            )
-            self._update_ocr_job(
-                job_id,
-                frame_count=len(frames),
-                step="run_ocr",
-            )
-
-            ocr_rows = run_ocr(
-                frames_path=frames_metadata_path(data_dir, job.video_id),
-                output_path=ocr_output_path(data_dir, job.video_id),
-            )
-            self._update_ocr_job(
-                job_id,
-                ocr_count=len(ocr_rows),
-                step="embed_ocr",
-            )
-
-            records = embed_ocr(
-                video_id=job.video_id,
-                ocr_path=ocr_output_path(data_dir, job.video_id),
-                index_path=ocr_index_path(data_dir, job.video_id),
-                metadata_path=ocr_index_metadata_path(data_dir, job.video_id),
-                processor=self.engine.library.processor,
-            )
-            completed_at = now_iso()
-            self._update_ocr_job(
-                job_id,
-                status="completed",
-                step="completed",
-                vector_count=len(records),
-                completed_at=completed_at,
-            )
-            self._append_ingest_log(
-                level="info",
-                event="local_ocr.job.completed",
-                message="local video OCR job completed",
-                job_id=job_id,
-                video_id=job.video_id,
-                frame_count=len(frames),
-                ocr_count=len(ocr_rows),
-                vector_count=len(records),
-                duration_ms=int((time.time() - started_at) * 1000),
-            )
-        except Exception as exc:
-            self._update_ocr_job(
-                job_id,
-                status="failed",
-                step="failed",
-                error_code="LOCAL_VIDEO_OCR_FAILED",
-                error_message=str(exc)[:500],
-                completed_at=now_iso(),
-            )
-            self._append_ingest_log(
-                level="error",
-                event="local_ocr.job.failed",
-                message="local video OCR job failed",
-                job_id=job_id,
-                video_id=job.video_id,
-                error_code="LOCAL_VIDEO_OCR_FAILED",
-                error_message=str(exc)[:500],
-                duration_ms=int((time.time() - started_at) * 1000),
-            )
-
-    def local_video_ocr_summary(self, video_id: str) -> dict:
-        scoped_video_id = validate_local_video_id(video_id)
-        data_dir = self._local_ocr_data_dir()
-
-        def _count_jsonl(path: Path) -> int:
-            if not path.exists():
-                return 0
-            return sum(1 for line in path.read_text(encoding="utf-8").splitlines() if line.strip())
-
-        frame_meta = frames_metadata_path(data_dir, scoped_video_id)
-        ocr_meta = ocr_output_path(data_dir, scoped_video_id)
-        index_meta = ocr_index_metadata_path(data_dir, scoped_video_id)
-        index_file = ocr_index_path(data_dir, scoped_video_id)
-        return {
-            "video_id": scoped_video_id,
-            "frames_metadata_path": str(frame_meta),
-            "ocr_metadata_path": str(ocr_meta),
-            "ocr_index_path": str(index_file),
-            "ocr_index_metadata_path": str(index_meta),
-            "frame_count": _count_jsonl(frame_meta),
-            "ocr_count": _count_jsonl(ocr_meta),
-            "vector_count": _count_jsonl(index_meta),
-            "index_exists": index_file.exists(),
-        }
-
-    def search_multimodal(
-        self,
-        *,
-        query: str,
-        k: int = 5,
-        language: Optional[str] = None,
-        retrieval_mode: str = "hybrid",
-        retrieval_profile: Optional[str] = None,
-        video_id: Optional[str] = None,
-        source_mode: str = "both",
-    ) -> dict:
-        scoped_source = str(source_mode or "both").strip().lower()
-        if scoped_source not in {"both", "transcript", "ocr"}:
-            raise ValueError("source_mode must be one of: both, transcript, ocr")
-
-        top_k = max(1, min(int(k), 12))
-        candidate_k = max(30, top_k * 8)
-        transcript_results: List[dict] = []
-        ocr_results: List[dict] = []
-        retrieval_details = {}
-
-        if scoped_source in {"both", "transcript"}:
-            try:
-                retrieval = self.retrieve(
-                    query,
-                    k=candidate_k,
-                    language=language,
-                    retrieval_mode=retrieval_mode,
-                    retrieval_profile=retrieval_profile,
-                    video_id=video_id,
-                )
-                transcript_results = retrieval["results"]
-                retrieval_details = retrieval["details"]
-            except KeyError:
-                if scoped_source == "transcript":
-                    raise
-                transcript_results = []
-
-        if scoped_source in {"both", "ocr"}:
-            retriever = OCREvidenceRetriever(
-                data_dir=self._local_ocr_data_dir(),
-                processor=self.engine.library.processor,
-            )
-            ocr_results = retriever.search(
-                query,
-                video_id=video_id,
-                top_k=candidate_k,
-                language=language,
-            )
-
-        evidence = merge_evidence(
-            transcript_results=transcript_results,
-            ocr_results=ocr_results,
-            top_k=top_k,
-        )
-        return {
-            "query": query,
-            "k": top_k,
-            "source_mode": scoped_source,
-            "retrieval_mode": retrieval_mode,
-            "video_id_filter": video_id,
-            "result_count": len(evidence),
-            "results": evidence,
-            "evidence": evidence,
-            "details": {
-                "transcript_candidates": len(transcript_results),
-                "ocr_candidates": len(ocr_results),
-                "transcript_retrieval": retrieval_details,
-            },
-        }
-
     # The fallback for partially initialized hosts is relative to this file.
     def _ensure_ask_history_state(self) -> None:
         if not hasattr(self, "ask_history_lock"):
@@ -951,82 +462,6 @@ class LocalRAGService(
             if path and path.exists():
                 return path
         return None
-
-    def _append_ingest_log(
-        self, *, level: str, event: str, message: str, **context
-    ) -> None:
-        record = {
-            "ts": now_iso(),
-            "level": str(level or "info").lower(),
-            "event": event,
-            "message": message,
-            **context,
-        }
-        self.ingest_log_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.log_lock:
-            with self.ingest_log_path.open("a", encoding="utf-8") as fh:
-                fh.write(json.dumps(record, ensure_ascii=False))
-                fh.write("\n")
-
-    def _existing_log_paths(self) -> List[Path]:
-        paths: List[Path] = []
-        seen = set()
-        for candidate in (self.ingest_log_path, self.legacy_ingest_log_path):
-            if candidate and candidate.exists():
-                key = str(candidate.resolve())
-                if key in seen:
-                    continue
-                seen.add(key)
-                paths.append(candidate)
-        return paths
-
-    def list_ingest_logs(
-        self,
-        *,
-        limit: int = 200,
-        level: Optional[str] = None,
-        job_id: Optional[str] = None,
-        video_id: Optional[str] = None,
-        since: Optional[str] = None,
-    ) -> List[dict]:
-        safe_limit = max(1, min(int(limit), 5000))
-        scoped_level = str(level or "").strip().lower()
-        scoped_job = str(job_id or "").strip()
-        scoped_video = str(video_id or "").strip()
-        scoped_since = str(since or "").strip()
-
-        log_paths = self._existing_log_paths()
-        if not log_paths:
-            return []
-
-        rows: List[dict] = []
-        with self.log_lock:
-            for log_path in log_paths:
-                for line in log_path.read_text(encoding="utf-8").splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        row = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-
-                    if (
-                        scoped_level
-                        and str(row.get("level") or "").lower() != scoped_level
-                    ):
-                        continue
-                    if scoped_job and str(row.get("job_id") or "") != scoped_job:
-                        continue
-                    if scoped_video and str(row.get("video_id") or "") != scoped_video:
-                        continue
-                    if scoped_since and str(row.get("ts") or "") < scoped_since:
-                        continue
-
-                    rows.append(row)
-
-        rows.sort(key=lambda row: str(row.get("ts") or ""), reverse=True)
-        return rows[:safe_limit]
 
     # ------------------------------------------------------------------
     # Evidence curation artifacts (read-only)
@@ -1216,62 +651,6 @@ class LocalRAGService(
         rows.sort(key=lambda row: str(row.get("created_at") or ""), reverse=True)
         return rows[:safe_limit]
 
-    @staticmethod
-    def _evidence_fingerprint(rows: List[dict]) -> str:
-        """Hash the chunks an evidence decision was made on: identity, text, times.
-
-        A chunk can keep its identity while its text or scores change (an
-        agentic context read widens it, a new search rescored it), so a decision
-        is only reused for identical content and assessment inputs.
-        """
-        parts = sorted(
-            json.dumps(
-                [
-                    LocalRAGService._chunk_identity(row),
-                    str(row.get("text") or ""),
-                    row.get("start"),
-                    row.get("end"),
-                    # A missing score and an explicit null score are scored
-                    # differently, so key presence is part of the fingerprint.
-                    *(
-                        [key in row, row.get(key)]
-                        for key in ("language", "dense_score", "lexical_score")
-                    ),
-                    # The scope's own rank and score, which the decision used,
-                    # not the merge's rewritten display values.
-                    row.get("scope_rank") or row.get("rank"),
-                    ["scope_score" in row or "score" in row,
-                     row.get("scope_score", row.get("score"))],
-                ],
-                ensure_ascii=False,
-                default=str,
-            )
-            for row in rows
-        )
-        return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
-
-    @staticmethod
-    def _normalize_reranker_mode(value: Optional[str]) -> str:
-        scoped = str(value or "").strip().lower()
-        if not scoped:
-            return LocalRAGService._default_reranker_mode()
-        if scoped in {"1", "true", "yes", "on"}:
-            return "cross_encoder"
-        if scoped in {"0", "false", "no", "off"}:
-            return "none"
-        if scoped in RERANKER_MODES:
-            return scoped
-        raise ValueError(
-            f"reranker must be one of: {', '.join(sorted(RERANKER_MODES))}"
-        )
-
-    @staticmethod
-    def _default_hybrid_profile() -> str:
-        configured = os.getenv(HYBRID_PROFILE_ENV, HYBRID_BASELINE_PROFILE)
-        return LocalRAGService._normalize_hybrid_profile(
-            configured, fallback=HYBRID_BASELINE_PROFILE
-        )
-
     def _resolve_llm_model(self, provider: str, model: Optional[str]) -> str:
         scoped_provider = str(provider or DEFAULT_ASK_PROVIDER).strip().lower()
         if scoped_provider in CLI_MODELS:
@@ -1458,253 +837,6 @@ class LocalRAGService(
             window=payload.get("window"), source_ids=payload.get("source_ids"),
             language=language, provider=provider, model=self._resolve_llm_model(provider, model),
         )
-
-    def rechunk_from_transcript(self, source_id: str):
-        """Reindex stored source evidence without acquiring a new transcript."""
-        with self.library_write_lock:
-            source_id = self.engine.library.rechunk_from_transcript(source_id)
-            self._mark_video_router_stale()
-        return source_id
-
-    def ingest(
-        self, *, url: str, mode: str, language: str, force: bool,
-        stop_on_throttle=False, prepare_record=None,
-    ):
-        started_at = time.time()
-        mode = (mode or "single").strip().lower()
-        language = normalize_language(language)
-
-        if mode not in {"single", "playlist"}:
-            raise ValueError("mode must be single or playlist")
-
-        targets: List[str]
-        if mode == "playlist":
-            targets = expand_playlist_ids(url)
-        else:
-            source_id = (url or "").strip()
-            existing = self.engine.library.videos.get(source_id)
-            video_id = (
-                source_id
-                if existing and not is_youtube(existing.get("source"))
-                else extract_video_id(url)
-            )
-            if not video_id:
-                raise ValueError("Invalid YouTube URL or video ID")
-            targets = [video_id]
-
-        self._append_ingest_log(
-            level="info",
-            event="ingest.request",
-            message="ingest request accepted",
-            mode=mode,
-            language=language,
-            target_count=len(targets),
-            force=bool(force),
-        )
-
-        created = []
-        skipped = []
-
-        for idx, video_id in enumerate(targets):
-            with self.library_write_lock:
-                video_exists = video_id in self.engine.library.videos
-                source = self._library_source(video_id)
-                youtube = is_youtube(source)
-                job_language = (
-                    language if youtube else self.engine.library.videos[video_id]["language"]
-                )
-                video_is_stale = (
-                    video_exists and self.engine.library.video_chunking_is_stale(video_id)
-                )
-            if (not force) and video_exists and (not video_is_stale):
-                skipped.append(
-                    {
-                        "video_id": video_id,
-                        "reason": "already_indexed",
-                    }
-                )
-                self._append_ingest_log(
-                    level="info",
-                    event="job.skipped",
-                    message="video already indexed; skipped",
-                    video_id=video_id,
-                    mode=mode,
-                    language=job_language,
-                )
-                continue
-            if (not force) and video_is_stale:
-                self._append_ingest_log(
-                    level="info",
-                    event="job.reingest.stale_chunking",
-                    message=(
-                        "video uses stale chunking; re-ingesting"
-                        if youtube
-                        else "source uses stale chunking; rebuilding from stored transcript"
-                    ),
-                    video_id=video_id,
-                    mode=mode,
-                    language=job_language,
-                )
-
-            job_id = f"job_{uuid.uuid4()}"
-            job_started = time.time()
-            job = IngestJob(
-                job_id=job_id,
-                video_id=video_id,
-                url=canonical_url(source),
-                language=job_language,
-                mode=mode,
-                status="running",
-                attempts=1,
-                error_code=None,
-                error_message=None,
-                created_at=now_iso(),
-                updated_at=now_iso(),
-            )
-            self._store_job(job)
-            self._append_ingest_log(
-                level="info",
-                event="job.created",
-                message="ingestion job created",
-                job_id=job_id,
-                video_id=video_id,
-                mode=mode,
-                language=job_language,
-                attempts=1,
-                status="running",
-            )
-
-            try:
-                with self.library_write_lock:
-                    if youtube:
-                        options = {"stop_on_throttle": True} if stop_on_throttle else {}
-                        if prepare_record is not None:
-                            options["prepare_record"] = prepare_record
-                        self.engine.library.add_video(video_id, language=language, **options)
-                        try:
-                            self.engine.library.backfill_source_metadata(
-                                [video_id],
-                                persist=False,
-                            )
-                        except Exception as metadata_exc:
-                            self._append_ingest_log(
-                                level="warning",
-                                event="video.metadata.backfill.failed",
-                                message="YouTube source metadata backfill failed",
-                                job_id=job_id,
-                                video_id=video_id,
-                                error_message=str(metadata_exc)[:300],
-                            )
-                        self._hydrate_video_title(video_id)
-                        if hasattr(self.engine.library, "save"):
-                            try:
-                                self.engine.library.save()
-                            except Exception as save_exc:
-                                if prepare_record is not None:
-                                    raise
-                                self._append_ingest_log(
-                                    level="warning",
-                                    event="library.save.failed",
-                                    message="library save failed after ingestion",
-                                    job_id=job_id,
-                                    video_id=video_id,
-                                    mode=mode,
-                                    language=language,
-                                    error_message=str(save_exc)[:300],
-                                )
-                        self._mark_video_router_stale()
-                    else:
-                        self.rechunk_from_transcript(video_id)
-                self._update_job(job_id, status="completed")
-                self._append_ingest_log(
-                    level="info",
-                    event="job.completed",
-                    message="ingestion job completed",
-                    job_id=job_id,
-                    video_id=video_id,
-                    mode=mode,
-                    language=job_language,
-                    attempts=1,
-                    status="completed",
-                    duration_ms=int((time.time() - job_started) * 1000),
-                )
-                created.append(
-                    {
-                        "job_id": job_id,
-                        "video_id": video_id,
-                        "language": job_language,
-                        "status": "completed",
-                        "title": self.engine.library.videos.get(video_id, {}).get(
-                            "title", f"Video {video_id}"
-                        ),
-                    }
-                )
-            except SubscriptionSourceSkipped as exc:
-                self._update_job(job_id, status="skipped", step="skipped", progress=1.0,
-                                 error_code=str(exc))
-                raise
-            except Exception as exc:
-                self._update_job(
-                    job_id,
-                    status="failed",
-                    error_code="INGESTION_FAILED",
-                    error_message=str(exc)[:500],
-                )
-                self._append_ingest_log(
-                    level="error",
-                    event="job.failed",
-                    message="ingestion job failed",
-                    job_id=job_id,
-                    video_id=video_id,
-                    mode=mode,
-                    language=job_language,
-                    attempts=1,
-                    status="failed",
-                    error_code="INGESTION_FAILED",
-                    error_message=str(exc)[:500],
-                    duration_ms=int((time.time() - job_started) * 1000),
-                )
-                created.append(
-                    {
-                        "job_id": job_id,
-                        "video_id": video_id,
-                        "language": job_language,
-                        "status": "failed",
-                        "error": str(exc)[:200],
-                    }
-                )
-                if stop_on_throttle and isinstance(exc, TranscriptRequestPaused):
-                    raise
-
-            # Gentle pacing helps avoid YouTube 429 throttling on playlist ingestion.
-            if mode == "playlist" and idx < len(targets) - 1:
-                self._append_ingest_log(
-                    level="debug",
-                    event="playlist.pacing",
-                    message="playlist pacing delay before next video",
-                    video_id=video_id,
-                    delay_ms=int(YOUTUBE_INGEST_PAUSE_SECONDS * 1000),
-                )
-                time.sleep(YOUTUBE_INGEST_PAUSE_SECONDS)
-
-        response = {
-            "mode": mode,
-            "queued_count": len(created),
-            "skipped_count": len(skipped),
-            "jobs": created,
-            "skipped": skipped,
-        }
-        self._append_ingest_log(
-            level="info",
-            event="ingest.complete",
-            message="ingest request finished",
-            mode=mode,
-            language=language,
-            queued_count=len(created),
-            skipped_count=len(skipped),
-            duration_ms=int((time.time() - started_at) * 1000),
-        )
-        return response
 
 
 SERVICE = (

@@ -4,6 +4,7 @@ import importlib
 import json
 import os
 import sys
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2298,6 +2299,7 @@ def test_whole_question_support_beats_partial_support_on_a_tie():
 
 def test_source_backgrounds_are_cached_per_source_until_the_router_goes_stale():
     service = local_api.LocalRAGService.__new__(local_api.LocalRAGService)
+    service.video_router_lock = threading.Lock()
     videos = {"a": {"chunks": [1, 2]}, "b": {"chunks": [1]}}
     service.engine = SimpleNamespace(library=SimpleNamespace(videos=videos))
     routed_scopes = []

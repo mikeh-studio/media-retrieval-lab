@@ -11,6 +11,7 @@ import faiss
 import numpy as np
 import pytest
 
+from local_preview.services import ocr
 from pipelines.embed_ocr import build_ocr_embedding_records, embed_ocr
 from pipelines.extract_frames import build_frame_record, planned_timestamps
 from pipelines.run_ocr import _coerce_ocr_output, build_ocr_record
@@ -295,17 +296,17 @@ def test_local_api_starts_local_video_ocr_job(monkeypatch, tmp_path):
     video_path.write_bytes(b"not a real video because pipeline calls are mocked")
 
     monkeypatch.setattr(
-        local_api,
+        ocr,
         "extract_frames",
         lambda **kwargs: [{"frame_id": "frame_000000"}, {"frame_id": "frame_000010"}],
     )
     monkeypatch.setattr(
-        local_api,
+        ocr,
         "run_ocr",
         lambda **kwargs: [{"ocr_text": "Inflation expectations"}],
     )
     monkeypatch.setattr(
-        local_api,
+        ocr,
         "embed_ocr",
         lambda **kwargs: [{"id": "demo_001:frame_000000:ocr"}],
     )
@@ -372,7 +373,7 @@ def test_local_api_multimodal_search_merges_transcript_and_ocr(monkeypatch, tmp_
                 }
             ]
 
-    monkeypatch.setattr(local_api, "OCREvidenceRetriever", FakeRetriever)
+    monkeypatch.setattr(ocr, "OCREvidenceRetriever", FakeRetriever)
 
     result = service.search_multimodal(
         query="inflation",
