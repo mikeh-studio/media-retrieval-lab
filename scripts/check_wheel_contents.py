@@ -9,6 +9,24 @@ from zipfile import ZipFile
 from setuptools.config.pyprojecttoml import read_configuration
 
 
+# Files the installed app cannot run without. They are required even if the
+# packaging config stops shipping them, so a config regression cannot shrink
+# the expected set and pass with a broken wheel.
+RUNTIME_ANCHORS = frozenset({
+    "browser_boundary.py",
+    "local_preview/cli.py",
+    "local_preview/local_api.py",
+    "local_preview/web/index.html",
+    "local_preview/web/lab-nav.js",
+    "local_preview/schemas/label_multi_source_qa.schema.json",
+    "evals/real_runner.py",
+    "evals/experiments.py",
+    "evals/summary/runner.py",
+    "evals/stt/runner.py",
+    "evals/digest/runner.py",
+})
+
+
 def expected_files(repo):
     """Expand setuptools discovery, then match source paths against the Git index."""
     config = read_configuration(repo / "pyproject.toml")["tool"]["setuptools"]
@@ -32,9 +50,9 @@ def expected_files(repo):
     return set(tracked.decode().rstrip("\0").split("\0"))
 
 
-def check_wheel(path, repo):
+def check_wheel(path, repo, anchors=RUNTIME_ANCHORS):
     """Reject missing runtime files and private data or reports at any depth."""
-    required = expected_files(repo)
+    required = expected_files(repo) | set(anchors)
     with ZipFile(path) as wheel:
         names = set(wheel.namelist())
     missing = required - names

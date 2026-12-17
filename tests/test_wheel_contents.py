@@ -54,17 +54,36 @@ def write_wheel(path, files):
             wheel.writestr(name, "")
 
 
+ANCHORS = {"boundary.py", "app/web/index.html"}
+
+
 def test_check_wheel(repo, tmp_path):
     path = tmp_path / "test.whl"
     write_wheel(path, SHIPPED)
-    checker.check_wheel(path, repo)
+    checker.check_wheel(path, repo, anchors=ANCHORS)
+
+
+def test_anchors_survive_config_that_drops_ui(repo, tmp_path):
+    pyproject = repo / "pyproject.toml"
+    pyproject.write_text(pyproject.read_text().replace('"web/**/*", ', ""))
+    path = tmp_path / "test.whl"
+    write_wheel(path, SHIPPED - {"app/web/index.html", "app/web/assets/bundle.js"})
+    with pytest.raises(ValueError) as exc:
+        checker.check_wheel(path, repo, anchors=ANCHORS)
+    assert "app/web/index.html" in str(exc.value)
+
+
+def test_default_anchors_are_tracked():
+    root = checker.Path(__file__).resolve().parents[1]
+    tracked = set(subprocess.check_output(["git", "ls-files"], cwd=root, text=True).split())
+    assert checker.RUNTIME_ANCHORS <= tracked
 
 
 def test_lists_every_missing_file(repo, tmp_path):
     path = tmp_path / "test.whl"
     write_wheel(path, {"app/cli.py"})
     with pytest.raises(ValueError) as exc:
-        checker.check_wheel(path, repo)
+        checker.check_wheel(path, repo, anchors=ANCHORS)
     for name in SHIPPED - {"app/cli.py"}:
         assert name in str(exc.value)
 
@@ -76,5 +95,5 @@ def test_rejects_private_files(repo, tmp_path, forbidden):
     path = tmp_path / "test.whl"
     write_wheel(path, SHIPPED | {forbidden})
     with pytest.raises(ValueError) as exc:
-        checker.check_wheel(path, repo)
+        checker.check_wheel(path, repo, anchors=ANCHORS)
     assert forbidden in str(exc.value)
