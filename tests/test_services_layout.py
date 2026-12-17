@@ -217,20 +217,14 @@ assert LocalRAGService._normalize_reranker_mode(None) == "patched"
 def test_services_layout(monkeypatch):
     monkeypatch.setenv("YT_RAG_SKIP_GLOBAL_SERVICE", "1")
     # Other tests may already have loaded the API in the pytest process.
-    check_imports = """
-import sys
-import local_preview.services.ask
-import local_preview.services.digest
-import local_preview.services.evidence
-import local_preview.services.feedback
-import local_preview.services.ingest
-import local_preview.services.ocr
-import local_preview.services.search
-import local_preview.services.study
-import local_preview.services.summaries
-assert "local_preview.local_api" not in sys.modules
-assert "local_api" not in sys.modules
-"""
+    modules = sorted(path.stem for path in (ROOT / "local_preview" / "services").glob("*.py")
+                     if path.stem != "__init__")
+    check_imports = "import sys\n" + "".join(
+        f"import local_preview.services.{name}\n" for name in modules
+    ) + (
+        'assert "local_preview.local_api" not in sys.modules\n'
+        'assert "local_api" not in sys.modules\n'
+    )
     subprocess.run([sys.executable, "-c", check_imports], check=True, cwd=ROOT)
 
     from local_preview.local_api import LocalRAGService
@@ -245,17 +239,18 @@ assert "local_api" not in sys.modules
     from local_preview.services.summaries import SummaryServiceMixin
 
     initialized = _self_attributes(LocalRAGService.__init__, ast.Store)
-    for mixin in (
-        StudyServiceMixin,
-        SummaryServiceMixin,
-        SearchServiceMixin,
-        FeedbackServiceMixin,
-        IngestServiceMixin,
-        OcrServiceMixin,
-        AskServiceMixin,
-        EvidenceCurationServiceMixin,
+    # Derive the mixins from the assembled class so a new domain cannot skip these checks.
+    mixins = [cls for cls in LocalRAGService.__mro__
+              if cls.__module__.startswith("local_preview.services.")]
+    service_modules = {path.stem for path in (ROOT / "local_preview" / "services").glob("*.py")
+                       if not path.stem.startswith("_")}
+    assert {cls.__module__.rsplit(".", 1)[1] for cls in mixins} == service_modules
+    assert set(mixins) >= {
+        StudyServiceMixin, SummaryServiceMixin, SearchServiceMixin, FeedbackServiceMixin,
+        IngestServiceMixin, OcrServiceMixin, AskServiceMixin, EvidenceCurationServiceMixin,
         DigestServiceMixin,
-    ):
+    }
+    for mixin in mixins:
         assert issubclass(LocalRAGService, mixin)
         assert "__init__" not in vars(mixin)
         assert isinstance(mixin.REQUIRES_HOST, tuple)
