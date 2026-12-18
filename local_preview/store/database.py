@@ -278,9 +278,10 @@ class Database:
             self._migrations = migrations
 
     @contextmanager
-    def transaction(self) -> Iterator[sqlite3.Connection]:
+    def transaction(self, *, wait: bool = True) -> Iterator[sqlite3.Connection]:
         """Own the outer transaction and write lock, allowing nested SQL savepoints.
 
+        Use wait=False for best-effort writes that can defer on contention.
         Let sqlite3 errors propagate out of the transaction instead of catching them
         and continuing. If SQLite rolls back after OR ROLLBACK, RAISE(ROLLBACK),
         or an I/O error, executemany() can write the remaining rows from a generator
@@ -294,6 +295,8 @@ class Database:
             # Authorization happens at prepare time. Reusing a prepared statement
             # after SQLite rolls back could otherwise write in autocommit mode.
             with self._connect(cached_statements=0) as conn, conn:
+                if not wait:
+                    conn.execute("PRAGMA busy_timeout = 0")
                 conn.execute("BEGIN IMMEDIATE")
                 _check_current(conn, migrations)
                 with _guard_transaction(conn):

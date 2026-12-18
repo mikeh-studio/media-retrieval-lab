@@ -549,3 +549,231 @@ def test_probe_does_not_unlink_replacement(paths):
         path.unlink()
         path.touch()
     assert path.exists()
+
+
+@contextmanager
+def _write_lock(paths):
+    import sqlite3
+    from contextlib import closing
+
+    # An independent writer, outside Database's per-thread transaction guard.
+    with closing(sqlite3.connect(paths.database_file)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        yield writer
+
+
+def _running_store(paths, job, *, kind="test"):
+    store = SqliteJobStore(
+        Database(paths.database_file, busy_timeout_ms=20),
+        kind=kind, job_type=type(job), owner=JobOwner(paths.job_owners_dir),
+    )
+    store.put(job)
+    return store
+
+
+def test_list_retries_parked_completion(paths, caplog):
+    store = _running_store(paths, Job("slow", status="running"))
+    with _write_lock(paths) as writer:
+        job_store.record_job_result(store.update, "slow", status="completed")
+        failures = [str(record.exc_info[1]) for record in caplog.records if record.exc_info]
+        assert failures == ["database is locked"] * 2
+        assert writer.execute("SELECT status FROM jobs").fetchone() == ("running",)
+        assert store.list()[0].status == "running"  # A failed flush keeps the result.
+    assert store.list()[0].status == "completed"
+
+
+def test_podcast_outcome_retries_parked_completion(paths):
+    from local_preview.subscription_ingest import podcast_job_outcome
+    from multilingual.source_model import make_rss_source_id
+
+    job = _real_jobs()["ingest"]
+    store = _running_store(paths, job, kind="ingest")
+    feed = "https://example.org/feed"
+    source_id = make_rss_source_id(feed, "episode")
+
+    def update(job_id, **changes):
+        store.update(job_id, **changes)
+
+    with _write_lock(paths):
+        job_store.record_job_result(
+            update, job.job_id, status="completed", audio_duration_seconds=42,
+        )
+    outcome = podcast_job_outcome(
+        {"url": feed, "min_duration_s": 0}, {"external_id": "episode", "published_at": None},
+        job.job_id, library=Mock(videos={source_id: {"source": {}}}),
+        write_lock=threading.Lock(), get_job=store.get,
+    )
+    assert outcome == {
+        "status": "ingested", "source_id": source_id, "duration_seconds": 42, "reason": None,
+    }
+
+
+def test_other_kind_recovery_flushes_latest_result(paths):
+    job = _real_jobs()["ingest"]
+    store = _running_store(paths, job, kind="ingest")
+    with _write_lock(paths):
+        job_store.record_job_result(store.update, job.job_id, status="failed", error_code="OLD")
+        job_store.record_job_result(store.update, job.job_id, status="completed", progress=1.0)
+    assert _sqlite_store(paths, kind="other").list() == []
+    # Inspect directly so another store operation cannot mask a missed flush.
+    with Database(paths.database_file).read() as conn:
+        status, payload = conn.execute("SELECT status, payload FROM jobs").fetchone()
+    assert status == "completed"
+    assert json.loads(payload)["progress"] == 1.0
+    assert json.loads(payload)["error_code"] is None
+
+
+def test_owner_retries_while_sweep_holds_lock(paths, monkeypatch):
+    import fcntl
+
+    owner = JobOwner(paths.job_owners_dir)
+    path = paths.job_owners_dir / f"{owner.id}.lock"
+    path.parent.mkdir(parents=True)
+    path.touch()
+    blocked = threading.Event()
+    flock = fcntl.flock
+
+    def signal_contention(fd, operation):
+        try:
+            flock(fd, operation)
+        except BlockingIOError:
+            blocked.set()
+            raise
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with owner.check_dead(owner.id) as acquired:
+            assert acquired
+            monkeypatch.setattr(fcntl, "flock", signal_contention)
+            future = pool.submit(owner.hold)
+            assert blocked.wait(5)
+        # The sweep unlinked the file before dropping the lock.
+        future.result(timeout=5)
+    with path.open("r+") as probe, pytest.raises(BlockingIOError):
+        flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_memory_jobs_without_posix_locks(tmp_path):
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    code = """
+import os, sys, tempfile
+from pathlib import Path
+sys.modules["fcntl"] = None
+if hasattr(os, "register_at_fork"):
+    del os.register_at_fork
+from local_preview.job_store import InMemoryJobStore, SqliteJobStore
+from local_preview.eval_generator import EvalGeneratorJob, EvalGeneratorService
+from local_preview.store import Database, StoreError
+from local_preview.store.owners import JobOwner
+
+root = Path(sys.argv[1])
+service = EvalGeneratorService(root_dir=root, runtime_dir=root, video_getter=lambda _: None)
+assert isinstance(service.job_store, InMemoryJobStore)
+job = EvalGeneratorJob("one", [], "queued", "queued", None, None, None, "now", "now")
+service.job_store.put(job)
+service.job_store.update("one", status="completed")
+assert service.get_job("one")["status"] == "completed"
+store = SqliteJobStore(Database(root / "db"), kind="eval", job_type=type(job),
+                       owner=JobOwner(root / "owners"))
+try:
+    store.put(job)
+except StoreError as exc:
+    assert "job ownership needs POSIX file locks" in str(exc)
+else:
+    raise AssertionError("ownership needs a lock")
+"""
+    subprocess.run(
+        [sys.executable, "-c", code, str(tmp_path)], cwd=Path(__file__).resolve().parents[1],
+        check=True,
+    )
+
+
+def _corrupt_eval_claim(paths, *, status="running", dead=False):
+    store = _sqlite_store(paths, kind="eval_generator", job_type=type(_eval_job("old")))
+    store.claim_active(lambda: _eval_job("old"), is_active=_is_active)
+    with Database(paths.database_file).transaction() as conn:
+        conn.execute("UPDATE jobs SET payload = '{', status = ?", (status,))
+        if dead:
+            conn.execute("UPDATE jobs SET owner = ?", (str(uuid.uuid4()),))
+    return store  # Already warm, so claim_active must resolve the claim itself.
+
+
+def test_terminal_corrupt_claim_is_replaced(paths):
+    store = _corrupt_eval_claim(paths, status="completed")
+    new = store.claim_active(lambda: _eval_job("new"), is_active=_is_active)
+    assert store.get("new") == new
+    with Database(paths.database_file).read() as conn:
+        assert conn.execute("SELECT status FROM jobs WHERE job_id = 'old'").fetchone() == ("completed",)
+        assert conn.execute("SELECT job_id FROM job_claims").fetchall() == [("new",)]
+
+
+def test_dead_corrupt_claim_is_recovered(paths, caplog):
+    store = _corrupt_eval_claim(paths, dead=True)
+    new = store.claim_active(lambda: _eval_job("new"), is_active=_is_active)
+    assert store.get("new") == new
+    assert "old" in caplog.text
+    with Database(paths.database_file).read() as conn:
+        assert conn.execute("SELECT status, payload FROM jobs WHERE job_id = 'old'").fetchone() == (
+            "failed", "{",
+        )
+        assert conn.execute("SELECT job_id FROM job_claims").fetchall() == [("new",)]
+
+
+def test_live_corrupt_claim_keeps_generator_busy(paths, caplog):
+    from local_preview.eval_generator import EvalGeneratorError, EvalGeneratorService
+
+    store = _corrupt_eval_claim(paths)
+    service = EvalGeneratorService(
+        root_dir=paths.data_dir, runtime_dir=paths.runtime_dir,
+        video_getter=lambda _: {"chunks": ["text"]}, job_store=store,
+    )
+    service.capabilities = Mock(return_value={"available": True, "authenticated": True})
+    with pytest.raises(EvalGeneratorError) as error:
+        service.start_job(["video"])
+    assert (error.value.code, error.value.status) == ("GENERATOR_BUSY", 409)
+    assert isinstance(error.value.__cause__, JobBusyError)
+    assert "old" in caplog.text
+    with Database(paths.database_file).read() as conn:
+        assert conn.execute("SELECT job_id FROM job_claims").fetchall() == [("old",)]
+
+
+def test_owner_reports_persistent_contention(paths):
+    from time import monotonic
+    from local_preview.store import StoreError
+
+    owner = JobOwner(paths.job_owners_dir)
+    paths.job_owners_dir.mkdir(parents=True)
+    (paths.job_owners_dir / f"{owner.id}.lock").touch()
+    with owner.check_dead(owner.id) as acquired:
+        assert acquired
+        start = monotonic()
+        with pytest.raises(StoreError, match="Timed out.*owner"):
+            owner.hold()
+        assert 1.5 <= monotonic() - start < 5
+    owner.hold()
+
+
+def test_new_status_supersedes_parked_result(paths):
+    job = _real_jobs()["ingest"]
+    store = _running_store(paths, job, kind="ingest")
+    with _write_lock(paths):
+        job_store.record_job_result(store.update, job.job_id, status="failed", error_code="OLD")
+    completed = store.update(job.job_id, status="completed")
+    assert completed.error_code is None
+    assert store.list() == [completed]
+
+
+def test_parked_results_isolate_databases(paths, tmp_path):
+    other = RuntimePaths.for_data_dir(tmp_path / "other")
+    job = Job("same", status="running")
+    first = _running_store(paths, job)
+    second = _running_store(other, job)
+    with _write_lock(paths), _write_lock(other):
+        job_store.record_job_result(first.update, job.job_id, status="completed")
+        job_store.record_job_result(second.update, job.job_id, status="failed")
+    _sqlite_store(paths, kind="unrelated").list()
+    for location, status in [(paths, "completed"), (other, "failed")]:
+        with Database(location.database_file).read() as conn:
+            assert conn.execute("SELECT status FROM jobs").fetchone() == (status,)

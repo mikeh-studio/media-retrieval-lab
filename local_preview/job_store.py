@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sqlite3
 import threading
 from contextlib import contextmanager
-from dataclasses import asdict, fields, replace
+from contextvars import ContextVar
+from dataclasses import asdict, dataclass, fields, replace
 from datetime import datetime, timezone
+from pathlib import Path
 from time import monotonic
 from typing import Callable, Dict, List, Optional, Protocol, TypeVar
 
@@ -21,17 +24,51 @@ JOB_RETENTION_PER_KIND = 1000
 RECOVERY_INTERVAL_SECONDS = 30
 
 
+# The worker callback may wrap store.update(). Mark its last attempt so the
+# SQLite store can park just the changes, without retaining the service callback.
+_retrying_result: ContextVar[str | None] = ContextVar("retrying_result", default=None)
+_outbox_lock = threading.Lock()
+_outbox: dict[tuple[Path, str, str], tuple[SqliteJobStore, dict]] = {}
+
+
+def _reset_outbox() -> None:
+    # A child must never deliver its parent's results or inherit a locked mutex.
+    global _outbox_lock
+    _outbox_lock = threading.Lock()
+    _outbox.clear()
+    _retrying_result.set(None)
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_outbox)
+
+
+def _flush_outbox() -> None:
+    """Serialize replays and replacements, without waiting on busy databases."""
+    with _outbox_lock:
+        for key, (store, changes) in list(_outbox.items()):
+            try:
+                store._owner.hold()
+                store._update(key[2], changes, wait=False)
+            except Exception:
+                continue  # Keep this result for the next operation.
+            del _outbox[key]
+
+
 def record_job_result(update: Callable, job_id: str, *, status: str, **changes) -> None:
-    """Retry a terminal write once, outside the transaction and without rerunning work."""
+    """Try twice, then defer a failed SQLite result without rerunning the work."""
     for attempt in range(2):
+        token = _retrying_result.set(job_id if attempt else None)
         try:
             update(job_id, status=status, **changes)
             return
         except Exception:
             logger.warning(
                 "Could not record %s for job %s (%s)", status, job_id,
-                "retrying" if attempt == 0 else "giving up", exc_info=True,
+                "retrying" if attempt == 0 else "retry failed", exc_info=True,
             )
+        finally:
+            _retrying_result.reset(token)
 
 
 def _decode(job_id: str, payload: str) -> dict:
@@ -63,6 +100,16 @@ class _Job(Protocol):
 
 
 JobT = TypeVar("JobT", bound=_Job)
+
+
+@dataclass(frozen=True)
+class _ClaimSnapshot:
+    """Job metadata available even when the claimed payload is unreadable."""
+
+    job_id: str
+    status: str
+    created_at: str
+    updated_at: str
 
 
 class JobBusyError(Exception):
@@ -145,6 +192,7 @@ class SqliteJobStore(JobStore[JobT]):
         clock: Callable[[], str] = _utc_now_iso,
     ):
         self._database = database
+        self._database_path = database.path.resolve()
         self._kind = kind
         self._job_type = job_type
         self._fields = {field.name for field in fields(job_type) if field.init}
@@ -167,6 +215,7 @@ class SqliteJobStore(JobStore[JobT]):
 
     def _prepare(self, *, write: bool = False) -> None:
         """Recover on first use and periodically on reads, even when callers race."""
+        _flush_outbox()
         if write:
             self._owner.hold()
         with self._recovery_lock:
@@ -270,17 +319,39 @@ class SqliteJobStore(JobStore[JobT]):
                 )
             """, (kind, count - JOB_RETENTION_PER_KIND))
 
+    @contextmanager
+    def _writing(self, job_id: str, changes: dict | None = None):
+        # A new snapshot or status supersedes the entire parked result. Don't
+        # replay fields from it (e.g. a previous failure's error code) first.
+        key = (self._database_path, self._kind, job_id)
+        previous = None
+        if changes is None or "status" in changes:
+            with _outbox_lock:
+                previous = _outbox.pop(key, None)
+        try:
+            self._prepare(write=True)
+            yield
+        except Exception:
+            with _outbox_lock:
+                if changes is not None and _retrying_result.get() == job_id:
+                    _outbox[key] = (self, changes)
+                elif previous is not None:
+                    _outbox.setdefault(key, previous)
+            raise
+
     def put(self, job: JobT) -> JobT:
-        self._prepare(write=True)
-        with self._database.transaction() as conn:
+        with self._writing(job.job_id), self._database.transaction() as conn:
             self._put(conn, job)
             self._prune(conn, self._kind)
             return job
 
     def update(self, job_id: str, **changes) -> JobT:
         """Read and replace one snapshot without losing concurrent updates."""
-        self._prepare(write=True)
-        with self._database.transaction() as conn:
+        with self._writing(job_id, changes):
+            return self._update(job_id, changes)
+
+    def _update(self, job_id: str, changes: dict, *, wait: bool = True) -> JobT:
+        with self._database.transaction(wait=wait) as conn:
             current = self._get(conn, job_id)
             if current is None:
                 raise KeyError(job_id)
@@ -321,16 +392,24 @@ class SqliteJobStore(JobStore[JobT]):
         self._prepare(write=True)
         with self._recovery_transaction() as (conn, warnings):
             claim = conn.execute(
-                "SELECT jobs.job_id, jobs.owner, jobs.payload FROM job_claims "
+                "SELECT job_id, owner, status, created_at, updated_at FROM job_claims "
                 "JOIN jobs USING (kind, job_id) WHERE kind = ?", (self._kind,),
             ).fetchone()
             if claim:
-                job_id, owner, payload = claim
-                active = self._load(job_id, payload)
-                if is_active(active) and (
+                job_id, owner, status, created_at, updated_at = claim
+                # The upsert below replaces stale claims. Only a live job needs decoding.
+                if status in {"queued", "running"} and (
                     owner == self._owner.id or not self._recover_owner(conn, owner, warnings)
                 ):
-                    raise JobBusyError(active)
+                    try:
+                        active = self._get(conn, job_id)
+                    except ValueError as exc:
+                        warnings.append(f"Keeping active claim for job {job_id}: {exc}")
+                        raise JobBusyError(
+                            _ClaimSnapshot(job_id, status, created_at, updated_at)
+                        ) from exc
+                    if active is not None and is_active(active):
+                        raise JobBusyError(active)
             job = build_job()
             self._put(conn, job)
             conn.execute(

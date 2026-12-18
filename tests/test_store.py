@@ -436,6 +436,13 @@ def test_connection_settings_and_lifetime(db, operation):
         conn.execute("SELECT 1")
 
 
+def test_best_effort_transaction_does_not_change_default_timeout(db):
+    with db.transaction(wait=False) as conn:
+        assert conn.execute("PRAGMA busy_timeout").fetchone() == (0,)
+    with db.transaction() as conn:
+        assert conn.execute("PRAGMA busy_timeout").fetchone() == (5000,)
+
+
 def test_transaction_commits_and_rolls_back_on_base_exception(db):
     with db.transaction() as conn:
         conn.execute(INSERT)

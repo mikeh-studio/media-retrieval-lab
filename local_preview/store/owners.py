@@ -1,12 +1,14 @@
 """POSIX job liveness. Hold one lock per runtime directory until process exit."""
 
-import fcntl
 import os
 import threading
+import time
 import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterator
+
+from .database import StoreError
 
 
 _owner_id = str(uuid.uuid4())
@@ -24,7 +26,16 @@ def _after_fork() -> None:
     _owner_id = str(uuid.uuid4())
 
 
-os.register_at_fork(after_in_child=_after_fork)
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_after_fork)
+
+
+def _file_locks():
+    try:
+        import fcntl
+    except ImportError as exc:
+        raise StoreError("job ownership needs POSIX file locks") from exc
+    return fcntl
 
 
 def _same_file(path: Path, fd: int) -> bool:
@@ -54,7 +65,9 @@ class JobOwner:
             if path in _held:
                 self._held_id = self.id
                 return
+            fcntl = _file_locks()
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            deadline = time.monotonic() + 2
             while True:
                 fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
                 try:
@@ -64,15 +77,22 @@ class JobOwner:
                         _held[path] = fd
                         self._held_id = self.id
                         return
+                except BlockingIOError:
+                    # A sweep can still be holding the newly created file.
+                    pass
                 finally:
                     if path not in _held:
                         os.close(fd)
+                if time.monotonic() >= deadline:
+                    raise StoreError(f"Timed out acquiring job owner lock {path}")
+                time.sleep(0.01)
 
     @contextmanager
     def check_dead(self, owner: str) -> Iterator[bool]:
         """Probe only foreign owners. Keep a successful lock through recovery."""
         if Path(owner).name != owner or "\0" in owner:
             raise OSError("Invalid job owner file name")
+        fcntl = _file_locks()
         path = self.directory / f"{owner}.lock"
         try:
             fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)

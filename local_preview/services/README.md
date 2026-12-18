@@ -59,8 +59,10 @@ Ingest (including audio), OCR and eval generator jobs live in `self.store`.
 Treat snapshots as read-only and fetch again after updates. Each process holds
 a UUID lock file in `runtime/job-owners/` from its first write until exit.
 A job-list request creates or migrates the database if needed. Each job store
-checks for dead owners on first use, then at most once every 30 seconds on
-`list()` or `get()`. Eval claims are shared across processes. At claim time the
+checks for dead owners on first use. A GET may run a short recovery write
+transaction at most once every 30 seconds per store. If a final result still
+cannot be written after two attempts, the process retries it on the next
+SQLite job store operation. Eval claims are shared across processes. At claim time the
 store also checks the owner of an active foreign claim inside the transaction.
 Recovery marks queued or running jobs of dead owners as failed with
 `JOB_INTERRUPTED` and clears their claims. The subscription poller returns
