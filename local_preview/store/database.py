@@ -52,16 +52,38 @@ def _load_migrations(directory: Path | None) -> list[_Migration]:
     return migrations
 
 
+def _user_version(conn: sqlite3.Connection) -> int:
+    return conn.execute("PRAGMA user_version").fetchone()[0]
+
+
+def _check_version(conn: sqlite3.Connection, latest: int) -> None:
+    version = _user_version(conn)
+    if version != latest:
+        direction = "newer" if version > latest else "older"
+        raise MigrationError(f"Database schema v{version} is {direction} than packaged v{latest}")
+
+
 def _schema(conn: sqlite3.Connection, migrations: list[_Migration]) -> tuple[int, str]:
+    user_version = _user_version(conn)
     table = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations'"
     ).fetchone()
     if not table:
-        return 0, "behind"
-    rows = conn.execute(
-        "SELECT version, checksum FROM schema_migrations ORDER BY version"
-    ).fetchall()
+        return 0, "mismatch" if user_version else "behind"
+
+    history = conn.execute("SELECT * FROM schema_migrations ORDER BY 1")
+    if tuple(col[0] for col in history.description) != ("version", "name", "checksum", "applied_at"):
+        return 0, "mismatch"
+    rows = []
+    for version, name, checksum, applied_at in history:
+        if not isinstance(version, int) or not all(
+            isinstance(value, str) for value in (name, checksum, applied_at)
+        ):
+            return 0, "mismatch"
+        rows.append((version, checksum))
     version = rows[-1][0] if rows else 0
+    if version != user_version:
+        return version, "mismatch"
     if version > len(migrations):
         return version, "newer"
     expected = [(m.version, m.checksum) for m in migrations[:version]]
@@ -82,27 +104,44 @@ def _statements(sql: str) -> Iterator[str]:
         yield sql[start:]
 
 
-def _apply(conn: sqlite3.Connection, migration: _Migration) -> None:
-    # Only the runner may end the transaction, after recording the version.
+@contextmanager
+def _guard_transaction(conn: sqlite3.Connection) -> Iterator[None]:
+    # Savepoints may undo part of the work, but cannot end our outer BEGIN.
     def authorize(action, *_):
-        return sqlite3.SQLITE_DENY if action == sqlite3.SQLITE_TRANSACTION else sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_TRANSACTION or not conn.in_transaction:
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
 
     conn.set_authorizer(authorize)
     try:
-        for statement in _statements(migration.sql):
-            conn.execute(statement)
+        yield
+        if not conn.in_transaction:
+            raise StoreError("Store transaction ended or was rolled back")
     except sqlite3.DatabaseError as exc:
-        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_AUTH:
-            raise MigrationError(f"{migration.name} cannot control its own transaction") from exc
+        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_AUTH and not conn.in_transaction:
+            raise StoreError("Store transaction ended or was rolled back") from exc
         raise
     finally:
         conn.set_authorizer(None)
 
+
+def _apply(conn: sqlite3.Connection, migration: _Migration) -> None:
+    try:
+        with _guard_transaction(conn):
+            for statement in _statements(migration.sql):
+                conn.execute(statement)
+    except sqlite3.DatabaseError as exc:
+        if getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_AUTH:
+            raise MigrationError(f"{migration.name} cannot control its own transaction") from exc
+        raise
     applied_at = datetime.now(timezone.utc).isoformat()
     conn.execute(
         "INSERT INTO schema_migrations (version, name, checksum, applied_at) VALUES (?, ?, ?, ?)",
         (migration.version, migration.name, migration.checksum, applied_at),
     )
+    conn.execute(f"PRAGMA user_version = {migration.version}")
+    if conn.execute("PRAGMA foreign_key_check").fetchone() is not None:
+        raise MigrationError(f"{migration.name} left a foreign key violation")
 
 
 def _create_file(path: Path) -> None:
@@ -111,9 +150,13 @@ def _create_file(path: Path) -> None:
 
 
 @contextmanager
-def _connect(path: Path, *, options: str = "mode=rw") -> Iterator[sqlite3.Connection]:
+def _connect(
+    path: Path, *, options: str = "mode=rw", cached_statements: int = 128
+) -> Iterator[sqlite3.Connection]:
     uri = f"{path.absolute().as_uri()}?{options}"
-    with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as conn:
+    with closing(sqlite3.connect(
+        uri, uri=True, isolation_level=None, cached_statements=cached_statements
+    )) as conn:
         conn.execute("PRAGMA busy_timeout = 5000")
         conn.execute("PRAGMA foreign_keys = ON")
         conn.execute("PRAGMA synchronous = NORMAL")
@@ -132,7 +175,8 @@ def _enable_wal(conn: sqlite3.Connection) -> None:
                 raise StoreError("Could not enable SQLite WAL mode")
             return
         except sqlite3.OperationalError as exc:
-            if exc.sqlite_errorcode != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+            code = exc.sqlite_errorcode & 0xFF
+            if code not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or time.monotonic() >= deadline:
                 raise
             time.sleep(0.01)
 
@@ -150,8 +194,13 @@ def _migrate(conn: sqlite3.Connection, migrations: list[_Migration]) -> None:
 
     # Reject incompatible files before changing journal mode. Readers of a
     # current database need not wait for an unrelated writer.
-    version = checked_version()
+    with conn:
+        conn.execute("BEGIN")  # Read the history and user_version from one snapshot.
+        version = checked_version()
     _enable_wal(conn)
+    # DROP TABLE during a rebuild must not cascade deletes into child tables.
+    # This pragma only takes effect outside a transaction, on this connection.
+    conn.execute("PRAGMA foreign_keys = OFF")
     while version < len(migrations):
         with conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -173,29 +222,36 @@ _transaction = threading.local()
 
 
 class Database:
-    """Open the operational store lazily, using a separate connection per operation."""
+    """Open the operational store lazily, using a separate connection per operation.
+
+    The nested-transaction guard applies per thread across all Database instances.
+    A read() inside transaction() uses a second connection and cannot see the
+    transaction's uncommitted writes.
+    """
 
     def __init__(self, path: Path | str, *, migrations_dir: Path | str | None = None):
         self.path = Path(path)
         self._migrations_dir = Path(migrations_dir) if migrations_dir is not None else None
         self._migration_lock = threading.RLock()
-        self._migrated = False
+        self._latest = 0
 
-    def _ensure_migrated(self) -> None:
-        if self._migrated:
-            return
+    def _ensure_migrated(self) -> int:
+        latest = self._latest
+        if latest:
+            return latest
         if getattr(_transaction, "active", False):
             raise StoreError("Cannot initialize another store inside a store transaction")
         with self._migration_lock:
-            if not self._migrated:
+            if not self._latest:
                 self.migrate()
+            return self._latest
 
     def migrate(self) -> None:
         """Verify the recorded history and commit each pending version separately."""
         if getattr(_transaction, "active", False):
             raise StoreError("Cannot migrate inside a store transaction")
         with self._migration_lock:
-            self._migrated = False
+            self._latest = 0
             migrations = _load_migrations(self._migrations_dir)
             try:
                 _create_file(self.path)
@@ -203,32 +259,41 @@ class Database:
                 pass
             with _connect(self.path) as conn:
                 _migrate(conn, migrations)
-            self._migrated = True
+            self._latest = len(migrations)
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        """Acquire the write lock up front and commit or roll back before closing."""
+        """Own the outer transaction and write lock. Nested SQL savepoints are allowed."""
         if getattr(_transaction, "active", False):
             raise StoreError("Nested store transactions are not supported")
-        self._ensure_migrated()
+        latest = self._ensure_migrated()
         _transaction.active = True
         try:
-            with _connect(self.path) as conn, conn:
+            # Authorization happens at prepare time. Reusing a prepared statement
+            # after SQLite rolls back could otherwise write in autocommit mode.
+            with _connect(self.path, cached_statements=0) as conn, conn:
                 conn.execute("BEGIN IMMEDIATE")
-                yield conn
+                _check_version(conn, latest)
+                with _guard_transaction(conn):
+                    yield conn
         finally:
             _transaction.active = False
 
     @contextmanager
     def read(self) -> Iterator[sqlite3.Connection]:
         """Yield a query-only connection without taking the write lock."""
-        self._ensure_migrated()
+        latest = self._ensure_migrated()
         with _connect(self.path) as conn:
+            _check_version(conn, latest)
             conn.execute("PRAGMA query_only = ON")
             yield conn
 
     def schema_status(self) -> dict:
-        """Report schema compatibility without creating the database or migrating it."""
+        """Report schema compatibility.
+
+        This never creates the database or modifies the database or WAL contents.
+        A read-only open after an unclean shutdown may rebuild shared memory (-shm).
+        """
         migrations = _load_migrations(self._migrations_dir)
         exists = self.path.exists()
         version, state = 0, "missing"
@@ -236,12 +301,16 @@ class Database:
             # Even mode=ro can create WAL sidecars. A checkpointed database
             # needs none, but immutable would hide commits in a live WAL.
             path = self.path.resolve()
-            options = "mode=ro&immutable=1"
             if Path(f"{path}-wal").exists():
                 if not Path(f"{path}-shm").exists():
                     raise StoreError("SQLite WAL needs recovery before schema inspection")
                 options = "mode=ro"
+            else:
+                # A writer starting between the WAL check and this immutable read
+                # can briefly make only this report stale or unreadable.
+                options = "mode=ro&immutable=1"
             with _connect(path, options=options) as conn:
+                conn.execute("BEGIN")
                 version, state = _schema(conn, migrations)
         return {"exists": exists, "version": version, "latest": len(migrations), "state": state}
 

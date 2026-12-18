@@ -198,7 +198,7 @@ def test_doctor_json(tmp_path, monkeypatch, capsys, doctor):
 @pytest.mark.parametrize("state, status, detail", [
     ("missing", "ok", "not created yet"),
     ("current", "ok", "schema v1"),
-    ("behind", "warn", "will migrate on next start"),
+    ("behind", "warn", "will migrate on first use"),
     ("newer", "error", "newer than supported"),
     ("mismatch", "error", "checksum"),
 ])
@@ -217,6 +217,7 @@ def test_doctor_store(doctor, tmp_path, monkeypatch, state, status, detail):
         with db.transaction() as conn:
             if state == "newer":
                 conn.execute("UPDATE schema_migrations SET version = 9999")
+                conn.execute("PRAGMA user_version = 9999")
             elif state == "mismatch":
                 conn.execute("UPDATE schema_migrations SET checksum = 'changed'")
 
@@ -230,6 +231,33 @@ def test_doctor_store(doctor, tmp_path, monkeypatch, state, status, detail):
     else:
         assert list(path.parent.iterdir()) == [path]
         assert path.read_bytes() == before
+
+
+def test_doctor_reports_malformed_history(doctor, tmp_path, monkeypatch):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    expected = set(doctor(0))
+    db = Database(tmp_path / "data" / "runtime" / "mrl.sqlite3")
+    with db.transaction() as conn:
+        conn.execute("ALTER TABLE schema_migrations RENAME TO original")
+        conn.execute("""
+            CREATE TABLE schema_migrations AS
+            SELECT CAST(version AS TEXT) AS version, name, checksum, applied_at FROM original
+        """)
+    checks = doctor(1)
+    assert set(checks) == expected
+    assert checks["store"]["status"] == "error"
+    assert "mismatch" in checks["store"]["detail"]
+
+
+def test_doctor_redacts_unexpected_store_exception(doctor, monkeypatch):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    expected = set(doctor(0))
+    monkeypatch.setattr(Database, "schema_status", Mock(side_effect=TypeError("secret")))
+    checks = doctor(1)
+    assert set(checks) == expected
+    assert checks["store"]["status"] == "error"
+    assert checks["store"]["detail"] == "cannot inspect schema (TypeError)"
+    assert "secret" not in json.dumps(checks)
 
 
 def test_doctor_reports_unreadable_store(doctor, tmp_path, monkeypatch):

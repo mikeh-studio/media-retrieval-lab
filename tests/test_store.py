@@ -12,11 +12,12 @@ import subprocess
 import sys
 import threading
 import time
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 
 from local_preview.store import Database, MigrationError, StoreError
+from local_preview.store.database import _enable_wal
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -76,35 +77,53 @@ def test_concurrent_first_transactions_migrate_once(db):
         migrate.assert_called_once_with()
 
 
+@pytest.mark.parametrize("code", [sqlite3.SQLITE_BUSY_RECOVERY, sqlite3.SQLITE_LOCKED_SHAREDCACHE])
+def test_enable_wal_retries_extended_lock_errors(code):
+    conn = Mock()
+    error = sqlite3.OperationalError("locked")
+    error.sqlite_errorcode = code
+    cursor = Mock()
+    cursor.fetchone.return_value = ("wal",)
+    conn.execute.side_effect = [error, cursor]
+    _enable_wal(conn)
+    assert conn.execute.call_count == 2
+
+
 def test_concurrent_processes_apply_each_version_once(tmp_path):
     directory = tmp_path / "migrations"
     directory.mkdir()
     (directory / "0001_create.sql").write_text("CREATE TABLE entries(value TEXT);")
     (directory / "0002_insert.sql").write_text("INSERT INTO entries VALUES ('once');")
-    path = tmp_path / "runtime" / "store.sqlite3"
+    path = tmp_path / "store.sqlite3"
     probe = """
-from pathlib import Path
 import sys
-from local_preview.store import Database
-db = Database(sys.argv[1], migrations_dir=Path(sys.argv[2]))
-input("ready\\n")
-db.migrate()
+from local_preview.store import database
+
+schema = database._schema
+def signal_initial_version(conn, migrations):
+    result = schema(conn, migrations)
+    database._schema = schema
+    print(result[0], flush=True)
+    return result
+
+database._schema = signal_initial_version
+database.Database(sys.argv[1], migrations_dir=sys.argv[2]).migrate()
 """
-    with ExitStack() as stack:
+    with ExitStack() as stack, closing(sqlite3.connect(path)) as locker:
+        # Both preflight checks must see v0 before either writer can advance it.
+        locker.execute("PRAGMA journal_mode = WAL")
+        locker.execute("BEGIN IMMEDIATE")
         processes = [
             stack.enter_context(subprocess.Popen(
                 [sys.executable, "-c", probe, str(path), str(directory)],
-                cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                cwd=ROOT, stdout=subprocess.PIPE, text=True,
             ))
             for _ in range(2)
         ]
         for process in processes:
-            assert process.stdout.readline() == "ready\n"
-        for process in processes:
-            process.stdin.write("\n")
-            process.stdin.flush()
-        for process in processes:
-            assert process.wait(timeout=10) == 0
+            assert process.stdout.readline() == "0\n"
+        locker.commit()
+        assert [process.wait(timeout=10) for process in processes] == [0, 0]
 
     with closing(sqlite3.connect(path)) as conn:
         rows = conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()
@@ -119,11 +138,67 @@ db.migrate()
 def test_incompatible_history_refuses_migration_and_first_use(db, change, message):
     with db.transaction() as conn:
         conn.execute(f"UPDATE schema_migrations SET {change} WHERE version = 1")
+        if message == "newer":
+            conn.execute("PRAGMA user_version = 9999")
     with pytest.raises(MigrationError, match=message):
         db.migrate()
     with pytest.raises(StoreError, match=message):
         with Database(db.path).read():
             pytest.fail("incompatible store was opened")
+
+
+@pytest.mark.parametrize("operation", ["transaction", "read"])
+def test_stale_instance_rejects_newer_schema(tmp_path, operation):
+    (tmp_path / "0001_create.sql").write_text("CREATE TABLE entries(value TEXT);")
+    first = Database(tmp_path / "store.sqlite3", migrations_dir=tmp_path)
+    first.migrate()
+    (tmp_path / "0002_add.sql").write_text("ALTER TABLE entries ADD COLUMN label TEXT;")
+    Database(first.path, migrations_dir=tmp_path).migrate()
+
+    with pytest.raises(MigrationError, match="newer"):
+        with getattr(first, operation)():
+            pytest.fail("stale store was opened")
+    with closing(sqlite3.connect(first.path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone() == (2,)
+
+
+@pytest.mark.parametrize("operation", ["transaction", "read"])
+def test_instance_rejects_older_user_version(db, operation):
+    db.migrate()
+    with closing(sqlite3.connect(db.path)) as conn:
+        conn.execute("PRAGMA user_version = 0")
+    with pytest.raises(MigrationError, match="older"):
+        with getattr(db, operation)():
+            pytest.fail("older store was opened")
+
+
+@pytest.mark.parametrize("version", [0, 2])
+def test_user_version_must_match_history(db, version):
+    with db.transaction() as conn:
+        conn.execute(f"PRAGMA user_version = {version}")
+    assert db.schema_status()["state"] == "mismatch"
+    with pytest.raises(MigrationError, match="mismatch"):
+        db.migrate()
+
+
+@pytest.mark.parametrize("change", [
+    "UPDATE schema_migrations SET version = '1'",
+    "UPDATE schema_migrations SET version = NULL",
+    "UPDATE schema_migrations SET name = NULL",
+    "UPDATE schema_migrations SET checksum = NULL",
+    "UPDATE schema_migrations SET applied_at = NULL",
+    "ALTER TABLE schema_migrations ADD COLUMN extra TEXT",
+])
+def test_malformed_history_is_a_mismatch(db, change):
+    with db.transaction() as conn:
+        # Preserve the correct checksum but remove type affinities and constraints.
+        conn.execute("ALTER TABLE schema_migrations RENAME TO original")
+        conn.execute("CREATE TABLE schema_migrations(version, name, checksum, applied_at)")
+        conn.execute("INSERT INTO schema_migrations SELECT * FROM original")
+        conn.execute(change)
+    assert db.schema_status()["state"] == "mismatch"
+    with pytest.raises(MigrationError, match="mismatch"):
+        db.migrate()
 
 
 @pytest.mark.parametrize("versions", [(2,), (1, 3), (1, 1)])
@@ -182,8 +257,42 @@ def test_migration_boundaries_and_complete_statements(tmp_path):
             ("first;second",), ("committed",),
         ]
         assert conn.execute("SELECT version FROM schema_migrations").fetchall() == [(1,)]
+        assert conn.execute("PRAGMA user_version").fetchone() == (1,)
         assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'partial'").fetchall()
     assert db.schema_status() == {"exists": True, "version": 1, "latest": 2, "state": "behind"}
+
+
+@pytest.fixture
+def parent_child_db(tmp_path):
+    (tmp_path / "0001_create.sql").write_text("""
+        CREATE TABLE parent(id INTEGER PRIMARY KEY);
+        CREATE TABLE child(parent_id INTEGER REFERENCES parent(id) ON DELETE CASCADE);
+        INSERT INTO parent VALUES (1);
+        INSERT INTO child VALUES (1);
+    """)
+    return Database(tmp_path / "store.sqlite3", migrations_dir=tmp_path)
+
+
+def test_rebuild_parent_preserves_children(parent_child_db, tmp_path):
+    (tmp_path / "0002_rebuild.sql").write_text("""
+        CREATE TABLE replacement(id INTEGER PRIMARY KEY, label TEXT);
+        INSERT INTO replacement(id) SELECT id FROM parent;
+        DROP TABLE parent;
+        ALTER TABLE replacement RENAME TO parent;
+    """)
+    with parent_child_db.read() as conn:
+        assert conn.execute("SELECT * FROM child").fetchall() == [(1,)]
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_migration_with_dangling_reference_rolls_back(parent_child_db, tmp_path):
+    (tmp_path / "0002_invalid.sql").write_text("INSERT INTO child VALUES (2);")
+    with pytest.raises(MigrationError, match="foreign key"):
+        parent_child_db.migrate()
+    with closing(sqlite3.connect(parent_child_db.path)) as conn:
+        assert conn.execute("SELECT * FROM child").fetchall() == [(1,)]
+        assert conn.execute("SELECT version FROM schema_migrations").fetchall() == [(1,)]
+        assert conn.execute("PRAGMA user_version").fetchone() == (1,)
 
 
 @pytest.mark.parametrize("operation", ["read", "transaction"])
@@ -214,6 +323,53 @@ def test_transaction_commits_and_rolls_back_on_base_exception(db):
             conn.execute("DELETE FROM imports")
 
 
+def test_import_requires_domain(db):
+    with db.transaction() as conn, pytest.raises(sqlite3.IntegrityError, match="domain"):
+        conn.execute("""
+            INSERT INTO imports(imported_at, source_files, row_count)
+            VALUES ('2026-01-01', '[]', 0)
+        """)
+
+
+@pytest.mark.parametrize("operation", ["executescript", "COMMIT", "ROLLBACK"])
+def test_body_cannot_end_transaction(db, operation):
+    with pytest.raises(sqlite3.DatabaseError) as error:
+        with db.transaction() as conn:
+            conn.execute(INSERT)
+            if operation == "executescript":
+                conn.executescript("UPDATE imports SET row_count = 1;")
+            else:
+                conn.execute(operation)
+    assert error.value.sqlite_errorcode == sqlite3.SQLITE_AUTH
+    with db.read() as conn:
+        assert conn.execute("SELECT * FROM imports").fetchall() == []
+
+
+@pytest.mark.parametrize("continue_writing", [False, True])
+def test_caught_automatic_rollback_aborts_transaction(db, continue_writing):
+    with pytest.raises(StoreError, match="rolled back"):
+        with db.transaction() as conn:
+            conn.execute(INSERT)
+            with pytest.raises(sqlite3.IntegrityError):
+                conn.execute(INSERT.replace("INSERT", "INSERT OR ROLLBACK"))
+            if continue_writing:
+                # Reuse the exact SQL to exercise SQLite's prepared statement cache.
+                conn.execute(INSERT)
+    with db.read() as conn:
+        assert conn.execute("SELECT * FROM imports").fetchall() == []
+
+
+def test_savepoint_can_roll_back_part_of_transaction(db):
+    with db.transaction() as conn:
+        conn.execute(INSERT)
+        conn.execute("SAVEPOINT part")
+        conn.execute("DELETE FROM imports")
+        conn.execute("ROLLBACK TO part")
+        conn.execute("RELEASE part")
+    with db.read() as conn:
+        assert conn.execute("SELECT domain FROM imports").fetchall() == [("example",)]
+
+
 def test_nested_transaction_is_rejected_before_taking_a_second_lock(db):
     with db.transaction() as conn:
         with pytest.raises(StoreError, match="Nested"):
@@ -222,6 +378,18 @@ def test_nested_transaction_is_rejected_before_taking_a_second_lock(db):
         conn.execute(INSERT)
     with db.transaction() as conn:
         assert conn.execute("SELECT count(*) FROM imports").fetchone() == (1,)
+
+
+def test_transaction_guard_spans_instances_and_reads_are_isolated(db, tmp_path):
+    other = Database(tmp_path / "other.sqlite3")
+    other.migrate()
+    with db.transaction() as writer:
+        writer.execute(INSERT)
+        with pytest.raises(StoreError, match="Nested"):
+            with other.transaction():
+                pytest.fail("nested transaction started on another store")
+        with db.read() as reader:
+            assert reader.execute("SELECT * FROM imports").fetchall() == []
 
 
 def test_first_read_of_current_schema_can_run_during_a_write(db):
@@ -297,6 +465,7 @@ def test_schema_status_does_not_change_files(tmp_path, state, version):
         with db.transaction() as conn:
             if state == "newer":
                 conn.execute("UPDATE schema_migrations SET version = 9999")
+                conn.execute("PRAGMA user_version = 9999")
             elif state == "mismatch":
                 conn.execute("UPDATE schema_migrations SET checksum = 'tampered'")
     before = db.path.read_bytes()
