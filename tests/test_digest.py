@@ -91,12 +91,9 @@ def app(tmp_path, monkeypatch):
     library = VideoLibrary(data_dir=library.data_dir, processor=library.processor)
     assert all(record["ingested_at"] for record in library.videos.values())
 
-    service = _make_service()
+    service = _make_service(data_dir=tmp_path)
     service.lock = threading.Lock()
     service.engine = SimpleNamespace(library=library)
-    service.runtime_data_dir = tmp_path / "runtime"
-    service.ingest_log_path = service.runtime_data_dir / "ingest_jobs.log"
-    service.legacy_ingest_log_path = tmp_path / "ingest_jobs.log"
     calls = {"classifier": [], "retrieval": []}
     original_retrieve = service.retrieve
 
@@ -157,7 +154,7 @@ def app(tmp_path, monkeypatch):
     service._llm_text_response = classify
     service.label_drafts = LabelDraftService(
         tmp_path,
-        service.runtime_data_dir,
+        service.paths.runtime_dir,
         tmp_path / "evaluation",
         library.videos.get,
         lambda **_: pytest.fail("Unexpected label drafter call"),
@@ -241,7 +238,8 @@ def test_digest_recovers_legacy_ingest_time_from_completed_jobs(app):
     record = service.engine.library.videos[OLD[0]]
     record.pop("ingested_at")
     record["source"]["episode"]["published_at"] = None
-    log = service.legacy_ingest_log_path
+    log = service.paths.legacy_ingest_log_file
+    log.parent.mkdir()
     events = [
         {"event": "job.completed", "video_id": OLD[0], "ts": "2026-03-01T09:00:00Z"},
         {"event": "job.created", "video_id": OLD[0], "ts": "2026-03-06T09:00:00Z"},

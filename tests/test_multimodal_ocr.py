@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from local_preview.job_store import InMemoryJobStore
+from local_preview.runtime_paths import RuntimePaths
 from local_preview.services import ocr
 from pipelines.embed_ocr import build_ocr_embedding_records, embed_ocr
 from pipelines.extract_frames import build_frame_record, planned_timestamps
@@ -79,10 +80,7 @@ def _make_local_api_service(local_api, tmp_path):
     service.engine = FakeEngine()
     service.ocr_job_store = InMemoryJobStore()
     service.log_lock = threading.Lock()
-    service.runtime_data_dir = tmp_path / "runtime"
-    service.legacy_data_dir = tmp_path / "legacy"
-    service.ingest_log_path = service.runtime_data_dir / "ingest_jobs.log"
-    service.legacy_ingest_log_path = service.legacy_data_dir / "ingest_jobs.log"
+    service.paths = RuntimePaths.for_data_dir(tmp_path, legacy_dir=tmp_path / "legacy")
     return service
 
 

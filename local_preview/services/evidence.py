@@ -28,7 +28,7 @@ class EvidenceCurationServiceMixin:
         "_count_jsonl_file",
         "_read_json_file",
         "_read_jsonl_file",
-        "runtime_data_dir",
+        "paths",
     )
     OPTIONAL_HOST = ()
 
@@ -37,11 +37,10 @@ class EvidenceCurationServiceMixin:
 
     def _evidence_artifact_paths(self) -> Dict[str, Path]:
         return {
-            "pipeline_runs": self.runtime_data_dir / "pipeline_runs.jsonl",
-            "model_inference_results": self.runtime_data_dir
-            / "model_inference_results.jsonl",
-            "manifest": self.runtime_data_dir / "curated_evidence_manifest.jsonl",
-            "quality_report": self.runtime_data_dir / "evidence_quality_report.json",
+            "pipeline_runs": self.paths.pipeline_runs_file,
+            "model_inference_results": self.paths.model_inference_results_file,
+            "manifest": self.paths.curated_evidence_manifest_file,
+            "quality_report": self.paths.evidence_quality_report_file,
         }
 
     def evidence_curation_summary(self) -> dict:

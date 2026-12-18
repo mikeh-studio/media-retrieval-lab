@@ -80,8 +80,8 @@ class SummaryServiceMixin:
         "engine",
         "generate_key_areas",
         "library_write_lock",
+        "paths",
         "retrieve",
-        "summary_cache_dir",
     )
     OPTIONAL_HOST = ()
 
@@ -951,7 +951,7 @@ class SummaryServiceMixin:
 
     def _summary_cache_path(self, video_id: str) -> Path:
         safe_video_id = str(video_id or "").strip()
-        return self.summary_cache_dir / f"{safe_video_id}.json"
+        return self.paths.summary_cache_dir / f"{safe_video_id}.json"
 
     def _load_summary_cache_rows(self, *, video_id: str, video: dict) -> dict:
         cache_path = self._summary_cache_path(video_id)
@@ -970,7 +970,7 @@ class SummaryServiceMixin:
         return cache_rows
 
     def _persist_summary_cache_rows(self, *, video_id: str, cache_rows: dict) -> None:
-        self.summary_cache_dir.mkdir(parents=True, exist_ok=True)
+        self.paths.summary_cache_dir.mkdir(parents=True, exist_ok=True)
         cache_path = self._summary_cache_path(video_id)
         temp_path = cache_path.with_suffix(".tmp")
         temp_path.write_text(

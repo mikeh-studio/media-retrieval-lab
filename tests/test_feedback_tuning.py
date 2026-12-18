@@ -4,10 +4,11 @@ import importlib
 import json
 import os
 import sys
-import tempfile
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+from local_preview.runtime_paths import RuntimePaths
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -292,12 +293,11 @@ def test_normalize_feedback_backfills_query_tokens():
     assert row["key"] != "vid1:0"
 
 
-def test_load_feedback_migrates_legacy_rows_to_query_aware_keys():
+def test_load_feedback_migrates_legacy_rows_to_query_aware_keys(tmp_path):
     service = _make_service(enabled=True)
-    runtime_dir = Path(tempfile.mkdtemp())
-    service.feedback_path = runtime_dir / "search_feedback.json"
-    service.legacy_feedback_path = runtime_dir / "legacy_feedback.json"
-    service.feedback_path.write_text(
+    service.paths = RuntimePaths.for_data_dir(tmp_path, legacy_dir=tmp_path / "legacy")
+    service.paths.runtime_dir.mkdir()
+    service.paths.feedback_file.write_text(
         json.dumps(
             [
                 {
@@ -329,12 +329,11 @@ def test_load_feedback_migrates_legacy_rows_to_query_aware_keys():
     assert service.feedback_index["vid1:0"]["relevant_count"] == 1
 
 
-def test_load_feedback_collapses_queryless_legacy_duplicates_to_latest():
+def test_load_feedback_collapses_queryless_legacy_duplicates_to_latest(tmp_path):
     service = _make_service(enabled=True)
-    runtime_dir = Path(tempfile.mkdtemp())
-    service.feedback_path = runtime_dir / "search_feedback.json"
-    service.legacy_feedback_path = runtime_dir / "legacy_feedback.json"
-    service.feedback_path.write_text(
+    service.paths = RuntimePaths.for_data_dir(tmp_path, legacy_dir=tmp_path / "legacy")
+    service.paths.runtime_dir.mkdir()
+    service.paths.feedback_file.write_text(
         json.dumps(
             [
                 {

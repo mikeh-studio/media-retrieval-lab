@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 
 from local_preview.job_store import InMemoryJobStore
+from local_preview.runtime_paths import RuntimePaths
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 LOCAL_PREVIEW_DIR = ROOT_DIR / "local_preview"
@@ -156,20 +157,11 @@ def _make_service_with_video(video_id="testvid12345", language="en", segment_cou
     service.feedback_lock = threading.Lock()
     service.feedback_tuning_enabled = False
     service._persist_feedback = lambda: None
-    runtime_dir = Path(tempfile.mkdtemp())
-    service.runtime_data_dir = runtime_dir
-    service.cache_data_dir = Path(tempfile.mkdtemp())
-    service.summary_cache_dir = service.cache_data_dir / "summaries"
-    service.legacy_data_dir = Path(tempfile.mkdtemp())
-    service.feedback_path = runtime_dir / "search_feedback.json"
-    service.legacy_feedback_path = service.legacy_data_dir / "search_feedback.json"
+    data_dir = Path(tempfile.mkdtemp())
+    service.paths = RuntimePaths.for_data_dir(data_dir, legacy_dir=data_dir / "legacy")
     service.openai_model = "gpt-4o-mini"
     service.ask_history_lock = threading.Lock()
     service.ask_history = {}
-    service.ask_history_path = runtime_dir / "ask_history.json"
-    service.legacy_ask_history_path = service.legacy_data_dir / "ask_history.json"
-    service.ingest_log_path = runtime_dir / "ingest_jobs.log"
-    service.legacy_ingest_log_path = service.legacy_data_dir / "ingest_jobs.log"
     service.log_lock = threading.Lock()
     service.title_cache = {}
     service.ingest_job_store = InMemoryJobStore()

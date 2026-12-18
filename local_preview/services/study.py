@@ -135,9 +135,9 @@ class StudyServiceMixin:
         "_resolve_summary_full_transcript",
         "_summary_source_fingerprint",
         "engine",
+        "paths",
     )
-    # Read with getattr(self, name, default); the host may leave these unset.
-    OPTIONAL_HOST = ("cache_data_dir", "study_section_cache_dir")
+    OPTIONAL_HOST = ()
 
     @staticmethod
     def _study_clean_text(value: str) -> str:
@@ -271,12 +271,7 @@ class StudyServiceMixin:
 
     def _study_section_cache_path(self, video_id: str) -> Path:
         safe_video_id = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(video_id or "").strip())
-        base_dir = getattr(self, "study_section_cache_dir", None)
-        if base_dir is None:
-            cache_dir = getattr(self, "cache_data_dir", _shared.ROOT_DIR / "data" / "cache")
-            base_dir = cache_dir / "study_sections"
-            self.study_section_cache_dir = base_dir
-        return Path(base_dir) / f"{safe_video_id or 'unknown'}.json"
+        return self.paths.study_section_cache_dir / f"{safe_video_id or 'unknown'}.json"
 
     @staticmethod
     def _normalize_study_scope(scope: str) -> str:

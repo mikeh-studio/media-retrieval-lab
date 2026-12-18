@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from local_preview.job_store import InMemoryJobStore
+from local_preview.runtime_paths import RuntimePaths
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -25,7 +26,7 @@ local_api = importlib.import_module("local_api")
 LocalRAGService = local_api.LocalRAGService
 
 
-def _make_service(enabled=True):
+def _make_service(enabled=True, *, data_dir=None):
     service = LocalRAGService.__new__(LocalRAGService)
     service.ingest_job_store = InMemoryJobStore()
     service.library_write_lock = threading.RLock()
@@ -35,25 +36,15 @@ def _make_service(enabled=True):
     service.feedback_lock = threading.Lock()
     service.feedback_tuning_enabled = bool(enabled)
     service._persist_feedback = lambda: None
-    runtime_dir = Path(tempfile.mkdtemp())
-    cache_dir = Path(tempfile.mkdtemp())
-    legacy_dir = Path(tempfile.mkdtemp())
-    service.runtime_data_dir = runtime_dir
-    service.cache_data_dir = cache_dir
-    service.summary_cache_dir = cache_dir / "summaries"
-    service.legacy_data_dir = legacy_dir
-    service.feedback_path = runtime_dir / "search_feedback.json"
-    service.legacy_feedback_path = legacy_dir / "search_feedback.json"
+    if data_dir is None:
+        data_dir = Path(tempfile.mkdtemp())
+    service.paths = RuntimePaths.for_data_dir(data_dir, legacy_dir=data_dir / "legacy")
     service.openai_model = "gpt-5.4-mini"
     service.sakana_model = "fugu"
     service.sakana_base_url = local_api.SAKANA_DEFAULT_BASE_URL
     service._sakana_client = None
     service.ask_history_lock = threading.Lock()
     service.ask_history = {}
-    service.ask_history_path = runtime_dir / "ask_history.json"
-    service.legacy_ask_history_path = legacy_dir / "ask_history.json"
-    service.ingest_log_path = runtime_dir / "ingest_jobs.log"
-    service.legacy_ingest_log_path = legacy_dir / "ingest_jobs.log"
     service.log_lock = threading.Lock()
     return service
 
@@ -137,8 +128,8 @@ def test_persist_ask_history_writes_private_file_mode():
 
     LocalRAGService._persist_ask_history(service)
 
-    assert service.ask_history_path.exists()
-    assert (service.ask_history_path.stat().st_mode & 0o777) == 0o600
+    assert service.paths.ask_history_file.exists()
+    assert (service.paths.ask_history_file.stat().st_mode & 0o777) == 0o600
 
 
 def test_persist_feedback_writes_private_file_mode():
@@ -147,8 +138,8 @@ def test_persist_feedback_writes_private_file_mode():
 
     LocalRAGService._persist_feedback(service)
 
-    assert service.feedback_path.exists()
-    assert (service.feedback_path.stat().st_mode & 0o777) == 0o600
+    assert service.paths.feedback_file.exists()
+    assert (service.paths.feedback_file.stat().st_mode & 0o777) == 0o600
 
 
 def test_ask_history_summary_is_scoped_to_video():
@@ -165,15 +156,33 @@ def test_ask_history_summary_is_scoped_to_video():
     }
 
 
-def test_ask_history_fallback_uses_legacy_directory():
+def test_ask_history_initialization_preserves_paths_and_lock():
     service = _make_service()
-    del service.ask_history_path
     del service.ask_history
+    paths = service.paths
     lock = service.ask_history_lock
     service._ensure_ask_history_state()
-    assert service.ask_history_path == LOCAL_PREVIEW_DIR / "data" / "ask_history.json"
+    assert service.paths is paths
     assert service.ask_history == {}
     assert service.ask_history_lock is lock
+
+
+def test_ask_history_reads_legacy_file_only_when_runtime_file_is_missing():
+    service = _make_study_service()
+    paths = service.paths
+    paths.legacy_dir.mkdir()
+    paths.legacy_ask_history_file.write_text(
+        json.dumps({"vidStudy001": [{"question": "legacy"}]}), encoding="utf-8"
+    )
+    service._load_ask_history()
+    assert service.ask_history["vidStudy001"][0]["question"] == "legacy"
+    assert not paths.ask_history_file.exists()
+
+    paths.ask_history_file.write_text(
+        json.dumps({"vidStudy001": [{"question": "current"}]}), encoding="utf-8"
+    )
+    service._load_ask_history()
+    assert service.ask_history["vidStudy001"][0]["question"] == "current"
 
 
 def test_ingest_jobs_use_only_the_jobs_lock(tmp_path):

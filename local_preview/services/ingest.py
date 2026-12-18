@@ -112,11 +112,10 @@ class IngestServiceMixin:
         "ask_history_summary",
         "engine",
         "ingest_job_store",
-        "ingest_log_path",
-        "legacy_ingest_log_path",
         "library_write_lock",
         "lock",
         "log_lock",
+        "paths",
         "title_cache",
         "video_router_lock",
     )
@@ -234,16 +233,16 @@ class IngestServiceMixin:
             "message": message,
             **context,
         }
-        self.ingest_log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.ingest_log_file.parent.mkdir(parents=True, exist_ok=True)
         with self.log_lock:
-            with self.ingest_log_path.open("a", encoding="utf-8") as fh:
+            with self.paths.ingest_log_file.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(record, ensure_ascii=False))
                 fh.write("\n")
 
     def _existing_log_paths(self) -> List[Path]:
         paths: List[Path] = []
         seen = set()
-        for candidate in (self.ingest_log_path, self.legacy_ingest_log_path):
+        for candidate in (self.paths.ingest_log_file, self.paths.legacy_ingest_log_file):
             if candidate and candidate.exists():
                 key = str(candidate.resolve())
                 if key in seen:

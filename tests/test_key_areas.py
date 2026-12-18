@@ -306,8 +306,7 @@ def test_speaker_attribution_is_limited_to_the_cited_line_or_its_turn():
 
 @pytest.fixture
 def service(tmp_path):
-    service = _make_service()
-    service.cache_data_dir = tmp_path
+    service = _make_service(data_dir=tmp_path)
     segments = _segments(
         [
             "（青木はな）小さい太鼓を使います。",
@@ -357,7 +356,7 @@ def test_ja_cast_requires_transcript_evidence_and_cache_is_fingerprinted(service
     assert first["cached"] is False
     assert len(llm.calls) == 1
 
-    path = service.cache_data_dir / "key_areas" / f"{SOURCE_ID}.json"
+    path = service.paths.key_areas_cache_dir / f"{SOURCE_ID}.json"
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert (
         service.generate_key_areas(SOURCE_ID, "en", "codex_cli", None)["cached"]

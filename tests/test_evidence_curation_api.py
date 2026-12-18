@@ -6,6 +6,8 @@ import os
 import sys
 from pathlib import Path
 
+from local_preview.runtime_paths import RuntimePaths
+
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 LOCAL_PREVIEW_DIR = ROOT_DIR / "local_preview"
@@ -19,8 +21,8 @@ LocalRAGService = local_api.LocalRAGService
 
 def _make_service(tmp_path: Path):
     service = LocalRAGService.__new__(LocalRAGService)
-    service.runtime_data_dir = tmp_path / "runtime"
-    service.runtime_data_dir.mkdir(parents=True, exist_ok=True)
+    service.paths = RuntimePaths.for_data_dir(tmp_path, legacy_dir=tmp_path / "legacy")
+    service.paths.runtime_dir.mkdir(parents=True, exist_ok=True)
     return service
 
 

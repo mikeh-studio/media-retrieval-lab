@@ -46,9 +46,8 @@ class FeedbackServiceMixin:
         "feedback",
         "feedback_index",
         "feedback_lock",
-        "feedback_path",
         "feedback_tuning_enabled",
-        "legacy_feedback_path",
+        "paths",
     )
     OPTIONAL_HOST = ()
 
@@ -62,9 +61,9 @@ class FeedbackServiceMixin:
         }
 
     def _load_feedback(self) -> None:
-        self.feedback_path.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.feedback_file.parent.mkdir(parents=True, exist_ok=True)
         source_path = self._resolve_existing_path(
-            self.feedback_path, self.legacy_feedback_path
+            self.paths.feedback_file, self.paths.legacy_feedback_file
         )
         if source_path is None:
             return
@@ -104,15 +103,15 @@ class FeedbackServiceMixin:
         self._rebuild_feedback_index()
 
     def _persist_feedback(self) -> None:
-        self.feedback_path.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = self.feedback_path.with_suffix(".tmp")
+        self.paths.feedback_file.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = self.paths.feedback_file.with_suffix(".tmp")
         temp_path.write_text(
             json.dumps(self.feedback, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
         _chmod_private(temp_path)
-        temp_path.replace(self.feedback_path)
-        _chmod_private(self.feedback_path)
+        temp_path.replace(self.paths.feedback_file)
+        _chmod_private(self.paths.feedback_file)
 
     @staticmethod
     def _coerce_optional_float(value):
