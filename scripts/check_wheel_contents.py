@@ -21,6 +21,7 @@ RUNTIME_ANCHORS = frozenset({
     "browser_boundary.py",
     "local_preview/cli.py",
     "local_preview/local_api.py",
+    "local_preview/store/migrations/0001_imports_ledger.sql",
     "local_preview/web/index.html",
     "local_preview/web/lab-nav.js",
     "local_preview/schemas/label_multi_source_qa.schema.json",

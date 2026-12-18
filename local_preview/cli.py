@@ -11,11 +11,15 @@ from pathlib import Path
 import platform
 import shutil
 import socket
+import sqlite3
+import stat
 import sys
 
 from local_preview.cli_llm import CLI_MODELS
 from local_preview.environment import load_app_environment
 from local_preview.evidence_selection import EvidenceSelection
+from local_preview.runtime_paths import RuntimePaths
+from local_preview.store import Database, StoreError
 from multilingual.embedding_config import EmbeddingConfig
 from multilingual.reranker import CrossEncoderReranker, default_reranker_mode
 
@@ -194,6 +198,63 @@ def _data_writable(root):
     return target.is_dir() and os.access(target, os.W_OK | os.X_OK)
 
 
+def _store_access_error(path: Path) -> str | None:
+    # Find the nearest existing parent without creating a probe file.
+    directory = path.parent
+    while not directory.exists() and not directory.is_symlink() and directory != directory.parent:
+        directory = directory.parent
+    if not directory.is_dir():
+        return "store parent is not a directory"
+    if not os.access(directory, os.W_OK | os.X_OK):
+        return "store directory must be writable and searchable"
+    if path.exists() or path.is_symlink():
+        if not path.is_file():
+            return "database must be a regular file"
+        if not os.access(path, os.R_OK | os.W_OK):
+            return "database must be readable and writable"
+    # SQLite creates WAL sidecars beside the target of a database symlink.
+    target = path.resolve()
+    if path.is_symlink() and not os.access(target.parent, os.W_OK | os.X_OK):
+        return "database target directory must be writable and searchable"
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{target}{suffix}")
+        try:
+            mode = sidecar.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(mode):
+            return f"database {suffix} must be a regular file"
+        if not os.access(sidecar, os.R_OK | os.W_OK):
+            return f"database {suffix} must be readable and writable"
+    return None
+
+
+def _check_store(add):
+    try:
+        paths = RuntimePaths.for_data_dir(ROOT_DIR / "data")
+        error = _store_access_error(paths.database_file)
+        if error:
+            add("store", "error", error)
+            return
+        report = Database(paths.database_file).schema_status()
+        state = report["state"]
+        if state == "missing":
+            add("store", "ok", "not created yet")
+        elif state == "current":
+            add("store", "ok", f"schema v{report['version']}")
+        elif state == "behind":
+            add("store", "warn", "will migrate on first use")
+        elif state == "newer":
+            detail = f"schema v{report['version']} is newer than supported v{report['latest']}"
+            add("store", "error", detail)
+        else:
+            add("store", "error", "migration checksum or version history mismatch")
+    except (StoreError, sqlite3.Error) as exc:
+        add("store", "error", f"cannot inspect schema ({type(exc).__name__}: {exc})")
+    except Exception as exc:
+        add("store", "error", f"cannot inspect schema ({type(exc).__name__})")
+
+
 def _checks():
     checks = []
 
@@ -238,6 +299,7 @@ def _checks():
     # VideoLibrary uses the working directory, while server state uses ROOT_DIR.
     writable = all(_data_writable(root) for root in {Path.cwd(), ROOT_DIR})
     add("data", "ok" if writable else "error", "writable" if writable else "not writable")
+    _check_store(add)
     return checks
 
 

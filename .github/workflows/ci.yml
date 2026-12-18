@@ -37,6 +37,7 @@ jobs:
           cd "$tmpdir"
           python -I -c '
           import site, sys, sysconfig
+          from importlib.resources import files
           from pathlib import Path
 
           target = Path(sys.argv[1]).resolve()
@@ -45,11 +46,15 @@ jobs:
               sysconfig.get_config_var("DESTSHARED"), *site.getsitepackages(),
           ]
           import local_preview.job_store
+          import local_preview.store
           import local_preview.eval_generator
           import local_preview.services._shared
 
-          for module in (local_preview.job_store, local_preview.eval_generator, local_preview.services._shared):
+          for module in (local_preview.job_store, local_preview.store,
+                         local_preview.eval_generator, local_preview.services._shared):
               assert Path(module.__file__).resolve().is_relative_to(target), module.__file__
+          migrations = files("local_preview.store") / "migrations"
+          assert (migrations / "0001_imports_ledger.sql").read_bytes()
           ' "$target"
 
       - name: Install editable checkout
@@ -62,7 +67,7 @@ jobs:
           python -c 'import json; from local_preview.cli import DEPENDENCIES, PROVIDER_KEYS, CLI_MODELS; checks = {
               c["name"]: c["status"] for c in json.load(open("doctor.json"))["checks"]
           }; assert checks.keys() == DEPENDENCIES.keys() | PROVIDER_KEYS.keys() | CLI_MODELS.keys() | {
-              "python", "workspace", "dictionary", "embedding", "cross-encoder", "ffmpeg", "ffprobe", "data"
+              "python", "workspace", "dictionary", "embedding", "cross-encoder", "ffmpeg", "ffprobe", "data", "store"
           }; assert checks["workspace"] == "ok" and "error" not in checks.values()'
           mrl eval --list
 

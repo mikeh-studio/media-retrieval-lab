@@ -16,6 +16,7 @@ from unittest.mock import Mock
 import pytest
 
 from local_preview import cli
+from local_preview.store import Database, MigrationError, StoreError
 
 
 def test_packaging_matches_runtime(monkeypatch):
@@ -180,7 +181,7 @@ def test_doctor_json(tmp_path, monkeypatch, capsys, doctor):
     checks = {row["name"]: row for row in report["checks"]}
     assert set(checks) == set(cli.DEPENDENCIES) | {
         "python", "workspace", "dictionary", "embedding", "cross-encoder", "ffmpeg", "ffprobe", "data",
-        "chatgpt", "claude", "sakana", "codex_cli", "claude_cli",
+        "chatgpt", "claude", "sakana", "codex_cli", "claude_cli", "store",
     }
     assert checks["chatgpt"]["detail"] == checks["sakana"]["detail"] == "present"
     assert checks["claude"]["detail"] == "missing"
@@ -192,6 +193,177 @@ def test_doctor_json(tmp_path, monkeypatch, capsys, doctor):
     monkeypatch.setattr(cli, "_cached", lambda *args: True)
     assert cli.main(["doctor"]) == 0
     assert secret not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("state, status, detail", [
+    ("missing", "ok", "not created yet"),
+    ("current", "ok", "schema v1"),
+    ("behind", "warn", "will migrate on first use"),
+    ("newer", "error", "newer than supported"),
+    ("mismatch", "error", "checksum"),
+])
+def test_doctor_store(doctor, tmp_path, monkeypatch, state, status, detail):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    # Server state follows ROOT_DIR even when doctor runs elsewhere.
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.chdir(other)
+    path = tmp_path / "data" / "runtime" / "mrl.sqlite3"
+    db = Database(path)
+    if state == "behind":
+        path.parent.mkdir(parents=True)
+        path.touch()
+    elif state != "missing":
+        with db.transaction() as conn:
+            if state == "newer":
+                conn.execute("UPDATE schema_migrations SET version = 9999")
+                conn.execute("PRAGMA user_version = 9999")
+            elif state == "mismatch":
+                conn.execute("UPDATE schema_migrations SET checksum = 'changed'")
+
+    before = path.read_bytes() if path.exists() else None
+    check = doctor(1 if status == "error" else 0)["store"]
+    assert check["status"] == status
+    assert detail in check["detail"]
+    assert not (other / "data").exists()
+    if before is None:
+        assert not (tmp_path / "data").exists()
+    else:
+        assert list(path.parent.iterdir()) == [path]
+        assert path.read_bytes() == before
+
+
+def test_doctor_rejects_runtime_file(doctor, tmp_path, monkeypatch):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    runtime = tmp_path / "data" / "runtime"
+    runtime.parent.mkdir()
+    runtime.write_text("keep")
+    check = doctor(1)["store"]
+    assert check["status"] == "error"
+    assert "directory" in check["detail"]
+    assert runtime.read_text() == "keep"
+
+
+def test_doctor_rejects_database_directory(doctor, tmp_path, monkeypatch):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    path = tmp_path / "data" / "runtime" / "mrl.sqlite3"
+    path.mkdir(parents=True)
+    check = doctor(1)["store"]
+    assert check["status"] == "error"
+    assert "regular file" in check["detail"]
+    assert list(path.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="requires non-root POSIX modes")
+@pytest.mark.parametrize("target, existing", [
+    ("database", True), ("runtime", True), ("runtime", False), ("data", False), ("linked", True),
+])
+def test_doctor_rejects_unwritable_store(doctor, tmp_path, monkeypatch, target, existing):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    data = tmp_path / "data"
+    runtime = data / "runtime"
+    path = runtime / "mrl.sqlite3"
+    linked = data / "linked"
+    if target == "linked":
+        Database(linked / path.name).migrate()
+        runtime.mkdir(parents=True)
+        path.symlink_to(linked / path.name)
+    elif existing:
+        Database(path).migrate()
+    else:
+        (data if target == "data" else runtime).mkdir(parents=True)
+    restricted = {"database": path, "runtime": runtime, "data": data, "linked": linked}[target]
+    before = set(data.rglob("*"))
+    mode = restricted.stat().st_mode
+    try:
+        restricted.chmod(0o400 if target == "database" else 0o500)
+        check = doctor(1)["store"]
+        assert check["status"] == "error"
+        assert "writable" in check["detail"]
+        assert set(data.rglob("*")) == before
+    finally:
+        restricted.chmod(mode)
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="requires non-root POSIX modes")
+@pytest.mark.parametrize("suffix", ["-wal", "-shm"])
+def test_doctor_rejects_readonly_store_sidecar(doctor, tmp_path, monkeypatch, suffix):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    path = tmp_path / "data" / "runtime" / "mrl.sqlite3"
+    path.parent.mkdir(parents=True)
+    target = tmp_path / "linked" / path.name
+    with Database(target).transaction():
+        path.symlink_to(target)
+        assert doctor(0)["store"]["status"] == "ok"
+        sidecar = Path(f"{target}{suffix}")
+        mode = sidecar.stat().st_mode
+        try:
+            sidecar.chmod(0o400)
+            check = doctor(1)["store"]
+            assert check["status"] == "error"
+            assert suffix in check["detail"]
+            assert "writable" in check["detail"]
+        finally:
+            sidecar.chmod(mode)
+
+
+def test_doctor_rejects_sidecar_directory(doctor, tmp_path, monkeypatch):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    path = tmp_path / "data" / "runtime" / "mrl.sqlite3"
+    sidecar = Path(f"{path}-shm")
+    sidecar.mkdir(parents=True)
+    check = doctor(1)["store"]
+    assert check["status"] == "error"
+    assert "regular file" in check["detail"]
+    assert list(path.parent.iterdir()) == [sidecar]
+
+
+def test_doctor_reports_malformed_history(doctor, tmp_path, monkeypatch):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    expected = set(doctor(0))
+    db = Database(tmp_path / "data" / "runtime" / "mrl.sqlite3")
+    with db.transaction() as conn:
+        conn.execute("ALTER TABLE schema_migrations RENAME TO original")
+        conn.execute("""
+            CREATE TABLE schema_migrations AS
+            SELECT CAST(version AS TEXT) AS version, name, checksum, applied_at FROM original
+        """)
+    checks = doctor(1)
+    assert set(checks) == expected
+    assert checks["store"]["status"] == "error"
+    assert "mismatch" in checks["store"]["detail"]
+
+
+@pytest.mark.parametrize("error", [StoreError("WAL needs recovery"), MigrationError("bad history")])
+def test_doctor_reports_store_error_detail(doctor, monkeypatch, error):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    monkeypatch.setattr(Database, "schema_status", Mock(side_effect=error))
+    check = doctor(1)["store"]
+    assert check["status"] == "error"
+    assert f"{type(error).__name__}: {error}" in check["detail"]
+
+
+def test_doctor_redacts_unexpected_store_exception(doctor, monkeypatch):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    expected = set(doctor(0))
+    monkeypatch.setattr(Database, "schema_status", Mock(side_effect=TypeError("secret")))
+    checks = doctor(1)
+    assert set(checks) == expected
+    assert checks["store"]["status"] == "error"
+    assert checks["store"]["detail"] == "cannot inspect schema (TypeError)"
+    assert "secret" not in json.dumps(checks)
+
+
+def test_doctor_reports_unreadable_store(doctor, tmp_path, monkeypatch):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    path = tmp_path / "data" / "runtime" / "mrl.sqlite3"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"invalid database")
+    check = doctor(1)["store"]
+    assert check["status"] == "error"
+    assert "cannot inspect schema" in check["detail"]
+    assert "DatabaseError: file is not a database" in check["detail"]
+    assert path.read_bytes() == b"invalid database"
 
 
 def test_doctor_workspace(doctor, tmp_path, monkeypatch):
