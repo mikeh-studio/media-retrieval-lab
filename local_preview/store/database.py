@@ -79,6 +79,10 @@ def _schema(conn: sqlite3.Connection, migrations: list[_Migration]) -> tuple[int
     version = rows[-1][0] if rows else 0
     if version != user_version:
         return version, "mismatch"
+    if not rows and conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type != 'table' OR name != 'schema_migrations' LIMIT 1"
+    ).fetchone():
+        return 0, "mismatch"
     if version > len(migrations):
         return version, "newer"
     expected = [(m.version, m.checksum) for m in migrations[:version]]
@@ -275,7 +279,13 @@ class Database:
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
-        """Own the outer transaction and write lock. Nested SQL savepoints are allowed."""
+        """Own the outer transaction and write lock, allowing nested SQL savepoints.
+
+        Let sqlite3 errors propagate out of the transaction instead of catching them
+        and continuing. If SQLite rolls back after OR ROLLBACK, RAISE(ROLLBACK),
+        or an I/O error, executemany() can write the remaining rows from a generator
+        in autocommit mode before transaction() raises StoreError.
+        """
         if getattr(_transaction, "active", False):
             raise StoreError("Nested store transactions are not supported")
         migrations = self._ensure_migrated()
@@ -295,7 +305,7 @@ class Database:
     def read(self) -> Iterator[sqlite3.Connection]:
         """Hold a query-only snapshot of the validated schema without a write lock."""
         migrations = self._ensure_migrated()
-        with self._connect() as conn, conn:
+        with self._connect(options="mode=ro") as conn, conn:
             conn.execute("PRAGMA query_only = ON")
             conn.execute("BEGIN")
             _check_current(conn, migrations)

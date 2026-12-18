@@ -22,6 +22,10 @@ from local_preview.store.database import _enable_wal
 
 ROOT = Path(__file__).resolve().parents[1]
 INSERT = "INSERT INTO imports VALUES ('example', '2026-01-01', NULL, '[]', 0)"
+CREATE_LEDGER = (
+    "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, "
+    "name TEXT NOT NULL, checksum TEXT NOT NULL, applied_at TEXT NOT NULL)"
+)
 
 
 @pytest.fixture
@@ -38,6 +42,13 @@ assert "local_preview.local_api" not in sys.modules
 assert "local_api" not in sys.modules
 """
     subprocess.run([sys.executable, "-c", probe], cwd=ROOT, check=True)
+
+
+def test_packaged_migrations_use_lf():
+    directory = resources.files("local_preview.store") / "migrations"
+    for file in directory.iterdir():
+        if file.name.endswith(".sql"):
+            assert b"\r" not in file.read_bytes(), file.name
 
 
 def test_first_read_migrates_and_repeat_migration_is_inert(db):
@@ -165,6 +176,20 @@ def test_read_keeps_validated_schema_during_migration(tmp_path):
         assert reader.execute("PRAGMA user_version").fetchone() == (2,)
 
 
+def test_read_stays_readonly_with_query_only_off(db):
+    db.migrate()
+    with closing(sqlite3.connect(db.path, isolation_level=None)) as writer:
+        writer.execute(INSERT.replace("example", "committed"))
+        assert Path(f"{db.path}-wal").stat().st_size > 0
+        assert Path(f"{db.path}-shm").is_file()
+        with db.read() as reader:
+            assert reader.execute("SELECT domain FROM imports").fetchall() == [("committed",)]
+            reader.execute("PRAGMA query_only = OFF")
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                reader.execute(INSERT)
+        assert writer.execute("SELECT domain FROM imports").fetchall() == [("committed",)]
+
+
 @pytest.mark.parametrize("statement", ["COMMIT", "ROLLBACK"])
 def test_read_cannot_release_validated_snapshot(db, statement):
     with db.read() as reader:
@@ -174,11 +199,23 @@ def test_read_cannot_release_validated_snapshot(db, statement):
         assert reader.in_transaction
 
 
+def test_migration_accepts_empty_ledger_alone(db):
+    db.path.parent.mkdir()
+    with closing(sqlite3.connect(db.path)) as conn:
+        conn.execute(CREATE_LEDGER)
+    assert db.schema_status()["state"] == "behind"
+    db.migrate()
+    assert db.schema_status()["state"] == "current"
+
+
+@pytest.mark.parametrize("empty_ledger", [False, True])
 @pytest.mark.parametrize("ddl", ["CREATE TABLE notes(body TEXT)", "CREATE VIEW notes AS SELECT 1"])
-def test_migration_refuses_unrelated_database(db, ddl):
+def test_migration_refuses_unrelated_database(db, ddl, empty_ledger):
     db.path.parent.mkdir()
     with closing(sqlite3.connect(db.path)) as conn:
         conn.execute(ddl)
+        if empty_ledger:
+            conn.execute(CREATE_LEDGER)
         mode = conn.execute("PRAGMA journal_mode").fetchone()
         objects = conn.execute("SELECT * FROM sqlite_master").fetchall()
     before = db.path.read_bytes()

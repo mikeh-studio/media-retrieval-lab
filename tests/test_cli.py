@@ -285,6 +285,39 @@ def test_doctor_rejects_unwritable_store(doctor, tmp_path, monkeypatch, target, 
         restricted.chmod(mode)
 
 
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="requires non-root POSIX modes")
+@pytest.mark.parametrize("suffix", ["-wal", "-shm"])
+def test_doctor_rejects_readonly_store_sidecar(doctor, tmp_path, monkeypatch, suffix):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    path = tmp_path / "data" / "runtime" / "mrl.sqlite3"
+    path.parent.mkdir(parents=True)
+    target = tmp_path / "linked" / path.name
+    with Database(target).transaction():
+        path.symlink_to(target)
+        assert doctor(0)["store"]["status"] == "ok"
+        sidecar = Path(f"{target}{suffix}")
+        mode = sidecar.stat().st_mode
+        try:
+            sidecar.chmod(0o400)
+            check = doctor(1)["store"]
+            assert check["status"] == "error"
+            assert suffix in check["detail"]
+            assert "writable" in check["detail"]
+        finally:
+            sidecar.chmod(mode)
+
+
+def test_doctor_rejects_sidecar_directory(doctor, tmp_path, monkeypatch):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    path = tmp_path / "data" / "runtime" / "mrl.sqlite3"
+    sidecar = Path(f"{path}-shm")
+    sidecar.mkdir(parents=True)
+    check = doctor(1)["store"]
+    assert check["status"] == "error"
+    assert "regular file" in check["detail"]
+    assert list(path.parent.iterdir()) == [sidecar]
+
+
 def test_doctor_reports_malformed_history(doctor, tmp_path, monkeypatch):
     monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
     expected = set(doctor(0))

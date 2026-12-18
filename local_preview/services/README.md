@@ -63,6 +63,10 @@ The operational store is `self.store` (`local_preview/store`). Add a new numbere
 migration for each schema change and never edit an applied migration. Take
 `library_write_lock` first, then narrower locks, then a short store transaction.
 Never acquire an in-process lock while a SQLite transaction is open.
+Let `sqlite3` errors propagate out of the store transaction instead of catching
+them and continuing. If SQLite rolls back after `OR ROLLBACK`, `RAISE(ROLLBACK)`,
+or an I/O error, `executemany()` can write the remaining rows from a generator
+in autocommit mode before `transaction()` raises `StoreError`.
 
 ### Locks
 

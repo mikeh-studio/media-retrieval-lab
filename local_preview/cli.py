@@ -12,6 +12,7 @@ import platform
 import shutil
 import socket
 import sqlite3
+import stat
 import sys
 
 from local_preview.cli_llm import CLI_MODELS
@@ -211,9 +212,20 @@ def _store_access_error(path: Path) -> str | None:
             return "database must be a regular file"
         if not os.access(path, os.R_OK | os.W_OK):
             return "database must be readable and writable"
-        # SQLite creates WAL sidecars beside the target of a database symlink.
-        if path.is_symlink() and not os.access(path.resolve().parent, os.W_OK | os.X_OK):
-            return "database target directory must be writable and searchable"
+    # SQLite creates WAL sidecars beside the target of a database symlink.
+    target = path.resolve()
+    if path.is_symlink() and not os.access(target.parent, os.W_OK | os.X_OK):
+        return "database target directory must be writable and searchable"
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{target}{suffix}")
+        try:
+            mode = sidecar.lstat().st_mode
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(mode):
+            return f"database {suffix} must be a regular file"
+        if not os.access(sidecar, os.R_OK | os.W_OK):
+            return f"database {suffix} must be readable and writable"
     return None
 
 
