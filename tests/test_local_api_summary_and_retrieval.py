@@ -12,6 +12,8 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from local_preview.job_store import InMemoryJobStore
+
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 LOCAL_PREVIEW_DIR = ROOT_DIR / "local_preview"
@@ -25,7 +27,7 @@ LocalRAGService = local_api.LocalRAGService
 
 def _make_service(enabled=True):
     service = LocalRAGService.__new__(LocalRAGService)
-    service.jobs_lock = threading.Lock()
+    service.ingest_job_store = InMemoryJobStore()
     service.library_write_lock = threading.RLock()
     service.video_router_lock = threading.Lock()
     service.feedback = {}
@@ -177,7 +179,12 @@ def test_ask_history_fallback_uses_legacy_directory():
 def test_ingest_jobs_use_only_the_jobs_lock(tmp_path):
     service = LocalRAGService(engine=object(), data_dir=tmp_path)
     assert service.jobs_lock is not service.lock
+    # The host must hand its own locks to the stores, as the README lock table says.
+    assert service.ingest_job_store._lock is service.jobs_lock
+    assert service.ocr_job_store._lock is service.ocr_lock
+    assert service.eval_job_store._lock not in {service.lock, service.jobs_lock, service.ocr_lock}
     service.jobs_lock = MagicMock()
+    service.ingest_job_store = InMemoryJobStore(lock=service.jobs_lock)
     service.lock = None
     job = local_api.IngestJob(
         job_id="job1", video_id="vid1", url="", language="en", mode="single",
@@ -3134,7 +3141,6 @@ def test_ingest_persists_library_and_initializes_summary_cache():
     service = _make_service(enabled=False)
     service.engine = DummyEngine()
     service.lock = threading.Lock()
-    service.jobs = {}
     service.title_cache = {}
     service._append_ingest_log = lambda **kwargs: None
     service._hydrate_video_title = lambda video_id: None
@@ -3200,7 +3206,6 @@ def test_ingest_reingests_stale_video_without_force():
     service = _make_service(enabled=False)
     service.engine = DummyEngine()
     service.lock = threading.Lock()
-    service.jobs = {}
     service.title_cache = {}
     service._append_ingest_log = lambda **kwargs: None
     service._hydrate_video_title = lambda video_id: None

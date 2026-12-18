@@ -11,6 +11,7 @@ import faiss
 import numpy as np
 import pytest
 
+from local_preview.job_store import InMemoryJobStore
 from local_preview.services import ocr
 from pipelines.embed_ocr import build_ocr_embedding_records, embed_ocr
 from pipelines.extract_frames import build_frame_record, planned_timestamps
@@ -76,8 +77,7 @@ def _load_local_api():
 def _make_local_api_service(local_api, tmp_path):
     service = local_api.LocalRAGService.__new__(local_api.LocalRAGService)
     service.engine = FakeEngine()
-    service.ocr_jobs = {}
-    service.ocr_lock = threading.Lock()
+    service.ocr_job_store = InMemoryJobStore()
     service.log_lock = threading.Lock()
     service.runtime_data_dir = tmp_path / "runtime"
     service.legacy_data_dir = tmp_path / "legacy"
@@ -287,6 +287,23 @@ def test_local_api_local_video_path_validation(tmp_path):
 
     with pytest.raises(ValueError, match="supported video file"):
         service._normalize_local_video_path(str(text_path))
+
+
+def test_ocr_start_reads_latest_snapshot(monkeypatch, tmp_path):
+    service = _make_local_api_service(_load_local_api(), tmp_path)
+    video_path = tmp_path / "demo.mp4"
+    video_path.touch()
+
+    def advance(job_id):
+        queued = service.get_ocr_job(job_id)
+        service._update_ocr_job(job_id, status="running", step="extract_frames")
+        assert queued.status == "queued"
+
+    monkeypatch.setattr(threading.Thread, "start", threading.Thread.run)
+    monkeypatch.setattr(service, "_run_local_video_ocr_job", advance)
+    response = service.start_local_video_ocr_job(video_id="demo_001", video_path=str(video_path))
+    assert response["job"]["status"] == "running"
+    assert response["job"]["step"] == "extract_frames"
 
 
 def test_local_api_starts_local_video_ocr_job(monkeypatch, tmp_path):

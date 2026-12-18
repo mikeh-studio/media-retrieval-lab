@@ -33,7 +33,8 @@ include-package-data = false
 
 [tool.setuptools.packages.find]
 include = [
-    "local_preview", "local_preview.stt", "multilingual", "retrieval", "pipelines",
+    "local_preview", "local_preview.services", "local_preview.stt",
+    "multilingual", "retrieval", "pipelines",
     "evals", "evals.digest", "evals.stt", "evals.summary", "evals.video_routing",
 ]
 exclude = ["tests*", "*.tests*", "e2e*", "node_modules*", "data", "reports", "evals.reports*"]

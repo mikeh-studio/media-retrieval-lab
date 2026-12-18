@@ -23,12 +23,37 @@ jobs:
         run: |
           python -m pip install --upgrade pip setuptools -c requirements-security.txt
           pip install -r requirements.txt pytest pip-audit
-          pip install -e . --no-deps
 
       - name: Check wheel contents
         run: |
           pip wheel . --no-deps -w dist
           python scripts/check_wheel_contents.py --repo . dist/*.whl
+
+      - name: Smoke test installed wheel imports
+        run: |
+          tmpdir=$(mktemp -d)
+          target="$tmpdir/site"
+          pip install --no-deps --target "$target" dist/*.whl
+          cd "$tmpdir"
+          python -I -c '
+          import site, sys, sysconfig
+          from pathlib import Path
+
+          target = Path(sys.argv[1]).resolve()
+          sys.path[:] = [
+              str(target), sysconfig.get_path("stdlib"),
+              sysconfig.get_config_var("DESTSHARED"), *site.getsitepackages(),
+          ]
+          import local_preview.job_store
+          import local_preview.eval_generator
+          import local_preview.services._shared
+
+          for module in (local_preview.job_store, local_preview.eval_generator, local_preview.services._shared):
+              assert Path(module.__file__).resolve().is_relative_to(target), module.__file__
+          ' "$target"
+
+      - name: Install editable checkout
+        run: pip install -e . --no-deps
 
       - name: Smoke test the CLI
         run: |

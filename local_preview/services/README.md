@@ -40,20 +40,25 @@ Mixins use the host's file and library helpers (`_read_json_file`,
 `_read_jsonl_file`, `_count_jsonl_file`, `_resolve_existing_path`, `_library_source`)
 to read the same configured library and artifacts.
 
+The host creates three in-memory `JobStore` instances. Ingest (including audio)
+and OCR use `ingest_job_store` and `ocr_job_store`. The lazy eval generator receives
+`eval_job_store`. Treat job snapshots as read-only and fetch again after updates.
+
 ### Locks
 
-All locks are created in `LocalRAGService.__init__`. When two are held together, take
+The host creates its locks in `LocalRAGService.__init__`. When two are held together, take
 them in this order: `library_write_lock` first, then the narrower lock. Never acquire
 `library_write_lock` while holding another lock.
 
 | Lock | Guards | Taken inside `library_write_lock`? |
 | --- | --- | --- |
 | `library_write_lock` (reentrant) | library mutations, persistence, transcript saves | outermost |
-| `jobs_lock` | ingest jobs dict | yes (audio completion) |
+| `jobs_lock` | ingest job store | yes (audio completion) |
 | `video_router_lock` | router build and invalidation | yes |
 | `ask_history_lock` | Ask history reads and writes | yes |
 | `log_lock` | ingest log files | yes |
-| `ocr_lock` | OCR jobs | no |
+| `ocr_lock` | OCR job store | no |
+| `eval_job_store` internal lock | eval jobs and single-flight claim | no |
 | `feedback_lock` | search feedback store | no |
 | `lock` | lazy factories and the audio queue | no |
 | `search._LEXICAL_INDEX_LOCK` | lexical index build | no |

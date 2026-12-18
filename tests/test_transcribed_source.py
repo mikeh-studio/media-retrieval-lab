@@ -121,7 +121,6 @@ def test_ingest_rechunks_stale_audio_from_canonical_segments(library, monkeypatc
     service = _make_service()
     service.engine = SimpleNamespace(library=library)
     service.lock = threading.Lock()
-    service.jobs = {}
     service.video_router = object()
     monkeypatch.setattr(local_api, "SERVICE", service)
     status, _, payload = _request(

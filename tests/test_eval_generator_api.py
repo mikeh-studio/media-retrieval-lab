@@ -7,8 +7,13 @@ import json
 import os
 import socket
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 LOCAL_PREVIEW_DIR = ROOT_DIR / "local_preview"
@@ -143,6 +148,59 @@ def _request(method, path, body=None, *, request_headers=None, authenticated=Tru
         for key, value in (line.split(":", 1) for line in header_lines[1:])
     }
     return status, headers, payload
+
+
+def test_concurrent_first_requests_share_eval_generator(monkeypatch, tmp_path):
+    service = local_api.LocalRAGService(engine=object(), data_dir=tmp_path)
+    constructor = local_api.EvalGeneratorService
+    start = threading.Barrier(2, timeout=5)
+
+    def slow_constructor(**kwargs):
+        time.sleep(0.05)
+        return constructor(**kwargs)
+
+    def get_generator():
+        start.wait()
+        return service._eval_generator_service()
+
+    monkeypatch.setattr(local_api, "EvalGeneratorService", slow_constructor)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(get_generator) for _ in range(2)]
+        first, second = [future.result() for future in futures]
+    assert first is second
+    assert first.job_store is service.eval_job_store
+
+
+@pytest.mark.parametrize("state", ["queued", "running"])
+def test_generator_busy_returns_409(monkeypatch, tmp_path, state):
+    service = local_api.LocalRAGService(engine=object(), data_dir=tmp_path)
+    monkeypatch.setattr(local_api, "SERVICE", service)
+    generator = service._eval_generator_service()
+    monkeypatch.setattr(generator, "video_getter", lambda video_id: {"chunks": [{}]})
+    monkeypatch.setattr(
+        generator, "capabilities", lambda **kw: {"available": True, "authenticated": True}
+    )
+
+    def advance(job_id):
+        generator._update_job(job_id, status=state)
+
+    # Advance the worker before the start response is serialized.
+    monkeypatch.setattr(threading.Thread, "start", threading.Thread.run)
+    monkeypatch.setattr(generator, "_run_job", advance)
+
+    path = "/v1/eval-generator/jobs"
+    body = {"video_ids": ["demo-video"]}
+    status, _, payload = _request("POST", path, body)
+    assert status == 202
+    job = json.loads(payload)["job"]
+    assert job["status"] == state
+    status, _, payload = _request("POST", path, body)
+    assert status == 409
+    assert json.loads(payload)["error"] == {
+        "code": "GENERATOR_BUSY",
+        "message": "Another evaluation generator job is already running.",
+    }
+    assert generator.list_jobs() == [job]
 
 
 def test_generator_http_lifecycle_routes(monkeypatch):

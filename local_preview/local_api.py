@@ -51,6 +51,7 @@ from local_preview.audio_ingest import IngestJob  # noqa: E402
 from local_preview.audio_media import serve_media  # noqa: E402
 from local_preview.collection_summary import CollectionSummaryError  # noqa: E402
 from local_preview.feeds import preview_feed  # noqa: E402
+from local_preview.job_store import InMemoryJobStore, JobStore  # noqa: E402
 from local_preview.key_areas import KeyAreasGenerationError  # noqa: E402
 from local_preview.digest import DigestNotFound, DigestService  # noqa: E402
 from local_preview.evidence_selection import EvidenceSelection  # noqa: E402
@@ -73,7 +74,11 @@ from multilingual.rag_engine import RAGEngine  # noqa: E402
 from multilingual.reranker import RERANKER_ENV  # noqa: E402, F401
 from multilingual.source_model import normalize_source  # noqa: E402
 from local_preview.grounded_answer import build_citation_catalog  # noqa: E402, F401
-from local_preview.eval_generator import EvalGeneratorError, EvalGeneratorService  # noqa: E402
+from local_preview.eval_generator import (  # noqa: E402
+    EvalGeneratorError,
+    EvalGeneratorJob,
+    EvalGeneratorService,
+)
 from local_preview import cli_llm  # noqa: E402
 from local_preview.cli_llm import CLI_MODELS, resolve_cli_model  # noqa: E402
 from local_preview.codex_runner import CodexRunnerError  # noqa: E402
@@ -305,9 +310,14 @@ class LocalRAGService(
         self._openai_client = None
         self._sakana_client = None
         self.jobs_lock = threading.Lock()
-        self.jobs: Dict[str, IngestJob] = {}
-        self.ocr_jobs: Dict[str, LocalVideoOCRJob] = {}
+        self.ingest_job_store: JobStore[IngestJob] = InMemoryJobStore(
+            lock=self.jobs_lock, clock=now_iso
+        )
         self.ocr_lock = threading.Lock()
+        self.ocr_job_store: JobStore[LocalVideoOCRJob] = InMemoryJobStore(
+            lock=self.ocr_lock, clock=now_iso
+        )
+        self.eval_job_store: JobStore[EvalGeneratorJob] = InMemoryJobStore(clock=now_iso)
         self.title_cache: Dict[str, str] = {}
         self.feedback_lock = threading.Lock()
         self.video_router_lock = threading.Lock()
@@ -404,26 +414,28 @@ class LocalRAGService(
 
     def _eval_generator_service(self) -> EvalGeneratorService:
         """Return the lazy local Codex evaluation generator service."""
-        service = getattr(self, "eval_generator", None)
-        if service is None:
-            def generator_video(video_id: str):
-                video = self.engine.library.videos.get(video_id)
-                if not isinstance(video, dict):
-                    return None
-                return {
-                    **video,
-                    "chunking": self.engine.library.get_video_chunking_metadata(
-                        video_id
-                    ),
-                }
+        with self.lock:
+            service = getattr(self, "eval_generator", None)
+            if service is None:
+                def generator_video(video_id: str):
+                    video = self.engine.library.videos.get(video_id)
+                    if not isinstance(video, dict):
+                        return None
+                    return {
+                        **video,
+                        "chunking": self.engine.library.get_video_chunking_metadata(
+                            video_id
+                        ),
+                    }
 
-            service = EvalGeneratorService(
-                root_dir=_shared.ROOT_DIR,
-                runtime_dir=self.runtime_data_dir,
-                video_getter=generator_video,
-            )
-            self.eval_generator = service
-        return service
+                service = EvalGeneratorService(
+                    root_dir=_shared.ROOT_DIR,
+                    runtime_dir=self.runtime_data_dir,
+                    video_getter=generator_video,
+                    job_store=self.eval_job_store,
+                )
+                self.eval_generator = service
+            return service
 
     def _label_draft_service(self) -> LabelDraftService:
         """Return the single label workflow service for this server."""
