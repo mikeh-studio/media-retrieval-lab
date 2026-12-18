@@ -51,7 +51,7 @@ from local_preview.audio_ingest import IngestJob  # noqa: E402
 from local_preview.audio_media import open_registered_media, serve_media  # noqa: E402
 from local_preview.collection_summary import CollectionSummaryError  # noqa: E402
 from local_preview.feeds import preview_feed  # noqa: E402
-from local_preview.job_store import InMemoryJobStore, JobStore  # noqa: E402
+from local_preview.job_store import JobStore, SqliteJobStore  # noqa: E402
 from local_preview.key_areas import KeyAreasGenerationError  # noqa: E402
 from local_preview.digest import DigestNotFound, DigestService  # noqa: E402
 from local_preview.evaluation_reports import EvaluationReportStore  # noqa: E402
@@ -63,6 +63,7 @@ from local_preview.evidence_workspace import (  # noqa: E402
 from local_preview.novelty import NoveltyError  # noqa: E402
 from local_preview.runtime_paths import RuntimePaths  # noqa: E402
 from local_preview.store import Database  # noqa: E402
+from local_preview.store.owners import JobOwner  # noqa: E402
 from local_preview.stt.base import capabilities as stt_capabilities  # noqa: E402
 from local_preview.subscription_ingest import (  # noqa: E402
     ingest_podcast,
@@ -320,15 +321,6 @@ class LocalRAGService(
         )
         self._openai_client = None
         self._sakana_client = None
-        self.jobs_lock = threading.Lock()
-        self.ingest_job_store: JobStore[IngestJob] = InMemoryJobStore(
-            lock=self.jobs_lock, clock=now_iso
-        )
-        self.ocr_lock = threading.Lock()
-        self.ocr_job_store: JobStore[LocalVideoOCRJob] = InMemoryJobStore(
-            lock=self.ocr_lock, clock=now_iso
-        )
-        self.eval_job_store: JobStore[EvalGeneratorJob] = InMemoryJobStore(clock=now_iso)
         self.title_cache: Dict[str, str] = {}
         self.feedback_lock = threading.Lock()
         self.video_router_lock = threading.Lock()
@@ -336,6 +328,16 @@ class LocalRAGService(
         data_dir = _shared.ROOT_DIR / "data" if data_dir is None else data_dir
         self.paths = RuntimePaths.for_data_dir(data_dir)
         self.store = Database(self.paths.database_file)
+        owner = JobOwner(self.paths.job_owners_dir)
+        self.ingest_job_store: JobStore[IngestJob] = SqliteJobStore(
+            self.store, kind="ingest", job_type=IngestJob, owner=owner, clock=now_iso
+        )
+        self.ocr_job_store: JobStore[LocalVideoOCRJob] = SqliteJobStore(
+            self.store, kind="ocr", job_type=LocalVideoOCRJob, owner=owner, clock=now_iso
+        )
+        self.eval_job_store: JobStore[EvalGeneratorJob] = SqliteJobStore(
+            self.store, kind="eval_generator", job_type=EvalGeneratorJob, owner=owner, clock=now_iso
+        )
         self.feedback: Dict[str, dict] = {}
         self.feedback_index: Dict[str, dict] = {}
         self.feedback_tuning_enabled = str(

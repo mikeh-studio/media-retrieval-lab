@@ -197,7 +197,7 @@ def test_doctor_json(tmp_path, monkeypatch, capsys, doctor):
 
 @pytest.mark.parametrize("state, status, detail", [
     ("missing", "ok", "not created yet"),
-    ("current", "ok", "schema v1"),
+    ("current", "ok", "schema v2"),
     ("behind", "warn", "will migrate on first use"),
     ("newer", "error", "newer than supported"),
     ("mismatch", "error", "checksum"),
@@ -216,7 +216,7 @@ def test_doctor_store(doctor, tmp_path, monkeypatch, state, status, detail):
     elif state != "missing":
         with db.transaction() as conn:
             if state == "newer":
-                conn.execute("UPDATE schema_migrations SET version = 9999")
+                conn.execute("UPDATE schema_migrations SET version = 9999 WHERE version = 2")
                 conn.execute("PRAGMA user_version = 9999")
             elif state == "mismatch":
                 conn.execute("UPDATE schema_migrations SET checksum = 'changed'")

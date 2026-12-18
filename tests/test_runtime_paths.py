@@ -20,6 +20,7 @@ def test_runtime_layout(tmp_path):
     assert paths.legacy_dir == legacy_dir
     assert paths.runtime_dir == data_dir / "runtime"
     assert paths.database_file == data_dir / "runtime" / "mrl.sqlite3"
+    assert paths.job_owners_dir == data_dir / "runtime" / "job-owners"
     assert paths.backups_dir == data_dir / "runtime" / "backups"
     assert paths.cache_dir == data_dir / "cache"
     assert paths.summary_cache_dir == data_dir / "cache" / "summaries"
@@ -66,6 +67,9 @@ def test_host_leaves_store_unopened(tmp_path, monkeypatch):
     service = LocalRAGService(engine=object(), data_dir=tmp_path)
     assert service.store.path == tmp_path / "runtime" / "mrl.sqlite3"
     assert not service.store.path.exists()
+    assert service.list_jobs() == []
+    assert service.store.path.is_file()
+    assert not service.paths.job_owners_dir.exists()
 
 
 def test_host_and_factories_use_runtime_paths(tmp_path, monkeypatch):
