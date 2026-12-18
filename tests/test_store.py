@@ -101,13 +101,14 @@ from local_preview.store import database
 
 schema = database._schema
 def signal_initial_version(conn, migrations):
+    assert conn.execute("PRAGMA busy_timeout").fetchone() == (60000,)
     result = schema(conn, migrations)
     database._schema = schema
     print(result[0], flush=True)
     return result
 
 database._schema = signal_initial_version
-database.Database(sys.argv[1], migrations_dir=sys.argv[2]).migrate()
+database.Database(sys.argv[1], migrations_dir=sys.argv[2], busy_timeout_ms=60000).migrate()
 """
     with ExitStack() as stack, closing(sqlite3.connect(path)) as locker:
         # Both preflight checks must see v0 before either writer can advance it.
@@ -145,6 +146,68 @@ def test_incompatible_history_refuses_migration_and_first_use(db, change, messag
     with pytest.raises(StoreError, match=message):
         with Database(db.path).read():
             pytest.fail("incompatible store was opened")
+
+
+def test_read_keeps_validated_schema_during_migration(tmp_path):
+    (tmp_path / "0001_create.sql").write_text(
+        "CREATE TABLE entries(value TEXT); INSERT INTO entries VALUES ('original');"
+    )
+    first = Database(tmp_path / "store.sqlite3", migrations_dir=tmp_path)
+    with first.read() as reader:
+        # No caller query should be needed to pin the validated schema.
+        (tmp_path / "0002_rename.sql").write_text("ALTER TABLE entries RENAME value TO label;")
+        second = Database(first.path, migrations_dir=tmp_path)
+        second.migrate()
+        assert reader.execute("SELECT value FROM entries").fetchall() == [("original",)]
+        assert reader.execute("PRAGMA user_version").fetchone() == (1,)
+    with second.read() as reader:
+        assert reader.execute("SELECT label FROM entries").fetchall() == [("original",)]
+        assert reader.execute("PRAGMA user_version").fetchone() == (2,)
+
+
+@pytest.mark.parametrize("statement", ["COMMIT", "ROLLBACK"])
+def test_read_cannot_release_validated_snapshot(db, statement):
+    with db.read() as reader:
+        with pytest.raises(sqlite3.DatabaseError) as error:
+            reader.execute(statement)
+        assert error.value.sqlite_errorcode == sqlite3.SQLITE_AUTH
+        assert reader.in_transaction
+
+
+@pytest.mark.parametrize("ddl", ["CREATE TABLE notes(body TEXT)", "CREATE VIEW notes AS SELECT 1"])
+def test_migration_refuses_unrelated_database(db, ddl):
+    db.path.parent.mkdir()
+    with closing(sqlite3.connect(db.path)) as conn:
+        conn.execute(ddl)
+        mode = conn.execute("PRAGMA journal_mode").fetchone()
+        objects = conn.execute("SELECT * FROM sqlite_master").fetchall()
+    before = db.path.read_bytes()
+    status = db.schema_status()
+    with pytest.raises(MigrationError, match="mismatch"):
+        db.migrate()
+    assert status["state"] == "mismatch"
+    assert db.path.read_bytes() == before
+    with closing(sqlite3.connect(db.path)) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone() == mode
+        assert conn.execute("PRAGMA user_version").fetchone() == (0,)
+        assert conn.execute("SELECT * FROM sqlite_master").fetchall() == objects
+
+
+@pytest.mark.parametrize("operation", ["transaction", "read"])
+def test_instance_rejects_replaced_database(db, tmp_path, operation):
+    db.migrate()
+    replacement = Database(tmp_path / "replacement.sqlite3")
+    with replacement.transaction() as conn:
+        conn.execute("UPDATE schema_migrations SET checksum = 'different' WHERE version = 1")
+    replacement.path.replace(db.path)
+    before = db.path.read_bytes()
+    with pytest.raises(MigrationError, match="checksum"):
+        with getattr(db, operation)() as conn:
+            if operation == "transaction":
+                conn.execute(INSERT)
+    assert db.path.read_bytes() == before
+    with closing(sqlite3.connect(db.path)) as conn:
+        assert conn.execute("SELECT * FROM imports").fetchall() == []
 
 
 @pytest.mark.parametrize("operation", ["transaction", "read"])
@@ -295,11 +358,25 @@ def test_migration_with_dangling_reference_rolls_back(parent_child_db, tmp_path)
         assert conn.execute("PRAGMA user_version").fetchone() == (1,)
 
 
+def test_existing_foreign_key_violation_blocks_migration(parent_child_db, tmp_path):
+    parent_child_db.migrate()
+    with closing(sqlite3.connect(parent_child_db.path, isolation_level=None)) as conn:
+        conn.execute("PRAGMA foreign_keys = OFF")
+        conn.execute("INSERT INTO child VALUES (2)")
+    (tmp_path / "0002_unrelated.sql").write_text("CREATE TABLE unrelated(x);")
+    with pytest.raises(MigrationError, match="foreign key"):
+        parent_child_db.migrate()
+    with closing(sqlite3.connect(parent_child_db.path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone() == (1,)
+        assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'unrelated'").fetchall()
+
+
 @pytest.mark.parametrize("operation", ["read", "transaction"])
 def test_connection_settings_and_lifetime(db, operation):
     with getattr(db, operation)() as conn:
         assert conn.isolation_level is None
-        assert conn.in_transaction == (operation == "transaction")
+        assert conn.in_transaction
+        assert conn.execute("PRAGMA query_only").fetchone() == (int(operation == "read"),)
         assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
         assert conn.execute("PRAGMA foreign_keys").fetchone() == (1,)
         assert conn.execute("PRAGMA busy_timeout").fetchone() == (5000,)

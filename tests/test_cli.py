@@ -16,7 +16,7 @@ from unittest.mock import Mock
 import pytest
 
 from local_preview import cli
-from local_preview.store import Database
+from local_preview.store import Database, MigrationError, StoreError
 
 
 def test_packaging_matches_runtime(monkeypatch):
@@ -233,6 +233,58 @@ def test_doctor_store(doctor, tmp_path, monkeypatch, state, status, detail):
         assert path.read_bytes() == before
 
 
+def test_doctor_rejects_runtime_file(doctor, tmp_path, monkeypatch):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    runtime = tmp_path / "data" / "runtime"
+    runtime.parent.mkdir()
+    runtime.write_text("keep")
+    check = doctor(1)["store"]
+    assert check["status"] == "error"
+    assert "directory" in check["detail"]
+    assert runtime.read_text() == "keep"
+
+
+def test_doctor_rejects_database_directory(doctor, tmp_path, monkeypatch):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    path = tmp_path / "data" / "runtime" / "mrl.sqlite3"
+    path.mkdir(parents=True)
+    check = doctor(1)["store"]
+    assert check["status"] == "error"
+    assert "regular file" in check["detail"]
+    assert list(path.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0, reason="requires non-root POSIX modes")
+@pytest.mark.parametrize("target, existing", [
+    ("database", True), ("runtime", True), ("runtime", False), ("data", False), ("linked", True),
+])
+def test_doctor_rejects_unwritable_store(doctor, tmp_path, monkeypatch, target, existing):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    data = tmp_path / "data"
+    runtime = data / "runtime"
+    path = runtime / "mrl.sqlite3"
+    linked = data / "linked"
+    if target == "linked":
+        Database(linked / path.name).migrate()
+        runtime.mkdir(parents=True)
+        path.symlink_to(linked / path.name)
+    elif existing:
+        Database(path).migrate()
+    else:
+        (data if target == "data" else runtime).mkdir(parents=True)
+    restricted = {"database": path, "runtime": runtime, "data": data, "linked": linked}[target]
+    before = set(data.rglob("*"))
+    mode = restricted.stat().st_mode
+    try:
+        restricted.chmod(0o400 if target == "database" else 0o500)
+        check = doctor(1)["store"]
+        assert check["status"] == "error"
+        assert "writable" in check["detail"]
+        assert set(data.rglob("*")) == before
+    finally:
+        restricted.chmod(mode)
+
+
 def test_doctor_reports_malformed_history(doctor, tmp_path, monkeypatch):
     monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
     expected = set(doctor(0))
@@ -247,6 +299,15 @@ def test_doctor_reports_malformed_history(doctor, tmp_path, monkeypatch):
     assert set(checks) == expected
     assert checks["store"]["status"] == "error"
     assert "mismatch" in checks["store"]["detail"]
+
+
+@pytest.mark.parametrize("error", [StoreError("WAL needs recovery"), MigrationError("bad history")])
+def test_doctor_reports_store_error_detail(doctor, monkeypatch, error):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    monkeypatch.setattr(Database, "schema_status", Mock(side_effect=error))
+    check = doctor(1)["store"]
+    assert check["status"] == "error"
+    assert f"{type(error).__name__}: {error}" in check["detail"]
 
 
 def test_doctor_redacts_unexpected_store_exception(doctor, monkeypatch):
@@ -268,6 +329,7 @@ def test_doctor_reports_unreadable_store(doctor, tmp_path, monkeypatch):
     check = doctor(1)["store"]
     assert check["status"] == "error"
     assert "cannot inspect schema" in check["detail"]
+    assert "DatabaseError: file is not a database" in check["detail"]
     assert path.read_bytes() == b"invalid database"
 
 
