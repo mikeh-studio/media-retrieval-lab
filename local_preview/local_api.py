@@ -56,6 +56,7 @@ from local_preview.key_areas import KeyAreasGenerationError  # noqa: E402
 from local_preview.digest import DigestNotFound, DigestService  # noqa: E402
 from local_preview.evidence_selection import EvidenceSelection  # noqa: E402
 from local_preview.novelty import NoveltyError  # noqa: E402
+from local_preview.runtime_paths import RuntimePaths  # noqa: E402
 from local_preview.stt.base import capabilities as stt_capabilities  # noqa: E402
 from local_preview.subscription_ingest import (  # noqa: E402
     ingest_podcast,
@@ -322,26 +323,16 @@ class LocalRAGService(
         self.feedback_lock = threading.Lock()
         self.video_router_lock = threading.Lock()
         self.video_router = None
-        data_dir = _shared.ROOT_DIR / "data" if data_dir is None else Path(data_dir)
-        self.runtime_data_dir = data_dir / "runtime"
-        self.cache_data_dir = data_dir / "cache"
-        self.summary_cache_dir = self.cache_data_dir / "summaries"
-        self.study_section_cache_dir = self.cache_data_dir / "study_sections"
-        self.legacy_data_dir = Path(__file__).resolve().parent / "data"
-        self.feedback_path = self.runtime_data_dir / "search_feedback.json"
-        self.legacy_feedback_path = self.legacy_data_dir / "search_feedback.json"
+        data_dir = _shared.ROOT_DIR / "data" if data_dir is None else data_dir
+        self.paths = RuntimePaths.for_data_dir(data_dir)
         self.feedback: Dict[str, dict] = {}
         self.feedback_index: Dict[str, dict] = {}
         self.feedback_tuning_enabled = str(
             os.environ.get("YT_RAG_FEEDBACK_TUNING", "1")
         ).strip().lower() not in {"0", "false", "off", "no"}
         self.ask_history_lock = threading.Lock()
-        self.ask_history_path = self.runtime_data_dir / "ask_history.json"
-        self.legacy_ask_history_path = self.legacy_data_dir / "ask_history.json"
         self.ask_history: Dict[str, List[dict]] = {}
         self.log_lock = threading.Lock()
-        self.ingest_log_path = self.runtime_data_dir / "ingest_jobs.log"
-        self.legacy_ingest_log_path = self.legacy_data_dir / "ingest_jobs.log"
         self._load_feedback()
         self._load_ask_history()
         # Pre-warm the cross-encoder off the request path when reranking is
@@ -397,7 +388,7 @@ class LocalRAGService(
     def subscription_store(self, *, wait_for_audio=False):
         """Bind feed polling to the same library and ingest jobs as the API."""
         return SubscriptionStore(
-            self.runtime_data_dir,
+            self.paths.runtime_dir,
             ingest_youtube=lambda *args: ingest_youtube(
                 *args, library=self.engine.library, write_lock=self.library_write_lock,
                 ingest=self.ingest,
@@ -430,7 +421,7 @@ class LocalRAGService(
 
                 service = EvalGeneratorService(
                     root_dir=_shared.ROOT_DIR,
-                    runtime_dir=self.runtime_data_dir,
+                    runtime_dir=self.paths.runtime_dir,
                     video_getter=generator_video,
                     job_store=self.eval_job_store,
                 )
@@ -446,7 +437,7 @@ class LocalRAGService(
                 label_workspace = Path(workspace) if workspace else _shared.ROOT_DIR / "data"
                 service = LabelDraftService(
                     root_dir=_shared.ROOT_DIR,
-                    runtime_dir=label_workspace / "runtime" if workspace else self.runtime_data_dir,
+                    runtime_dir=label_workspace / "runtime" if workspace else self.paths.runtime_dir,
                     eval_dir=label_workspace / "evaluation",
                     source_getter=lambda source_id: self.engine.library.videos.get(source_id),
                     drafter=cli_llm.CLI_LLM.text_response,
@@ -627,7 +618,7 @@ class LocalRAGService(
             service = getattr(self, "digest_service", None)
             if service is None:
                 service = DigestService(
-                    self.runtime_data_dir,
+                    self.paths.runtime_dir,
                     library=self.engine.library,
                     retrieve_fn=self.retrieve,
                     key_areas_fn=self.generate_key_areas,
@@ -807,7 +798,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
 
             if path == "/v1/evaluation/reports" or path.startswith("/v1/evaluation/reports/"):
                 from local_preview.evaluation_reports import EvaluationReportStore
-                store = EvaluationReportStore(SERVICE.runtime_data_dir / "evaluation_reports")
+                store = EvaluationReportStore(SERVICE.paths.evaluation_reports_dir)
                 if path == "/v1/evaluation/reports":
                     self._json({"ok": True, "reports": store.list_reports()})
                 else:
@@ -1359,7 +1350,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
 
             if path == "/v1/evaluation/reports":
                 from local_preview.evaluation_reports import EvaluationReportStore
-                store = EvaluationReportStore(SERVICE.runtime_data_dir / "evaluation_reports")
+                store = EvaluationReportStore(SERVICE.paths.evaluation_reports_dir)
                 self._json({"ok": True, "report": store.import_report(body)})
                 return
 

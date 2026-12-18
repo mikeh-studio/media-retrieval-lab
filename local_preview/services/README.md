@@ -40,6 +40,10 @@ Mixins use the host's file and library helpers (`_read_json_file`,
 `_read_jsonl_file`, `_count_jsonl_file`, `_resolve_existing_path`, `_library_source`)
 to read the same configured library and artifacts.
 
+Read runtime, cache, and legacy locations from `self.paths`, the immutable
+`RuntimePaths` instance built by the host. Add new locations as properties in
+`../runtime_paths.py`.
+
 The host creates three in-memory `JobStore` instances. Ingest (including audio)
 and OCR use `ingest_job_store` and `ocr_job_store`. The lazy eval generator receives
 `eval_job_store`. Treat job snapshots as read-only and fetch again after updates.

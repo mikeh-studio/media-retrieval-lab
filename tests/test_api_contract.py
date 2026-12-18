@@ -236,7 +236,8 @@ def _adapter(root, patch, transport, route=None):
     patch.setattr(local_api.LocalRAGService, "_load_feedback", lambda self: None, raising=True)
     patch.setattr(local_api.LocalRAGService, "_load_ask_history", lambda self: None, raising=True)
     service = local_api.LocalRAGService(engine=engine, data_dir=root)
-    patch.setattr(service, "legacy_ingest_log_path", root / "legacy.log", raising=True)
+    patch.setattr(service, "paths", local_api.RuntimePaths.for_data_dir(
+        root, legacy_dir=root / "legacy"), raising=True)
     patch.setattr(service, "_local_ocr_data_dir", lambda: root, raising=True)
     patch.setattr(service, "_study_provider_available", lambda provider: False, raising=True)
     patch.setattr(service, "_llm_text_response", _model_reply, raising=True)
@@ -250,7 +251,7 @@ def _adapter(root, patch, transport, route=None):
         return feeds.FetchResult(RSS, url, 200, {})
 
     patch.setattr(local_api, "preview_feed", partial(feeds.preview_feed, fetch=fetch))
-    store = local_api.SubscriptionStore(service.runtime_data_dir, fetch=fetch)
+    store = local_api.SubscriptionStore(service.paths.runtime_dir, fetch=fetch)
     patch.setattr(service, "subscription_store", lambda: store, raising=True)
     generator = service._eval_generator_service()
     patch.setattr(generator.codex_runner, "capabilities",

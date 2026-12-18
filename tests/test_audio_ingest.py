@@ -38,7 +38,7 @@ def app(tmp_path, monkeypatch):
     metadata = Mock()
     metadata.fetch_many.side_effect = AssertionError("Unexpected metadata lookup")
     library = VideoLibrary(data_dir=tmp_path / "data", metadata_client=metadata)
-    service = _make_service()
+    service = _make_service(data_dir=tmp_path)
     service.engine = SimpleNamespace(library=library)
     service.lock = threading.Lock()
     service._audio_ingest = None

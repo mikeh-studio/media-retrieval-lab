@@ -362,7 +362,6 @@ def test_poll_and_crud_routes_enforce_browser_boundary(tmp_path, monkeypatch):
 
 def test_podcast_duration_comes_from_stt_and_short_source_leaves_no_artifacts(audio_app, monkeypatch):
     app = audio_app
-    app.service.runtime_data_dir = app.root / "runtime"
     fetch = Mock(side_effect=[
         _fetched(_rss(("short", "Fold a tiny Boat", 900))),
         _fetched(_rss(("long", "Fold a large Boat", 70))),
@@ -401,7 +400,6 @@ def test_podcast_duration_comes_from_stt_and_short_source_leaves_no_artifacts(au
 
 def test_podcast_poll_returns_while_transcribing_and_caps_in_flight_jobs(audio_app, monkeypatch):
     app = audio_app
-    app.service.runtime_data_dir = app.root / "runtime"
     items = [(f"fold-{n}", "Fold a boat", 800) for n in range(6)]
     fetch = Mock(side_effect=[_fetched(_rss(*items)), _fetched(status=304), _fetched(status=304)])
     monkeypatch.setattr(subscriptions.feeds, "safe_fetch", fetch)
@@ -443,7 +441,6 @@ def test_podcast_poll_returns_while_transcribing_and_caps_in_flight_jobs(audio_a
 @pytest.mark.parametrize("reconcile_first", [False, True])
 def test_lost_podcast_job_is_cleared_and_resubmitted(audio_app, monkeypatch, reconcile_first):
     app = audio_app
-    app.service.runtime_data_dir = app.root / "runtime"
     fetch = Mock(side_effect=[_fetched(_rss(("fold", "Fold a boat", 800))), _fetched(status=304)])
     monkeypatch.setattr(subscriptions.feeds, "safe_fetch", fetch)
     queue = Mock()
@@ -470,13 +467,12 @@ def test_cli_waits_for_podcast_job(audio_app, monkeypatch, capsys):
 
     app = audio_app
     monkeypatch.setattr(cli_api, "SERVICE", app.service)
-    app.service.runtime_data_dir = app.root / "runtime"
     app.engine.result = TranscriptionResult([SEGMENT], "en", 750, "fake", "fixture", True)
     fetch = Mock(return_value=_fetched(_rss(("fold", "Fold a boat", 800))))
-    store = SubscriptionStore(app.service.runtime_data_dir, fetch=fetch, clock=Clock(PUBLISHED))
+    store = SubscriptionStore(app.service.paths.runtime_dir, fetch=fetch, clock=Clock(PUBLISHED))
     sub = store.create({"url": PODCAST, "auto_ingest": True})
     writer = subscriptions.library_writer
-    monkeypatch.setattr(subscriptions, "library_writer", lambda: writer(app.service.runtime_data_dir))
+    monkeypatch.setattr(subscriptions, "library_writer", lambda: writer(app.service.paths.runtime_dir))
     monkeypatch.setattr(subscriptions, "SubscriptionStore", lambda *args, **kwargs: store)
     monkeypatch.setattr(app.service, "subscription_store", Mock(wraps=app.service.subscription_store))
     assert subscriptions.main(["poll", "--sub", sub["id"]]) == 0
@@ -489,8 +485,7 @@ def test_cli_waits_for_podcast_job(audio_app, monkeypatch, capsys):
 
 def _youtube_service(tmp_path, monkeypatch):
     monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
-    service = _make_service()
-    service.runtime_data_dir = tmp_path / "runtime"
+    service = _make_service(data_dir=tmp_path)
     library = video_library.VideoLibrary(data_dir=tmp_path / "data")
     service.engine = SimpleNamespace(library=library)
     service.lock = threading.Lock()

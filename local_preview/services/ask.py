@@ -8,7 +8,6 @@ import re
 import time
 import uuid
 from copy import deepcopy
-from pathlib import Path
 from typing import Dict, List, Optional
 
 from local_preview import grounded_answer
@@ -102,18 +101,12 @@ class AskServiceMixin:
         "_tokenize_for_lexical",
         "ask_history",
         "ask_history_lock",
-        "ask_history_path",
         "engine",
-        "legacy_ask_history_path",
+        "paths",
     )
     OPTIONAL_HOST = ()
 
     def _ensure_ask_history_state(self) -> None:
-        if not hasattr(self, "ask_history_path"):
-            # Partially initialized hosts use the legacy local_preview/data path.
-            self.ask_history_path = (
-                Path(__file__).resolve().parents[1] / "data" / "ask_history.json"
-            )
         if not hasattr(self, "ask_history") or not isinstance(self.ask_history, dict):
             self.ask_history = {}
 
@@ -295,9 +288,9 @@ class AskServiceMixin:
 
     def _load_ask_history(self) -> None:
         self._ensure_ask_history_state()
-        self.ask_history_path.parent.mkdir(parents=True, exist_ok=True)
+        self.paths.ask_history_file.parent.mkdir(parents=True, exist_ok=True)
         source_path = self._resolve_existing_path(
-            self.ask_history_path, self.legacy_ask_history_path
+            self.paths.ask_history_file, self.paths.legacy_ask_history_file
         )
         if source_path is None:
             return
@@ -329,15 +322,15 @@ class AskServiceMixin:
 
     def _persist_ask_history(self) -> None:
         self._ensure_ask_history_state()
-        self.ask_history_path.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = self.ask_history_path.with_suffix(".tmp")
+        self.paths.ask_history_file.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = self.paths.ask_history_file.with_suffix(".tmp")
         temp_path.write_text(
             json.dumps(self.ask_history, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
         _chmod_private(temp_path)
-        temp_path.replace(self.ask_history_path)
-        _chmod_private(self.ask_history_path)
+        temp_path.replace(self.paths.ask_history_file)
+        _chmod_private(self.paths.ask_history_file)
 
     def save_ask_history(self, payload: dict) -> dict:
         self._ensure_ask_history_state()

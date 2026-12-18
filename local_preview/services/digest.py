@@ -17,8 +17,8 @@ class DigestServiceMixin:
         "_resolve_llm_model",
         "_resolve_summary_full_transcript",
         "_study_episode_context_pack",
-        "cache_data_dir",
         "engine",
+        "paths",
     )
     OPTIONAL_HOST = ()
 
@@ -47,7 +47,7 @@ class DigestServiceMixin:
         episode = self._study_episode_context_pack(context={"video": video})
         return cached_key_areas(
             transcript["segments"],
-            cache_dir=self.cache_data_dir / "key_areas",
+            cache_dir=self.paths.key_areas_cache_dir,
             language=language,
             source_meta={
                 "source_id": source_id,
