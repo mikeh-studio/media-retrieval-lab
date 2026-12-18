@@ -6,7 +6,7 @@ import stat
 import threading
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from unittest.mock import MagicMock, Mock
 
@@ -233,20 +233,21 @@ def test_payload_schema_evolution(paths):
     with db.transaction() as conn:
         conn.execute("UPDATE jobs SET payload = '{}'")
     with pytest.raises(ValueError, match="Job.*job_id"):
-        store.list()
+        store.get("saved")
+    assert store.list() == []
 
 
 def test_retention_preserves_claim_and_active_jobs(paths, monkeypatch):
     monkeypatch.setattr(job_store, "JOB_RETENTION_PER_KIND", 4)
-    store = _sqlite_store(paths)
+    store = _sqlite_store(paths, clock=lambda: "2026-01-01")
     other = _sqlite_store(paths, kind="other")
     other.put(Job("separate", status="completed"))
     store.claim_active(lambda: Job("claimed"), is_active=_is_active)
     store.update("claimed", status="completed")
     store.put(Job("queued"))
     store.put(Job("running", status="running"))
-    store.put(Job("new", status="completed", created_at="2026-02-01"))
-    store.put(Job("old", status="failed", created_at="2026-01-02"))
+    store.put(Job("new", status="completed", created_at="2026-02-01", updated_at="2026-02-01"))
+    store.put(Job("old", status="failed", created_at="2026-01-02", updated_at="2026-01-02"))
     assert [job.job_id for job in store.list()] == ["new", "claimed", "queued", "running"]
     store.claim_active(lambda: Job("next"), is_active=_is_active)
     assert [job.job_id for job in store.list()] == ["new", "queued", "running", "next"]
@@ -256,19 +257,44 @@ def test_retention_preserves_claim_and_active_jobs(paths, monkeypatch):
 def _claim_in_child(paths, job_id, pipe):
     job = _eval_job(job_id)
     store = _sqlite_store(paths, kind="eval_generator", job_type=type(job))
-    # Finish first-use recovery before the parent releases either contender.
-    assert store.list() == []
+    store.list()
     pipe.send("ready")
-    assert pipe.recv() == "claim"
-    try:
-        store.claim_active(lambda: job, is_active=_is_active)
-    except JobBusyError as exc:
-        pipe.send(("busy", exc.active_job.job_id))
-    else:
-        store.update(job_id, status="running")
-        pipe.send(("won", job_id))
-    # The winner must remain live until the loser observes its claim.
-    pipe.recv()
+    while (command := pipe.recv()) != "exit":
+        if command in {"finish", "release"}:
+            store.update(job_id, status="completed")
+            if command == "release":
+                store.release_active(job_id)
+            pipe.send("finished")
+            continue
+
+        def build():
+            if command == "hold":
+                pipe.send("building")
+                assert pipe.recv() == "commit"
+            return replace(job, status="running")
+
+        if command == "contend":
+            # Signal from inside SQLite as the second BEGIN IMMEDIATE starts.
+            connect = store._database._connect
+
+            @contextmanager
+            def traced_connect(**kwargs):
+                with connect(**kwargs) as conn:
+                    conn.set_trace_callback(
+                        lambda sql: pipe.send("begin") if sql == "BEGIN IMMEDIATE" else None
+                    )
+                    yield conn
+
+            store._database._connect = traced_connect
+        try:
+            store.claim_active(build, is_active=_is_active)
+        except JobBusyError as exc:
+            pipe.send(("busy", exc.active_job.job_id))
+        else:
+            pipe.send(("won", job_id))
+        finally:
+            if command == "contend":
+                store._database._connect = connect
 
 
 @contextmanager
@@ -291,16 +317,20 @@ def _contender(paths, job_id):
 
 
 def test_two_processes_only_one_claims_active(paths):
-    with ExitStack() as stack:
-        pipes = [stack.enter_context(_contender(paths, name)) for name in ("one", "two")]
-        for pipe in pipes:
-            pipe.send("claim")
-        assert all(pipe.poll(10) for pipe in pipes)
-        (busy, blocked_by), (won, winner) = sorted(pipe.recv() for pipe in pipes)
-        assert (busy, won) == ("busy", "won")
-        assert blocked_by == winner
-        for pipe in pipes:
-            pipe.send("exit")
+    with _contender(paths, "one") as first, _contender(paths, "two") as second:
+        first.send("hold")
+        assert first.poll(10) and first.recv() == "building"
+        second.send("contend")
+        assert second.poll(10) and second.recv() == "begin"
+        first.send("commit")
+        assert first.poll(10) and first.recv() == ("won", "one")
+        assert second.poll(10) and second.recv() == ("busy", "one")
+        first.send("finish")
+        assert first.poll(10) and first.recv() == "finished"
+        second.send("claim")
+        assert second.poll(10) and second.recv() == ("won", "two")
+        second.send("exit")
+        first.send("exit")
 
 
 def test_live_then_dead_owner_recovery(paths):
@@ -323,7 +353,7 @@ def test_live_then_dead_owner_recovery(paths):
         pipe.send("exit")
 
     assert lock.exists()
-    assert observer.get(job.job_id) == running  # Recovery runs once per instance.
+    assert observer.get(job.job_id) == running  # Still inside the read interval.
     # Even a store for a different kind recovers every interrupted job.
     assert _sqlite_store(paths, clock=lambda: "now").list() == []
     assert not lock.exists()
@@ -353,3 +383,169 @@ def test_missing_lock_recovers_only_unfinished_jobs(paths):
         assert recovered.error_code == "JOB_INTERRUPTED"
         assert recovered.updated_at == "now"
         assert asdict(recovered).keys() == asdict(job).keys()
+
+
+def test_warm_store_reclaims_exited_child_immediately(paths):
+    store = _sqlite_store(paths, kind="eval_generator", job_type=type(_eval_job("child")))
+    assert store.list() == []
+    with _contender(paths, "child") as pipe:
+        pipe.send("claim")
+        assert pipe.poll(10) and pipe.recv() == ("won", "child")
+        pipe.send("exit")
+    new = store.claim_active(lambda: _eval_job("new"), is_active=_is_active)
+    assert store.get("child").error_code == "JOB_INTERRUPTED"
+    assert store.get("new") == new
+
+
+@pytest.mark.parametrize("read", ["list", "get"])
+def test_warm_store_recovers_after_interval(paths, monkeypatch, read):
+    store = _sqlite_store(paths, kind="eval_generator", job_type=type(_eval_job("child")))
+    with _contender(paths, "child") as pipe:
+        pipe.send("claim")
+        assert pipe.poll(10) and pipe.recv() == ("won", "child")
+        running = store.get("child")
+        pipe.send("exit")
+    assert store.list() == [running]
+    assert store.get("child") == running
+    monkeypatch.setattr(job_store, "RECOVERY_INTERVAL_SECONDS", 0, raising=False)
+    recovered = store.list()[0] if read == "list" else store.get("child")
+    assert recovered.error_code == "JOB_INTERRUPTED"
+
+
+def test_bad_owner_lock_is_skipped_and_warned_once(paths, monkeypatch, caplog):
+    writer = _sqlite_store(paths)
+    writer.claim_active(lambda: Job("blocked"), is_active=_is_active)
+    owner = str(uuid.uuid4())
+    lock = paths.job_owners_dir / f"{owner}.lock"
+    lock.mkdir()
+    with Database(paths.database_file).transaction() as conn:
+        conn.execute("UPDATE jobs SET owner = ?", (owner,))
+    monkeypatch.setattr(job_store, "RECOVERY_INTERVAL_SECONDS", 0, raising=False)
+    reader = _sqlite_store(paths)
+    assert reader.list() == [Job("blocked")]
+    with pytest.raises(JobBusyError):
+        reader.claim_active(lambda: Job("other"), is_active=_is_active)
+    reader.put(Job("good"))
+    assert reader.list() == [Job("blocked"), Job("good")]
+    assert reader.get("good") == Job("good")
+    assert lock.is_dir()
+    assert sum(owner in record.message for record in caplog.records) == 1
+
+
+@pytest.mark.parametrize("dead", [False, True])
+def test_corrupt_payload_isolated(paths, caplog, dead):
+    writer = _sqlite_store(paths)
+    writer.put(Job("broken"))
+    writer.put(Job("good"))
+    with Database(paths.database_file).transaction() as conn:
+        conn.execute("UPDATE jobs SET payload = '{' WHERE job_id = 'broken'")
+        if dead:
+            conn.execute("UPDATE jobs SET owner = ?", (str(uuid.uuid4()),))
+    reader = _sqlite_store(paths)
+    assert [job.job_id for job in reader.list()] == ["good"]
+    assert "broken" in caplog.text
+    reader.put(Job("new"))
+    assert reader.get("new") == Job("new")
+    assert reader.get("good").status == ("failed" if dead else "queued")
+    with pytest.raises(ValueError, match="broken"):
+        reader.get("broken")
+
+
+def test_retention_uses_last_update(paths, monkeypatch):
+    monkeypatch.setattr(job_store, "JOB_RETENTION_PER_KIND", 1)
+    store = _sqlite_store(paths, clock=lambda: "2026-03-01")
+    store.put(Job("long"))
+    finished = store.update("long", status="completed")
+    store.put(Job("short", created_at="2026-02-01", updated_at="2026-02-01", status="completed"))
+    assert store.list() == [finished]
+
+
+def test_terminal_update_prunes_overflow(paths, monkeypatch):
+    monkeypatch.setattr(job_store, "JOB_RETENTION_PER_KIND", 1)
+    store = _sqlite_store(paths)
+    store.put(Job("one"))
+    store.put(Job("two"))
+    store.update("two", status="running")
+    assert len(store.list()) == 2
+    store.update("one", status="failed")
+    assert [job.job_id for job in store.list()] == ["two"]
+
+
+def test_release_prunes_former_claim(paths, monkeypatch):
+    monkeypatch.setattr(job_store, "JOB_RETENTION_PER_KIND", 1)
+    store = _sqlite_store(paths)
+    store.claim_active(lambda: Job("one"), is_active=_is_active)
+    store.update("one", status="completed")
+    store.put(Job("two"))
+    assert len(store.list()) == 2
+    store.release_active("one")
+    assert store.list() == [Job("two")]
+
+
+def test_recovery_prunes_each_interrupted_kind(paths, monkeypatch):
+    monkeypatch.setattr(job_store, "JOB_RETENTION_PER_KIND", 1)
+    writer = _sqlite_store(paths)
+    writer.put(Job("dead"))
+    writer.put(Job("live"))
+    with Database(paths.database_file).transaction() as conn:
+        conn.execute("UPDATE jobs SET owner = ? WHERE job_id = 'dead'", (str(uuid.uuid4()),))
+    _sqlite_store(paths, kind="other").list()
+    assert writer.list() == [Job("live")]
+
+
+def test_sweep_keeps_live_and_removes_exited_owner(paths):
+    with _contender(paths, "child") as pipe:
+        pipe.send("claim")
+        assert pipe.poll(10) and pipe.recv() == ("won", "child")
+        pipe.send("release")
+        assert pipe.poll(10) and pipe.recv() == "finished"
+        lock, = paths.job_owners_dir.glob("*.lock")
+        _sqlite_store(paths).list()
+        assert lock.exists()
+        pipe.send("exit")
+    assert lock.exists()
+    _sqlite_store(paths).list()
+    assert not lock.exists()
+
+
+def test_interrupted_ocr_sets_completed_at(paths):
+    job = _real_jobs()["ocr"]
+    store = _sqlite_store(paths, kind="ocr", job_type=type(job))
+    store.put(job)
+    with Database(paths.database_file).transaction() as conn:
+        conn.execute("UPDATE jobs SET owner = ?", (str(uuid.uuid4()),))
+    _sqlite_store(paths, clock=lambda: "now").list()
+    assert store.get(job.job_id).completed_at == "now"
+
+
+def test_owner_reopens_lock_swept_before_first_flock(paths, monkeypatch):
+    import fcntl
+
+    owner = JobOwner(paths.job_owners_dir)
+    path = paths.job_owners_dir / f"{owner.id}.lock"
+    flock = fcntl.flock
+
+    def sweep_before_lock(fd, operation):
+        monkeypatch.setattr(fcntl, "flock", flock)
+        with path.open("r+") as sweep:
+            flock(sweep, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            path.unlink()
+        flock(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", sweep_before_lock)
+    owner.hold()
+    with path.open("r+") as probe, pytest.raises(BlockingIOError):
+        flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_probe_does_not_unlink_replacement(paths):
+    owner = JobOwner(paths.job_owners_dir)
+    paths.job_owners_dir.mkdir(parents=True)
+    foreign = str(uuid.uuid4())
+    path = paths.job_owners_dir / f"{foreign}.lock"
+    path.touch()
+    with owner.check_dead(foreign) as dead:
+        assert dead
+        path.unlink()
+        path.touch()
+    assert path.exists()

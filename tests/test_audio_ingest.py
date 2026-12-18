@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import queue
 import threading
 from contextlib import contextmanager
 from functools import partial
@@ -10,13 +11,17 @@ from unittest.mock import Mock
 
 import pytest
 
-from local_preview.audio_ingest import AudioIngestQueue
+from local_preview.audio_ingest import AudioIngestQueue, IngestJob
 from local_preview.feeds import parse_feed
+from local_preview.job_store import SqliteJobStore
 from local_preview.services import ingest
+from local_preview.store import Database
+from local_preview.store.owners import JobOwner
 from local_preview.stt.base import TranscriptionResult, TranscriptionSegment
 from local_preview.stt.fake_engine import FakeEngine
 from multilingual.source_model import make_file_source_id, make_rss_source_id
 from multilingual.video_library import VideoLibrary
+from tests.job_helpers import fail_completion
 from tests.test_eval_generator_api import _request
 from tests.test_feeds import RSS
 from tests.test_local_api_summary_and_retrieval import _make_service, local_api
@@ -318,3 +323,47 @@ def test_preview_capabilities_validation_and_csrf(app, monkeypatch):
             authenticated=False,
         )[0] == 403
     app.feed.assert_called_once_with(FEED_URL)
+
+
+def test_audio_retries_completion_write(app, monkeypatch):
+    attempts = fail_completion(monkeypatch, app.service.ingest_job_store)
+    job = _submit(app, kind="rss_episode", feed_url=FEED_URL, guid="fold-1")
+    assert job["status"] == "completed"
+    assert attempts == ["completed", "completed"]
+    assert len(app.engine.calls) == 1
+
+
+def test_audio_worker_survives_locked_status_writes(app, monkeypatch, caplog):
+    paths = app.service.paths
+    database = Database(paths.database_file, busy_timeout_ms=20)
+    store = SqliteJobStore(
+        database, kind="ingest", job_type=IngestJob, owner=JobOwner(paths.job_owners_dir),
+    )
+    app.service.ingest_job_store = store
+    started, proceed = threading.Event(), threading.Event()
+    update = store.update
+
+    def gated_update(job_id, **changes):
+        started.set()
+        assert proceed.wait(5)
+        return update(job_id, **changes)
+
+    monkeypatch.setattr(store, "update", gated_update)
+    subscribe = app.service.subscription_store(wait_for_audio=True)
+    results = queue.Queue()
+
+    def wait_for_episode():
+        feed = app.feed(FEED_URL)
+        results.put(subscribe.ingest_podcast(
+            {"url": FEED_URL, "language": "en", "min_duration_s": 0}, feed["items"][0], feed,
+        ))
+
+    threading.Thread(target=wait_for_episode, daemon=True).start()
+    assert started.wait(5)
+    with database.transaction():
+        proceed.set()
+        outcome = results.get(timeout=5)
+    job = _submit(app, kind="rss_episode", feed_url=FEED_URL, guid="fold-1")
+    assert job["status"] == "completed"
+    assert outcome == {"status": "pending", "reason": "job_lost"}
+    assert "database is locked" in caplog.text

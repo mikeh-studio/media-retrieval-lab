@@ -219,9 +219,10 @@ Standalone CLI polls wait for their audio jobs to finish.
 Release rows contain `subscription_id`, `external_id`, `title`, `link`,
 `published_at`, `source_id`, `duration_seconds`, `reason`, `discovered_at`,
 `updated_at`, and `status` (`discovered`, `pending`, `ingesting`, `ingested`,
-`skipped`, or `failed`). Podcast rows may have a `job_id`. A job missing after a
-restart returns to `pending` with reason `job_lost` and a cleared `job_id`, so a
-subsequent poll can retry it. The duration filter uses the last YouTube caption endpoint or
+`skipped`, or `failed`). Podcast rows may have a `job_id`.
+A job missing or interrupted after a restart returns to `pending` with reason
+`job_lost` and a cleared `job_id`, so a subsequent poll can retry it.
+The duration filter uses the last YouTube caption endpoint or
 measured podcast audio duration. New short sources stay out of the library,
 while existing sources are preserved. For eligible sources, the feed date is
 stored as `source.published_at` when available. State lives in

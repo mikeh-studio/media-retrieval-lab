@@ -19,6 +19,7 @@ from local_preview.subscriptions import FeedPollError, SubscriptionStore
 from local_preview.stt.base import TranscriptionResult
 from multilingual import video_library
 from multilingual.source_model import make_rss_source_id
+from tests.job_helpers import fail_completion
 from tests.test_audio_ingest import SEGMENT, app as audio_app
 from tests.test_eval_generator_api import _request
 from tests.test_local_api_summary_and_retrieval import _make_service, local_api
@@ -438,8 +439,11 @@ def test_podcast_poll_returns_while_transcribing_and_caps_in_flight_jobs(audio_a
     app.service._audio_queue().pending.join()
 
 
+@pytest.mark.parametrize("interrupted", [False, True])
 @pytest.mark.parametrize("reconcile_first", [False, True])
-def test_lost_podcast_job_is_cleared_and_resubmitted(audio_app, monkeypatch, reconcile_first):
+def test_lost_podcast_job_is_cleared_and_resubmitted(
+    audio_app, monkeypatch, reconcile_first, interrupted,
+):
     app = audio_app
     fetch = Mock(side_effect=[_fetched(_rss(("fold", "Fold a boat", 800))), _fetched(status=304)])
     monkeypatch.setattr(subscriptions.feeds, "safe_fetch", fetch)
@@ -451,6 +455,9 @@ def test_lost_podcast_job_is_cleared_and_resubmitted(audio_app, monkeypatch, rec
     sub = store.create({"url": PODCAST, "auto_ingest": True})
     (first,) = store.poll(sub["id"])["releases"]
     assert first["job_id"] == "job_before" and first["status"] == "ingesting"
+    if interrupted:
+        job = SimpleNamespace(status="failed", error_code="JOB_INTERRUPTED")
+        monkeypatch.setattr(app.service, "get_job", lambda job_id: job)
     if reconcile_first:
         store.reconcile()
         (lost,) = store.list_releases()
@@ -608,3 +615,18 @@ def test_nonblocking_reconcile_skips_while_a_poll_holds_the_lock(tmp_path):
         assert holder_done.wait(5)
     assert result["value"] is False
     assert store.reconcile(blocking=False) is True
+
+
+@pytest.mark.parametrize("failures", [1, 2])
+def test_ingest_retries_completion_without_reporting_failure(tmp_path, monkeypatch, failures, caplog):
+    service, library = _youtube_service(tmp_path, monkeypatch)
+    monkeypatch.setattr(library, "_fetch_transcript", Mock(return_value=[
+        {"start": 0, "duration": 5, "text": "Fold a paper boat."}
+    ]))
+    attempts = fail_completion(monkeypatch, service.ingest_job_store, failures=failures)
+    result = service.ingest(url="synthetic00", mode="single", language="en", force=False)
+    assert result["jobs"][0]["status"] == "completed"
+    assert attempts == ["completed", "completed"]
+    job, = service.list_jobs()
+    assert job.status == ("completed" if failures == 1 else "running")
+    assert job.job_id in caplog.text

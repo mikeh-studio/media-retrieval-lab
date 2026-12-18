@@ -11,6 +11,7 @@ from typing import List, Optional
 from urllib.parse import urlparse
 
 from local_preview.audio_media import VIDEO_TYPES
+from local_preview.job_store import record_job_result
 from local_preview.services import _shared
 from local_preview.services._shared import now_iso
 from pipelines.embed_ocr import embed_ocr
@@ -176,28 +177,9 @@ class OcrServiceMixin:
                 metadata_path=ocr_index_metadata_path(data_dir, job.video_id),
                 processor=self.engine.library.processor,
             )
-            completed_at = now_iso()
-            self._update_ocr_job(
-                job_id,
-                status="completed",
-                step="completed",
-                vector_count=len(records),
-                completed_at=completed_at,
-            )
-            self.append_ingest_log(
-                level="info",
-                event="local_ocr.job.completed",
-                message="local video OCR job completed",
-                job_id=job_id,
-                video_id=job.video_id,
-                frame_count=len(frames),
-                ocr_count=len(ocr_rows),
-                vector_count=len(records),
-                duration_ms=int((time.time() - started_at) * 1000),
-            )
         except Exception as exc:
-            self._update_ocr_job(
-                job_id,
+            record_job_result(
+                self._update_ocr_job, job_id,
                 status="failed",
                 step="failed",
                 error_code="LOCAL_VIDEO_OCR_FAILED",
@@ -212,6 +194,26 @@ class OcrServiceMixin:
                 video_id=job.video_id,
                 error_code="LOCAL_VIDEO_OCR_FAILED",
                 error_message=str(exc)[:500],
+                duration_ms=int((time.time() - started_at) * 1000),
+            )
+        else:
+            completed_at = now_iso()
+            record_job_result(
+                self._update_ocr_job, job_id,
+                status="completed",
+                step="completed",
+                vector_count=len(records),
+                completed_at=completed_at,
+            )
+            self.append_ingest_log(
+                level="info",
+                event="local_ocr.job.completed",
+                message="local video OCR job completed",
+                job_id=job_id,
+                video_id=job.video_id,
+                frame_count=len(frames),
+                ocr_count=len(ocr_rows),
+                vector_count=len(records),
                 duration_ms=int((time.time() - started_at) * 1000),
             )
 

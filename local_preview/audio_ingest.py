@@ -15,6 +15,7 @@ from urllib.parse import unquote, urlsplit
 
 from local_preview.audio_media import AUDIO_TYPES, VIDEO_TYPES, registered_media_path
 from local_preview.feeds import is_youtube_url, open_fetch, preview_feed, split_http_url
+from local_preview.job_store import record_job_result
 from local_preview.local_files import json_bytes, write_atomic
 from local_preview.stt.base import engine_name, get_engine
 from multilingual.source_model import canonical_url, make_file_source_id, make_rss_source_id
@@ -204,12 +205,14 @@ class AudioIngestQueue:
         while True:
             job, request, done = self.pending.get()
             try:
-                self._ingest(job, request)
+                result = self._ingest(job, request)
             except Exception as exc:
-                self.update_job(
-                    job.job_id, status="failed", error_code="AUDIO_INGEST_FAILED",
+                record_job_result(
+                    self.update_job, job.job_id, status="failed", error_code="AUDIO_INGEST_FAILED",
                     error_message=str(exc)[:500],
                 )
+            else:
+                record_job_result(self.update_job, job.job_id, **result)
             finally:
                 if done is not None:
                     done.set()
@@ -221,10 +224,11 @@ class AudioIngestQueue:
         with self.write_lock:
             return self.library.videos.get(source_id)
 
-    def _complete(self, job_id, source_id, record, **timing):
+    @staticmethod
+    def _completed(source_id, record, **timing):
         source = record["source"]
-        self.update_job(
-            job_id, status="completed", step="completed", progress=1.0,
+        return dict(
+            status="completed", step="completed", progress=1.0,
             video_id=source_id, url=canonical_url(source), language=record["language"],
             **timing,
         )
@@ -233,8 +237,7 @@ class AudioIngestQueue:
         self.update_job(job.job_id, status="running", step="resolving", attempts=1, progress=0.05)
         source_id = job.video_id
         if source_id and (existing := self._already_indexed(source_id, request["force"])):
-            self._complete(job.job_id, source_id, existing)
-            return
+            return self._completed(source_id, existing)
 
         try:
             max_bytes = int(os.environ.get("YT_RAG_AUDIO_MAX_MB", "500")) * 1024 * 1024
@@ -300,8 +303,7 @@ class AudioIngestQueue:
                 source_id = make_file_source_id(digest)
                 if existing := self._already_indexed(source_id, request["force"]):
                     staged.unlink()
-                    self._complete(job.job_id, source_id, existing)
-                    return
+                    return self._completed(source_id, existing)
 
             self.update_job(job.job_id, video_id=source_id, step="transcribing", progress=0.4)
             started = self.timer()
@@ -314,13 +316,12 @@ class AudioIngestQueue:
                 if not math.isfinite(duration) or duration <= 0:
                     duration = max(segment.end for segment in result.segments)
                 if duration < minimum:
-                    self.update_job(
-                        job.job_id, status="skipped", step="skipped", progress=1.0,
+                    return dict(
+                        status="skipped", step="skipped", progress=1.0,
                         error_code="MIN_DURATION", audio_duration_seconds=duration,
                         transcription_seconds=elapsed, stt_engine=result.engine,
                         stt_model=result.model,
                     )
-                    return
             if metadata.get("episode", {}).get("duration_seconds") is None:
                 metadata.setdefault("episode", {})["duration_seconds"] = result.duration
             metadata.update(
@@ -337,8 +338,8 @@ class AudioIngestQueue:
             with self.write_lock:
                 record = self._publish(source_id, staged, extension, title, metadata, result)
                 staged.unlink(missing_ok=True)
-                self._complete(
-                    job.job_id, source_id, record, transcription_seconds=elapsed,
+                return self._completed(
+                    source_id, record, transcription_seconds=elapsed,
                     audio_duration_seconds=result.duration if minimum is None else duration,
                     stt_engine=result.engine,
                     stt_model=result.model,

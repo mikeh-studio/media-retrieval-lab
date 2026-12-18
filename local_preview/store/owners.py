@@ -27,6 +27,13 @@ def _after_fork() -> None:
 os.register_at_fork(after_in_child=_after_fork)
 
 
+def _same_file(path: Path, fd: int) -> bool:
+    try:
+        return os.path.samestat(path.lstat(), os.fstat(fd))
+    except FileNotFoundError:
+        return False
+
+
 class JobOwner:
     """Share a process UUID and its open lock across all hosts using this directory."""
 
@@ -48,20 +55,24 @@ class JobOwner:
                 self._held_id = self.id
                 return
             path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                _held[path] = fd
-                self._held_id = self.id
-            except BaseException:
-                os.close(fd)
-                raise
+            while True:
+                fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    # A sweep may have removed the new file between open and flock.
+                    if _same_file(path, fd):
+                        _held[path] = fd
+                        self._held_id = self.id
+                        return
+                finally:
+                    if path not in _held:
+                        os.close(fd)
 
     @contextmanager
     def check_dead(self, owner: str) -> Iterator[bool]:
         """Probe only foreign owners. Keep a successful lock through recovery."""
-        if Path(owner).name != owner:
-            raise ValueError("Invalid job owner file name")
+        if Path(owner).name != owner or "\0" in owner:
+            raise OSError("Invalid job owner file name")
         path = self.directory / f"{owner}.lock"
         try:
             fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW)
@@ -75,6 +86,7 @@ class JobOwner:
                 yield False
                 return
             yield True
-            path.unlink(missing_ok=True)
+            if _same_file(path, fd):
+                path.unlink(missing_ok=True)
         finally:
             os.close(fd)

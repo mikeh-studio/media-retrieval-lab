@@ -3,17 +3,45 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
+from contextlib import contextmanager
 from dataclasses import asdict, fields, replace
 from datetime import datetime, timezone
+from time import monotonic
 from typing import Callable, Dict, List, Optional, Protocol, TypeVar
 
 from local_preview.store import Database
 from local_preview.store.owners import JobOwner
 
 
+logger = logging.getLogger(__name__)
 JOB_RETENTION_PER_KIND = 1000
+RECOVERY_INTERVAL_SECONDS = 30
+
+
+def record_job_result(update: Callable, job_id: str, *, status: str, **changes) -> None:
+    """Retry a terminal write once, outside the transaction and without rerunning work."""
+    for attempt in range(2):
+        try:
+            update(job_id, status=status, **changes)
+            return
+        except Exception:
+            logger.warning(
+                "Could not record %s for job %s (%s)", status, job_id,
+                "retrying" if attempt == 0 else "giving up", exc_info=True,
+            )
+
+
+def _decode(job_id: str, payload: str) -> dict:
+    try:
+        data = json.loads(payload)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError(f"Invalid stored payload for job {job_id}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid stored payload for job {job_id}: expected an object")
+    return data
 
 
 def _utc_now_iso() -> str:
@@ -123,29 +151,57 @@ class SqliteJobStore(JobStore[JobT]):
         self._owner = owner
         self._clock = clock
         self._recovery_lock = threading.Lock()
-        self._recovered = False
+        self._last_recovery = None
+        self._warned_owners: set[str] = set()
+
+    @contextmanager
+    def _recovery_transaction(self):
+        # Logging handlers can take locks. Emit diagnostics after leaving SQLite.
+        warnings = []
+        try:
+            with self._database.transaction() as conn:
+                yield conn, warnings
+        finally:
+            for message in warnings:
+                logger.warning("%s", message)
 
     def _prepare(self, *, write: bool = False) -> None:
-        """Finish recovery before the first operation, even when callers race."""
+        """Recover on first use and periodically on reads, even when callers race."""
         if write:
             self._owner.hold()
-        if self._recovered:
-            return
         with self._recovery_lock:
-            if self._recovered:
+            if self._last_recovery is not None and (
+                write or monotonic() - self._last_recovery < RECOVERY_INTERVAL_SECONDS
+            ):
                 return
-            with self._database.transaction() as conn:
-                owners = conn.execute(
-                    "SELECT DISTINCT owner FROM jobs WHERE owner != ? "
-                    "AND status IN ('queued', 'running')", (self._owner.id,),
-                ).fetchall()
-                for (owner,) in owners:
-                    with self._owner.check_dead(owner) as dead:
-                        if dead:
-                            self._interrupt(conn, owner)
-            self._recovered = True
+            with self._recovery_transaction() as (conn, warnings):
+                owners = {row[0] for row in conn.execute(
+                    "SELECT DISTINCT owner FROM jobs WHERE status IN ('queued', 'running')"
+                )}
+                for owner in owners - {self._owner.id}:
+                    self._recover_owner(conn, owner, warnings)
+                for path in self._owner.directory.glob("*.lock"):
+                    owner = path.name.removesuffix(".lock")
+                    if owner != self._owner.id and owner not in owners:
+                        self._recover_owner(conn, owner, warnings, sweep_only=True)
+            self._last_recovery = monotonic()
 
-    def _interrupt(self, conn: sqlite3.Connection, owner: str) -> None:
+    def _recover_owner(
+        self, conn: sqlite3.Connection, owner: str, warnings: list[str], *, sweep_only=False,
+    ) -> bool:
+        """Return true only if a foreign owner is confirmed dead."""
+        try:
+            with self._owner.check_dead(owner) as dead:
+                if dead and not sweep_only:
+                    self._interrupt(conn, owner, warnings)
+                return dead
+        except OSError as exc:
+            if owner not in self._warned_owners:
+                self._warned_owners.add(owner)
+                warnings.append(f"Cannot probe job owner {owner}, assuming alive: {exc}")
+            return False
+
+    def _interrupt(self, conn: sqlite3.Connection, owner: str, warnings: list[str]) -> None:
         # Recovery spans all kinds, including dataclasses this store doesn't know.
         now = self._clock()
         jobs = conn.execute(
@@ -153,32 +209,40 @@ class SqliteJobStore(JobStore[JobT]):
             "WHERE owner = ? AND status IN ('queued', 'running')", (owner,),
         ).fetchall()
         for job_id, kind, payload in jobs:
-            data = json.loads(payload)
-            data.update(
-                status="failed", step="interrupted", updated_at=now,
-                error_code="JOB_INTERRUPTED",
-                error_message="The process running this job stopped before it finished.",
-            )
-            if kind == "eval_generator":
-                data["completed_at"] = now
+            try:
+                data = _decode(job_id, payload)
+            except ValueError as exc:
+                # Keep the bad payload for diagnosis, but retire the dead claim.
+                warnings.append(str(exc))
+            else:
+                data.update(
+                    status="failed", step="interrupted", updated_at=now,
+                    error_code="JOB_INTERRUPTED",
+                    error_message="The process running this job stopped before it finished.",
+                )
+                if "completed_at" in data:
+                    data["completed_at"] = now
+                payload = json.dumps(data)
             conn.execute(
                 "UPDATE jobs SET status = 'failed', updated_at = ?, payload = ? WHERE job_id = ?",
-                (now, json.dumps(data), job_id),
+                (now, payload, job_id),
             )
             conn.execute("DELETE FROM job_claims WHERE job_id = ?", (job_id,))
+        for kind in {row[1] for row in jobs}:
+            self._prune(conn, kind)
 
-    def _load(self, payload: str) -> JobT:
-        values = json.loads(payload)
+    def _load(self, job_id: str, payload: str) -> JobT:
+        values = _decode(job_id, payload)
         try:
             return self._job_type(**{k: v for k, v in values.items() if k in self._fields})
         except TypeError as exc:
-            raise ValueError(f"Invalid stored {self._job_type.__name__}: {exc}") from exc
+            raise ValueError(f"Invalid stored {self._job_type.__name__} {job_id}: {exc}") from exc
 
     def _get(self, conn: sqlite3.Connection, job_id: str) -> Optional[JobT]:
         row = conn.execute(
             "SELECT payload FROM jobs WHERE kind = ? AND job_id = ?", (self._kind, job_id),
         ).fetchone()
-        return self._load(row[0]) if row else None
+        return self._load(job_id, row[0]) if row else None
 
     def _put(self, conn: sqlite3.Connection, job: JobT) -> None:
         result = conn.execute("""
@@ -193,23 +257,24 @@ class SqliteJobStore(JobStore[JobT]):
         if not result.rowcount:
             raise ValueError(f"Job {job.job_id} belongs to another kind")
 
-    def _prune(self, conn: sqlite3.Connection) -> None:
-        count, = conn.execute("SELECT count(*) FROM jobs WHERE kind = ?", (self._kind,)).fetchone()
+    @staticmethod
+    def _prune(conn: sqlite3.Connection, kind: str) -> None:
+        count, = conn.execute("SELECT count(*) FROM jobs WHERE kind = ?", (kind,)).fetchone()
         if count > JOB_RETENTION_PER_KIND:
             conn.execute("""
                 DELETE FROM jobs WHERE seq IN (
                     SELECT seq FROM jobs
                     WHERE kind = ? AND status NOT IN ('queued', 'running')
                       AND job_id NOT IN (SELECT job_id FROM job_claims)
-                    ORDER BY created_at ASC, seq ASC LIMIT ?
+                    ORDER BY updated_at ASC, seq ASC LIMIT ?
                 )
-            """, (self._kind, count - JOB_RETENTION_PER_KIND))
+            """, (kind, count - JOB_RETENTION_PER_KIND))
 
     def put(self, job: JobT) -> JobT:
         self._prepare(write=True)
         with self._database.transaction() as conn:
             self._put(conn, job)
-            self._prune(conn)
+            self._prune(conn, self._kind)
             return job
 
     def update(self, job_id: str, **changes) -> JobT:
@@ -225,6 +290,8 @@ class SqliteJobStore(JobStore[JobT]):
                 "WHERE job_id = ?",
                 (job.status, job.created_at, job.updated_at, json.dumps(asdict(job)), job_id),
             )
+            if job.status not in {"queued", "running"} and job.status != current.status:
+                self._prune(conn, self._kind)
             return job
 
     def get(self, job_id: str) -> Optional[JobT]:
@@ -236,23 +303,33 @@ class SqliteJobStore(JobStore[JobT]):
         self._prepare()
         with self._database.read() as conn:
             rows = conn.execute(
-                "SELECT payload FROM jobs WHERE kind = ? ORDER BY created_at DESC, seq ASC",
+                "SELECT job_id, payload FROM jobs WHERE kind = ? ORDER BY created_at DESC, seq ASC",
                 (self._kind,),
-            )
-            return [self._load(payload) for (payload,) in rows]
+            ).fetchall()
+        jobs = []
+        for job_id, payload in rows:
+            try:
+                jobs.append(self._load(job_id, payload))
+            except ValueError as exc:
+                logger.warning("Skipping job %s: %s", job_id, exc)
+        return jobs
 
     def claim_active(
         self, build_job: Callable[[], JobT], *, is_active: Callable[[JobT], bool]
     ) -> JobT:
         """Check and claim atomically. Neither callback may touch the store."""
         self._prepare(write=True)
-        with self._database.transaction() as conn:
+        with self._recovery_transaction() as (conn, warnings):
             claim = conn.execute(
-                "SELECT job_id FROM job_claims WHERE kind = ?", (self._kind,),
+                "SELECT jobs.job_id, jobs.owner, jobs.payload FROM job_claims "
+                "JOIN jobs USING (kind, job_id) WHERE kind = ?", (self._kind,),
             ).fetchone()
             if claim:
-                active = self._get(conn, claim[0])
-                if active is not None and is_active(active):
+                job_id, owner, payload = claim
+                active = self._load(job_id, payload)
+                if is_active(active) and (
+                    owner == self._owner.id or not self._recover_owner(conn, owner, warnings)
+                ):
                     raise JobBusyError(active)
             job = build_job()
             self._put(conn, job)
@@ -261,7 +338,7 @@ class SqliteJobStore(JobStore[JobT]):
                 "ON CONFLICT(kind) DO UPDATE SET job_id = excluded.job_id",
                 (self._kind, job.job_id),
             )
-            self._prune(conn)
+            self._prune(conn, self._kind)
             return job
 
     def release_active(self, job_id: str) -> None:
@@ -270,3 +347,4 @@ class SqliteJobStore(JobStore[JobT]):
             conn.execute(
                 "DELETE FROM job_claims WHERE kind = ? AND job_id = ?", (self._kind, job_id),
             )
+            self._prune(conn, self._kind)

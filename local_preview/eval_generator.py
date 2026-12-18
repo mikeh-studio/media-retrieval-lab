@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional
 
 from local_preview.codex_runner import CodexRunner, CodexRunnerError, _safe_error_text
-from local_preview.job_store import InMemoryJobStore, JobBusyError, JobStore
+from local_preview.job_store import InMemoryJobStore, JobBusyError, JobStore, record_job_result
 from multilingual.source_model import canonical_url, normalize_source, timestamp_url
 
 
@@ -205,17 +205,9 @@ class EvalGeneratorService:
                 capability=capability,
             )
             self._write_json(self._draft_path(draft["draft_id"]), draft)
-            completed_at = now_iso()
-            self._update_job(
-                job_id,
-                status="completed",
-                step="ready",
-                draft_id=draft["draft_id"],
-                completed_at=completed_at,
-            )
         except (EvalGeneratorError, CodexRunnerError) as exc:
-            self._update_job(
-                job_id,
+            record_job_result(
+                self._update_job, job_id,
                 status="failed",
                 step="failed",
                 error_code=exc.code,
@@ -223,13 +215,22 @@ class EvalGeneratorService:
                 completed_at=now_iso(),
             )
         except Exception as exc:  # pragma: no cover - defensive job boundary
-            self._update_job(
-                job_id,
+            record_job_result(
+                self._update_job, job_id,
                 status="failed",
                 step="failed",
                 error_code="GENERATOR_FAILED",
                 error_message=_safe_error_text(exc),
                 completed_at=now_iso(),
+            )
+        else:
+            completed_at = now_iso()
+            record_job_result(
+                self._update_job, job_id,
+                status="completed",
+                step="ready",
+                draft_id=draft["draft_id"],
+                completed_at=completed_at,
             )
         finally:
             self.job_store.release_active(job_id)

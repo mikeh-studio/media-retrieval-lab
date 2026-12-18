@@ -13,6 +13,7 @@ from urllib.parse import parse_qs, quote, urlparse
 from urllib.request import Request, urlopen
 
 from local_preview.audio_ingest import AudioIngestQueue, IngestJob
+from local_preview.job_store import record_job_result
 from local_preview.services import _shared
 from local_preview.services._shared import now_iso
 from local_preview.services.search import normalize_language
@@ -456,37 +457,15 @@ class IngestServiceMixin:
                         self._mark_video_router_stale()
                     else:
                         self.rechunk_from_transcript(video_id)
-                self._update_job(job_id, status="completed")
-                self.append_ingest_log(
-                    level="info",
-                    event="job.completed",
-                    message="ingestion job completed",
-                    job_id=job_id,
-                    video_id=video_id,
-                    mode=mode,
-                    language=job_language,
-                    attempts=1,
-                    status="completed",
-                    duration_ms=int((time.time() - job_started) * 1000),
-                )
-                created.append(
-                    {
-                        "job_id": job_id,
-                        "video_id": video_id,
-                        "language": job_language,
-                        "status": "completed",
-                        "title": self.engine.library.videos.get(video_id, {}).get(
-                            "title", f"Video {video_id}"
-                        ),
-                    }
-                )
             except SubscriptionSourceSkipped as exc:
-                self._update_job(job_id, status="skipped", step="skipped", progress=1.0,
-                                 error_code=str(exc))
+                record_job_result(
+                    self._update_job, job_id, status="skipped", step="skipped",
+                    progress=1.0, error_code=str(exc),
+                )
                 raise
             except Exception as exc:
-                self._update_job(
-                    job_id,
+                record_job_result(
+                    self._update_job, job_id,
                     status="failed",
                     error_code="INGESTION_FAILED",
                     error_message=str(exc)[:500],
@@ -516,6 +495,31 @@ class IngestServiceMixin:
                 )
                 if stop_on_throttle and isinstance(exc, TranscriptRequestPaused):
                     raise
+            else:
+                record_job_result(self._update_job, job_id, status="completed")
+                self.append_ingest_log(
+                    level="info",
+                    event="job.completed",
+                    message="ingestion job completed",
+                    job_id=job_id,
+                    video_id=video_id,
+                    mode=mode,
+                    language=job_language,
+                    attempts=1,
+                    status="completed",
+                    duration_ms=int((time.time() - job_started) * 1000),
+                )
+                created.append(
+                    {
+                        "job_id": job_id,
+                        "video_id": video_id,
+                        "language": job_language,
+                        "status": "completed",
+                        "title": self.engine.library.videos.get(video_id, {}).get(
+                            "title", f"Video {video_id}"
+                        ),
+                    }
+                )
 
             # Gentle pacing helps avoid YouTube 429 throttling on playlist ingestion.
             if mode == "playlist" and idx < len(targets) - 1:
