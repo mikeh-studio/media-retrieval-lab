@@ -16,6 +16,7 @@ from unittest.mock import Mock
 import pytest
 
 from local_preview import cli
+from local_preview.store import Database
 
 
 def test_packaging_matches_runtime(monkeypatch):
@@ -180,7 +181,7 @@ def test_doctor_json(tmp_path, monkeypatch, capsys, doctor):
     checks = {row["name"]: row for row in report["checks"]}
     assert set(checks) == set(cli.DEPENDENCIES) | {
         "python", "workspace", "dictionary", "embedding", "cross-encoder", "ffmpeg", "ffprobe", "data",
-        "chatgpt", "claude", "sakana", "codex_cli", "claude_cli",
+        "chatgpt", "claude", "sakana", "codex_cli", "claude_cli", "store",
     }
     assert checks["chatgpt"]["detail"] == checks["sakana"]["detail"] == "present"
     assert checks["claude"]["detail"] == "missing"
@@ -192,6 +193,54 @@ def test_doctor_json(tmp_path, monkeypatch, capsys, doctor):
     monkeypatch.setattr(cli, "_cached", lambda *args: True)
     assert cli.main(["doctor"]) == 0
     assert secret not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("state, status, detail", [
+    ("missing", "ok", "not created yet"),
+    ("current", "ok", "schema v1"),
+    ("behind", "warn", "will migrate on next start"),
+    ("newer", "error", "newer than supported"),
+    ("mismatch", "error", "checksum"),
+])
+def test_doctor_store(doctor, tmp_path, monkeypatch, state, status, detail):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    # Server state follows ROOT_DIR even when doctor runs elsewhere.
+    other = tmp_path / "other"
+    other.mkdir()
+    monkeypatch.chdir(other)
+    path = tmp_path / "data" / "runtime" / "mrl.sqlite3"
+    db = Database(path)
+    if state == "behind":
+        path.parent.mkdir(parents=True)
+        path.touch()
+    elif state != "missing":
+        with db.transaction() as conn:
+            if state == "newer":
+                conn.execute("UPDATE schema_migrations SET version = 9999")
+            elif state == "mismatch":
+                conn.execute("UPDATE schema_migrations SET checksum = 'changed'")
+
+    before = path.read_bytes() if path.exists() else None
+    check = doctor(1 if status == "error" else 0)["store"]
+    assert check["status"] == status
+    assert detail in check["detail"]
+    assert not (other / "data").exists()
+    if before is None:
+        assert not (tmp_path / "data").exists()
+    else:
+        assert list(path.parent.iterdir()) == [path]
+        assert path.read_bytes() == before
+
+
+def test_doctor_reports_unreadable_store(doctor, tmp_path, monkeypatch):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    path = tmp_path / "data" / "runtime" / "mrl.sqlite3"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"invalid database")
+    check = doctor(1)["store"]
+    assert check["status"] == "error"
+    assert "cannot inspect schema" in check["detail"]
+    assert path.read_bytes() == b"invalid database"
 
 
 def test_doctor_workspace(doctor, tmp_path, monkeypatch):

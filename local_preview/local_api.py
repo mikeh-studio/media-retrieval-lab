@@ -62,6 +62,7 @@ from local_preview.evidence_workspace import (  # noqa: E402
 )
 from local_preview.novelty import NoveltyError  # noqa: E402
 from local_preview.runtime_paths import RuntimePaths  # noqa: E402
+from local_preview.store import Database  # noqa: E402
 from local_preview.stt.base import capabilities as stt_capabilities  # noqa: E402
 from local_preview.subscription_ingest import (  # noqa: E402
     ingest_podcast,
@@ -334,6 +335,7 @@ class LocalRAGService(
         self.video_router = None
         data_dir = _shared.ROOT_DIR / "data" if data_dir is None else data_dir
         self.paths = RuntimePaths.for_data_dir(data_dir)
+        self.store = Database(self.paths.database_file)
         self.feedback: Dict[str, dict] = {}
         self.feedback_index: Dict[str, dict] = {}
         self.feedback_tuning_enabled = str(

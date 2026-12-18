@@ -11,11 +11,14 @@ from pathlib import Path
 import platform
 import shutil
 import socket
+import sqlite3
 import sys
 
 from local_preview.cli_llm import CLI_MODELS
 from local_preview.environment import load_app_environment
 from local_preview.evidence_selection import EvidenceSelection
+from local_preview.runtime_paths import RuntimePaths
+from local_preview.store import Database, StoreError
 from multilingual.embedding_config import EmbeddingConfig
 from multilingual.reranker import CrossEncoderReranker, default_reranker_mode
 
@@ -194,6 +197,28 @@ def _data_writable(root):
     return target.is_dir() and os.access(target, os.W_OK | os.X_OK)
 
 
+def _check_store(add):
+    paths = RuntimePaths.for_data_dir(ROOT_DIR / "data")
+    try:
+        report = Database(paths.database_file).schema_status()
+    except (OSError, sqlite3.Error, StoreError) as exc:
+        add("store", "error", f"cannot inspect schema ({exc})")
+        return
+
+    state = report["state"]
+    if state == "missing":
+        add("store", "ok", "not created yet")
+    elif state == "current":
+        add("store", "ok", f"schema v{report['version']}")
+    elif state == "behind":
+        add("store", "warn", "will migrate on next start")
+    elif state == "newer":
+        detail = f"schema v{report['version']} is newer than supported v{report['latest']}"
+        add("store", "error", detail)
+    else:
+        add("store", "error", "migration checksum or version history mismatch")
+
+
 def _checks():
     checks = []
 
@@ -238,6 +263,7 @@ def _checks():
     # VideoLibrary uses the working directory, while server state uses ROOT_DIR.
     writable = all(_data_writable(root) for root in {Path.cwd(), ROOT_DIR})
     add("data", "ok" if writable else "error", "writable" if writable else "not writable")
+    _check_store(add)
     return checks
 
 

@@ -19,6 +19,8 @@ def test_runtime_layout(tmp_path):
     assert paths.data_dir == data_dir
     assert paths.legacy_dir == legacy_dir
     assert paths.runtime_dir == data_dir / "runtime"
+    assert paths.database_file == data_dir / "runtime" / "mrl.sqlite3"
+    assert paths.backups_dir == data_dir / "runtime" / "backups"
     assert paths.cache_dir == data_dir / "cache"
     assert paths.summary_cache_dir == data_dir / "cache" / "summaries"
     assert paths.study_section_cache_dir == data_dir / "cache" / "study_sections"
@@ -55,6 +57,15 @@ assert "local_preview.local_api" not in sys.modules
 assert "local_api" not in sys.modules
 """
     subprocess.run([sys.executable, "-c", probe], cwd=Path(__file__).resolve().parents[1], check=True)
+
+
+def test_host_leaves_store_unopened(tmp_path, monkeypatch):
+    monkeypatch.setenv("YT_RAG_SKIP_GLOBAL_SERVICE", "1")
+    from local_preview.local_api import LocalRAGService
+
+    service = LocalRAGService(engine=object(), data_dir=tmp_path)
+    assert service.store.path == tmp_path / "runtime" / "mrl.sqlite3"
+    assert not service.store.path.exists()
 
 
 def test_host_and_factories_use_runtime_paths(tmp_path, monkeypatch):

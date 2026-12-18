@@ -27,6 +27,14 @@ class RuntimePaths:
         return self.data_dir / "runtime"
 
     @property
+    def database_file(self) -> Path:
+        return self.runtime_dir / "mrl.sqlite3"
+
+    @property
+    def backups_dir(self) -> Path:
+        return self.runtime_dir / "backups"
+
+    @property
     def cache_dir(self) -> Path:
         return self.data_dir / "cache"
 
