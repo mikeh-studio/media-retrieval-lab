@@ -252,7 +252,7 @@ def _adapter(root, patch, transport, route=None):
     patch.setattr(local_api, "preview_feed", partial(feeds.preview_feed, fetch=fetch))
     store = local_api.SubscriptionStore(service.paths.runtime_dir, fetch=fetch)
     patch.setattr(service, "subscription_store", lambda: store, raising=True)
-    generator = service._eval_generator_service()
+    generator = service.eval_generator()
     patch.setattr(generator.codex_runner, "capabilities",
                   lambda **kw: {"available": True, "authenticated": True}, raising=True)
     generator._write_json(generator._draft_path("draft_boat"), {
