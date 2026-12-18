@@ -40,10 +40,14 @@ Mixins use the host's file and library helpers (`_read_json_file`,
 to read the same configured library and artifacts.
 
 The HTTP `Handler` uses only public service methods, from an explicit allowlist
-(`HANDLER_SERVICE_METHODS` in `tests/test_handler_surface.py`). The guard rejects
-any other `SERVICE` use: state attributes, private names, aliasing, `getattr`, or
-passing `SERVICE` to a helper that is not allowlisted. Add a method to the
-allowlist on purpose; it is the surface the API routers depend on. Access composed services
+(`HANDLER_SERVICE_METHODS` in `tests/test_handler_surface.py`). Inside `Handler`,
+the guard rejects any other `SERVICE` use: state attributes, private names on
+anything but the handler itself, aliasing, `getattr`, storing service objects on
+`self`, or passing `SERVICE` to a helper that is not allowlisted. Outside `Handler`,
+`SERVICE` may appear only where it is defined and in `run_server`. The guard reads
+the source, so it cannot follow values returned through the handler's own helper
+methods. Add a method to the allowlist on purpose: it is the surface the API
+routers depend on. Access composed services
 through `eval_generator()`, `label_drafts()`, `digests()`, `evidence_workspace()`,
 and `evaluation_report_store()`.
 
