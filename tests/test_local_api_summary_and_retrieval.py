@@ -179,6 +179,10 @@ def test_ask_history_fallback_uses_legacy_directory():
 def test_ingest_jobs_use_only_the_jobs_lock(tmp_path):
     service = LocalRAGService(engine=object(), data_dir=tmp_path)
     assert service.jobs_lock is not service.lock
+    # The host must hand its own locks to the stores, as the README lock table says.
+    assert service.ingest_job_store._lock is service.jobs_lock
+    assert service.ocr_job_store._lock is service.ocr_lock
+    assert service.eval_job_store._lock not in {service.lock, service.jobs_lock, service.ocr_lock}
     service.jobs_lock = MagicMock()
     service.ingest_job_store = InMemoryJobStore(lock=service.jobs_lock)
     service.lock = None

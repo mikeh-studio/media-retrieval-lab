@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import threading
 from dataclasses import replace
+from datetime import datetime, timezone
 from typing import Callable, Dict, List, Optional, Protocol, TypeVar
 
-from local_preview.services._shared import now_iso
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
 
 
 class _Job(Protocol):
@@ -44,8 +47,9 @@ class JobStore(Protocol[JobT]):
 class InMemoryJobStore(JobStore[JobT]):
     """Keep one set of jobs and its active marker under the same lock."""
 
-    def __init__(self, lock=None):
+    def __init__(self, lock=None, *, clock: Callable[[], str] = _utc_now_iso):
         self._lock = threading.Lock() if lock is None else lock
+        self._clock = clock
         self._jobs: Dict[str, JobT] = {}
         self._active_job_id: Optional[str] = None
 
@@ -56,7 +60,7 @@ class InMemoryJobStore(JobStore[JobT]):
     def update(self, job_id: str, **changes) -> JobT:
         """Replace a job without modifying snapshots held by readers."""
         with self._lock:
-            job = replace(self._jobs[job_id], **changes, updated_at=now_iso())
+            job = replace(self._jobs[job_id], **changes, updated_at=self._clock())
             self._jobs[job_id] = job
             return job
 

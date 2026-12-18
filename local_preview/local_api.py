@@ -310,10 +310,14 @@ class LocalRAGService(
         self._openai_client = None
         self._sakana_client = None
         self.jobs_lock = threading.Lock()
-        self.ingest_job_store: JobStore[IngestJob] = InMemoryJobStore(lock=self.jobs_lock)
+        self.ingest_job_store: JobStore[IngestJob] = InMemoryJobStore(
+            lock=self.jobs_lock, clock=now_iso
+        )
         self.ocr_lock = threading.Lock()
-        self.ocr_job_store: JobStore[LocalVideoOCRJob] = InMemoryJobStore(lock=self.ocr_lock)
-        self.eval_job_store: JobStore[EvalGeneratorJob] = InMemoryJobStore()
+        self.ocr_job_store: JobStore[LocalVideoOCRJob] = InMemoryJobStore(
+            lock=self.ocr_lock, clock=now_iso
+        )
+        self.eval_job_store: JobStore[EvalGeneratorJob] = InMemoryJobStore(clock=now_iso)
         self.title_cache: Dict[str, str] = {}
         self.feedback_lock = threading.Lock()
         self.video_router_lock = threading.Lock()

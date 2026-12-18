@@ -111,3 +111,24 @@ def test_all_operations_use_injected_lock():
     store.claim_active(lambda: Job("two"), is_active=_is_active)
     store.release_active("two")
     assert lock.__enter__.call_count == lock.__exit__.call_count == 6
+
+
+def test_update_uses_injected_clock():
+    store = InMemoryJobStore(clock=lambda: "2026-02-02T00:00:00+00:00")
+    store.put(Job("one"))
+    assert store.update("one", status="running").updated_at == "2026-02-02T00:00:00+00:00"
+
+
+def test_job_store_does_not_import_the_service_layer():
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    code = (
+        "import sys; import local_preview.job_store; "
+        "bad = sorted(m for m in sys.modules if m.startswith('local_preview.services')); "
+        "assert not bad, bad"
+    )
+    subprocess.run(
+        [sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[1], check=True
+    )
