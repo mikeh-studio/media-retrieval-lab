@@ -1,38 +1,134 @@
-"""Keep the HTTP handler on the service's public interface."""
+"""Keep the HTTP handler on an explicit, public service surface.
+
+Every use of ``SERVICE`` inside ``Handler`` must be ``SERVICE.<method>`` for a method
+listed in ``HANDLER_SERVICE_METHODS``, or ``SERVICE`` passed as an argument to a helper
+listed in ``SERVICE_ARGUMENT_HELPERS``. Aliasing ``SERVICE``, ``getattr(SERVICE, ...)``,
+state attributes, and private names on anything other than ``self`` are rejected.
+The allowlist is the surface the FastAPI routers will depend on: grow it on purpose.
+"""
 
 import ast
+import inspect
+import os
 from pathlib import Path
 
+import pytest
 
-def _handler_violations(source):
+API_PATH = Path(__file__).resolve().parents[1] / "local_preview" / "local_api.py"
+
+HANDLER_SERVICE_METHODS = frozenset({
+    "append_ingest_log", "ask_with_sources", "build_digest", "chunking_strategies",
+    "default_llm_model", "delete_search_feedback", "delete_video", "digests",
+    "eval_generator", "evaluation_report_store", "evidence_curation_summary",
+    "evidence_workspace", "generate_key_areas", "generate_study_artifact", "get_job",
+    "get_ocr_job", "ingest", "label_drafts", "list_ask_history",
+    "list_evidence_curation_runs", "list_evidence_inferences", "list_evidence_manifest",
+    "list_feedback_videos", "list_ingest_logs", "list_jobs", "list_ocr_jobs",
+    "list_search_feedback", "list_videos", "local_video_ocr_summary", "open_source_media",
+    "preview_chunking", "retrieve", "retrieve_agentic", "retrieve_video_first",
+    "save_ask_history", "save_search_feedback", "search_multimodal",
+    "search_with_chunking", "start_audio_ingest", "start_local_video_ocr_job",
+    "subscription_store", "summarize_collection", "summarize_video_transcript",
+    "workspace_settings",
+})
+
+# Host-side helpers (defined in local_preview.services) that may receive SERVICE.
+SERVICE_ARGUMENT_HELPERS = frozenset({"answer_retrieval"})
+
+
+@pytest.fixture(scope="module")
+def local_api():
+    # Import the module without building the global service (no model load).
+    previous = os.environ.get("YT_RAG_SKIP_GLOBAL_SERVICE")
+    os.environ["YT_RAG_SKIP_GLOBAL_SERVICE"] = "1"
+    try:
+        from local_preview import local_api as module
+    finally:
+        if previous is None:
+            os.environ.pop("YT_RAG_SKIP_GLOBAL_SERVICE", None)
+        else:
+            os.environ["YT_RAG_SKIP_GLOBAL_SERVICE"] = previous
+    return module
+
+
+def _parents(tree):
+    parents = {}
+    for parent in ast.walk(tree):
+        for child in ast.iter_child_nodes(parent):
+            parents[child] = parent
+    return parents
+
+
+def _chain_root(node):
+    while isinstance(node, (ast.Attribute, ast.Call, ast.Subscript)):
+        node = node.func if isinstance(node, ast.Call) else node.value
+    return node
+
+
+def _handler_report(source, methods=HANDLER_SERVICE_METHODS, helpers=SERVICE_ARGUMENT_HELPERS):
+    """Return (violations, service methods used)."""
     handler = next(
         node for node in ast.parse(source).body
         if isinstance(node, ast.ClassDef) and node.name == "Handler"
     )
+    parents = _parents(handler)
+    violations, used = [], set()
     for node in ast.walk(handler):
-        if not isinstance(node, ast.Attribute):
-            continue
-        # ast.walk visits every link, including private names midway through a chain.
-        root = node.value
-        while isinstance(root, (ast.Attribute, ast.Call, ast.Subscript)):
-            root = root.func if isinstance(root, ast.Call) else root.value
-        if not isinstance(root, ast.Name) or root.id != "SERVICE":
-            continue
-        if (
-            node.attr.startswith("_")
-            or node.attr.endswith("_lock")
-            or node.attr in {"engine", "paths", "lock"}
+        if isinstance(node, ast.Name) and node.id == "SERVICE":
+            parent = parents[node]
+            if isinstance(parent, ast.Attribute) and parent.value is node:
+                if parent.attr in methods:
+                    used.add(parent.attr)
+                else:
+                    violations.append((node.lineno, ast.unparse(parent)))
+            elif (
+                isinstance(parent, ast.Call)
+                and node in parent.args
+                and isinstance(parent.func, ast.Name)
+                and parent.func.id in helpers
+            ):
+                used.add(parent.func.id)
+            else:
+                # Aliasing, getattr(SERVICE, ...), comparisons, other helpers.
+                violations.append((node.lineno, ast.unparse(parent)))
+        elif (
+            isinstance(node, ast.Attribute)
+            and node.attr.startswith("_")
+            and not node.attr.startswith("__")
         ):
-            yield node.lineno, ast.unparse(node)
+            root = _chain_root(node.value)
+            if not (isinstance(root, ast.Name) and root.id == "self"):
+                # Private names on SERVICE results or on aliases of them.
+                violations.append((node.lineno, ast.unparse(node)))
+    return sorted(set(violations)), used
 
 
-def test_handler_uses_public_service_methods():
-    api = Path(__file__).resolve().parents[1] / "local_preview" / "local_api.py"
-    violations = sorted(_handler_violations(api.read_text(encoding="utf-8")))
+def test_handler_uses_only_allowlisted_service_methods():
+    violations, _ = _handler_report(API_PATH.read_text(encoding="utf-8"))
     assert not violations, violations
 
 
-def test_handler_guard_catches_private_and_storage_access():
+def test_allowlist_has_no_stale_entries():
+    _, used = _handler_report(API_PATH.read_text(encoding="utf-8"))
+    stale = (HANDLER_SERVICE_METHODS | SERVICE_ARGUMENT_HELPERS) - used
+    assert not stale, f"remove unused allowlist entries: {sorted(stale)}"
+
+
+@pytest.mark.parametrize("name", sorted(HANDLER_SERVICE_METHODS))
+def test_allowlisted_names_are_public_service_methods(name, local_api):
+    assert not name.startswith("_")
+    member = inspect.getattr_static(local_api.LocalRAGService, name)
+    # Methods, not state: plain attributes and properties are not allowed.
+    assert isinstance(member, (staticmethod, classmethod)) or inspect.isfunction(member), name
+
+
+def test_argument_helpers_live_on_the_service_side(local_api):
+    for name in SERVICE_ARGUMENT_HELPERS:
+        helper = getattr(local_api, name)
+        assert helper.__module__.startswith("local_preview.services."), helper.__module__
+
+
+def test_guard_catches_planted_violations():
     source = """\
 SERVICE._outside_handler()
 class Handler:
@@ -41,18 +137,27 @@ class Handler:
         SERVICE.eval_generator()._private()
         SERVICE.engine.library
         SERVICE.library_write_lock
-        SERVICE.digests().jobs_lock
-        SERVICE.paths.runtime_dir
-        SERVICE.lock
+        SERVICE.feedback
+        svc = SERVICE
+        getattr(SERVICE, "_x")
+        other_helper(SERVICE)
+        labels = SERVICE.label_drafts()
+        labels._jobs
         SERVICE.label_drafts().list_tasks()
         self._json(SERVICE.list_jobs())
+        answer_retrieval(SERVICE, "q", None)
+        self._digest_json("d", SERVICE.build_digest)
 """
-    assert sorted(_handler_violations(source)) == [
+    violations, used = _handler_report(source)
+    assert violations == [
         (4, "SERVICE._internal"),
         (5, "SERVICE.eval_generator()._private"),
         (6, "SERVICE.engine"),
         (7, "SERVICE.library_write_lock"),
-        (8, "SERVICE.digests().jobs_lock"),
-        (9, "SERVICE.paths"),
-        (10, "SERVICE.lock"),
+        (8, "SERVICE.feedback"),
+        (9, "svc = SERVICE"),
+        (10, "getattr(SERVICE, '_x')"),
+        (11, "other_helper(SERVICE)"),
+        (13, "labels._jobs"),
     ]
+    assert used == {"eval_generator", "label_drafts", "list_jobs", "answer_retrieval", "build_digest"}
