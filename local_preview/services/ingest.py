@@ -223,9 +223,10 @@ class IngestServiceMixin:
             self._mark_video_router_stale()
             self._delete_ask_history(video_id)
 
-    def _append_ingest_log(
+    def append_ingest_log(
         self, *, level: str, event: str, message: str, **context
     ) -> None:
+        """Append a structured event to the configured ingest log."""
         record = {
             "ts": now_iso(),
             "level": str(level or "info").lower(),
@@ -332,7 +333,7 @@ class IngestServiceMixin:
                 raise ValueError("Invalid YouTube URL or video ID")
             targets = [video_id]
 
-        self._append_ingest_log(
+        self.append_ingest_log(
             level="info",
             event="ingest.request",
             message="ingest request accepted",
@@ -363,7 +364,7 @@ class IngestServiceMixin:
                         "reason": "already_indexed",
                     }
                 )
-                self._append_ingest_log(
+                self.append_ingest_log(
                     level="info",
                     event="job.skipped",
                     message="video already indexed; skipped",
@@ -373,7 +374,7 @@ class IngestServiceMixin:
                 )
                 continue
             if (not force) and video_is_stale:
-                self._append_ingest_log(
+                self.append_ingest_log(
                     level="info",
                     event="job.reingest.stale_chunking",
                     message=(
@@ -402,7 +403,7 @@ class IngestServiceMixin:
                 updated_at=now_iso(),
             )
             self._store_job(job)
-            self._append_ingest_log(
+            self.append_ingest_log(
                 level="info",
                 event="job.created",
                 message="ingestion job created",
@@ -427,7 +428,7 @@ class IngestServiceMixin:
                                 persist=False,
                             )
                         except Exception as metadata_exc:
-                            self._append_ingest_log(
+                            self.append_ingest_log(
                                 level="warning",
                                 event="video.metadata.backfill.failed",
                                 message="YouTube source metadata backfill failed",
@@ -442,7 +443,7 @@ class IngestServiceMixin:
                             except Exception as save_exc:
                                 if prepare_record is not None:
                                     raise
-                                self._append_ingest_log(
+                                self.append_ingest_log(
                                     level="warning",
                                     event="library.save.failed",
                                     message="library save failed after ingestion",
@@ -456,7 +457,7 @@ class IngestServiceMixin:
                     else:
                         self.rechunk_from_transcript(video_id)
                 self._update_job(job_id, status="completed")
-                self._append_ingest_log(
+                self.append_ingest_log(
                     level="info",
                     event="job.completed",
                     message="ingestion job completed",
@@ -490,7 +491,7 @@ class IngestServiceMixin:
                     error_code="INGESTION_FAILED",
                     error_message=str(exc)[:500],
                 )
-                self._append_ingest_log(
+                self.append_ingest_log(
                     level="error",
                     event="job.failed",
                     message="ingestion job failed",
@@ -518,7 +519,7 @@ class IngestServiceMixin:
 
             # Gentle pacing helps avoid YouTube 429 throttling on playlist ingestion.
             if mode == "playlist" and idx < len(targets) - 1:
-                self._append_ingest_log(
+                self.append_ingest_log(
                     level="debug",
                     event="playlist.pacing",
                     message="playlist pacing delay before next video",
@@ -534,7 +535,7 @@ class IngestServiceMixin:
             "jobs": created,
             "skipped": skipped,
         }
-        self._append_ingest_log(
+        self.append_ingest_log(
             level="info",
             event="ingest.complete",
             message="ingest request finished",

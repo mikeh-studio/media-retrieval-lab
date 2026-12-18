@@ -33,12 +33,23 @@ List host members accessed through `self` or `cls` in `REQUIRES_HOST`. Use
 
 `LocalRAGService.__init__` owns instance state and locks. The host connects
 provider clients (`openai_client`, `sakana_client`) to the shared LLM gateway
-(`_resolve_llm_model`, `_llm_text_response`) and wires the factories
-(`subscription_store`, `_eval_generator_service`, `_label_draft_service`,
-`_digest_service`). Labels and digest requests share one digest feedback writer.
+(`_resolve_llm_model`, `_llm_text_response`) and wires the service factories,
+including `subscription_store()`. Labels and digest requests share one digest feedback writer.
 Mixins use the host's file and library helpers (`_read_json_file`,
 `_read_jsonl_file`, `_count_jsonl_file`, `_resolve_existing_path`, `_library_source`)
 to read the same configured library and artifacts.
+
+The HTTP `Handler` uses only public service methods, from an explicit allowlist
+(`HANDLER_SERVICE_METHODS` in `tests/test_handler_surface.py`). Inside `Handler`,
+the guard rejects any other `SERVICE` use: state attributes, private names on
+anything but the handler itself, aliasing, `getattr`, storing service objects on
+`self`, or passing `SERVICE` to a helper that is not allowlisted. Outside `Handler`,
+`SERVICE` may appear only where it is defined and in `run_server`. The guard reads
+the source, so it cannot follow values returned through the handler's own helper
+methods. Add a method to the allowlist on purpose: it is the surface the API
+routers depend on. Access composed services
+through `eval_generator()`, `label_drafts()`, `digests()`, `evidence_workspace()`,
+and `evaluation_report_store()`.
 
 Read runtime, cache, and legacy locations from `self.paths`, the immutable
 `RuntimePaths` instance built by the host. Add new locations as properties in
@@ -56,7 +67,7 @@ them in this order: `library_write_lock` first, then the narrower lock. Never ac
 
 | Lock | Guards | Taken inside `library_write_lock`? |
 | --- | --- | --- |
-| `library_write_lock` (reentrant) | library mutations, persistence, transcript saves | outermost |
+| `library_write_lock` (reentrant) | library mutations, persistence, transcript saves, media lookup and open | outermost |
 | `jobs_lock` | ingest job store | yes (audio completion) |
 | `video_router_lock` | router build and invalidation | yes |
 | `ask_history_lock` | Ask history reads and writes | yes |
@@ -64,5 +75,5 @@ them in this order: `library_write_lock` first, then the narrower lock. Never ac
 | `ocr_lock` | OCR job store | no |
 | `eval_job_store` internal lock | eval jobs and single-flight claim | no |
 | `feedback_lock` | search feedback store | no |
-| `lock` | lazy factories and the audio queue | no |
+| `lock` | lazy creation of the eval generator, label drafts, digests, evidence workspace and audio queue | no |
 | `search._LEXICAL_INDEX_LOCK` | lexical index build | no |

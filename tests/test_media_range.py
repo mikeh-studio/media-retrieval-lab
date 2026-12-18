@@ -1,5 +1,6 @@
 """HTTP tests for registered retained media and byte ranges."""
 
+import os
 import threading
 from types import SimpleNamespace
 
@@ -19,8 +20,8 @@ def media_service(tmp_path, monkeypatch):
     path.write_bytes(b"0123456789")
     source = {"platform": "podcast_rss", "local_media_path": "media/paper.m4a"}
     library = SimpleNamespace(data_dir=data, videos={SOURCE_ID: {"source": source}})
-    service = SimpleNamespace(
-        engine=SimpleNamespace(library=library), library_write_lock=threading.RLock()
+    service = local_api.LocalRAGService(
+        engine=SimpleNamespace(library=library), data_dir=data
     )
     monkeypatch.setattr(local_api, "SERVICE", service)
     return path, source
@@ -40,6 +41,31 @@ def test_full_media(media_service):
     assert headers["Content-Length"] == "10"
     assert headers["Content-Type"] == "audio/mp4"
     assert "Content-Range" not in headers
+
+
+def test_media_open_holds_lock_and_refuses_symlink_swap(media_service, monkeypatch):
+    path, _ = media_service
+    registered = path.resolve()
+    target = path.with_name("other.m4a")
+    target.write_bytes(b"other")
+    service = local_api.SERVICE
+    service.library_write_lock = threading.Lock()
+    original_open = os.open
+    attempted = []
+
+    def swap_before_open(candidate, flags):
+        assert service.library_write_lock.locked()
+        assert flags & os.O_NOFOLLOW
+        assert flags & os.O_NONBLOCK
+        attempted.append(candidate)
+        path.unlink()
+        path.symlink_to(target)
+        return original_open(candidate, flags)
+
+    monkeypatch.setattr(os, "open", swap_before_open)
+    assert service.open_source_media(SOURCE_ID) is None
+    assert attempted == [registered]
+    assert not service.library_write_lock.locked()
 
 
 @pytest.mark.parametrize(("header", "content_range", "body"), [

@@ -814,6 +814,10 @@ class EvalGeneratorService:
             "export_url": f"/v1/eval-generator/datasets/{dataset_id}/export",
         }
 
+    def dataset_response(self, dataset_id: str) -> dict:
+        """Load a dataset and return the same payload as finalization."""
+        return self._finalize_response(self.get_dataset(dataset_id))
+
     def get_dataset(self, dataset_id: str) -> dict:
         path = self._dataset_json_path(dataset_id)
         if not path.exists():

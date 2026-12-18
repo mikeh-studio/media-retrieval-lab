@@ -12,11 +12,11 @@ class DigestServiceMixin:
     """Generate cited key areas and build novelty digests."""
 
     REQUIRES_HOST = (
-        "_digest_service",
         "_llm_text_response",
         "_resolve_llm_model",
         "_resolve_summary_full_transcript",
         "_study_episode_context_pack",
+        "digests",
         "engine",
         "paths",
     )
@@ -70,7 +70,7 @@ class DigestServiceMixin:
         if not isinstance(provider, str) or (model is not None and not isinstance(model, str)):
             raise ValueError("provider and model must be strings")
         provider = provider.strip().lower() or DEFAULT_ASK_PROVIDER
-        return self._digest_service().build_digest(
+        return self.digests().build_digest(
             window=payload.get("window"), source_ids=payload.get("source_ids"),
             language=language, provider=provider, model=self._resolve_llm_model(provider, model),
         )

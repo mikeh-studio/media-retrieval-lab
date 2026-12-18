@@ -88,7 +88,7 @@ def workflow(tmp_path, monkeypatch):
         Path(__file__).resolve().parents[1], tmp_path / "runtime", tmp_path / "evaluation",
         {"pod_fixture": record}.get, drafter, lambda: "2026-01-01T00:00:00Z",
     )
-    monkeypatch.setattr(local_api, "SERVICE", SimpleNamespace(_label_draft_service=lambda: service))
+    monkeypatch.setattr(local_api, "SERVICE", SimpleNamespace(label_drafts=lambda: service))
     yield service, record
     drafter.assert_not_called()
 

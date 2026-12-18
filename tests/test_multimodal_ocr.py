@@ -6,6 +6,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import faiss
 import numpy as np
@@ -19,6 +20,7 @@ from pipelines.extract_frames import build_frame_record, planned_timestamps
 from pipelines.run_ocr import _coerce_ocr_output, build_ocr_record
 from pipelines.video_ocr_common import (
     format_timestamp,
+    frames_metadata_path,
     ocr_index_metadata_path,
     ocr_index_path,
     ocr_output_path,
@@ -345,6 +347,35 @@ def test_local_api_starts_local_video_ocr_job(monkeypatch, tmp_path):
     assert job.frame_count == 2
     assert job.ocr_count == 1
     assert job.vector_count == 1
+
+
+def test_ocr_job_writes_and_searches_configured_data_dir(monkeypatch, tmp_path):
+    service = _load_local_api().LocalRAGService(engine=FakeEngine(), data_dir=tmp_path)
+    video = tmp_path / "demo.mp4"
+    video.touch()
+    video_id = "demo_001"
+
+    def extract_frame(*, data_dir, video_id, **kwargs):
+        assert data_dir == tmp_path
+        frame = data_dir / "frame_000000.jpg"
+        frame.touch()
+        rows = [build_frame_record(video_id=video_id, frame_path=frame, timestamp_sec=0)]
+        write_jsonl(frames_metadata_path(data_dir, video_id), rows)
+        return rows
+
+    reader = Mock()
+    reader.readtext.return_value = [([], "Inflation expectations", 0.9)]
+    monkeypatch.setattr(ocr, "extract_frames", extract_frame)
+    monkeypatch.setattr("pipelines.run_ocr._load_easyocr_reader", lambda languages: reader)
+    monkeypatch.setattr(threading.Thread, "start", threading.Thread.run)
+    job = service.start_local_video_ocr_job(video_id=video_id, video_path=str(video))["job"]
+    assert job["status"] == "completed", job
+    assert ocr_output_path(tmp_path, video_id).is_file()
+    assert ocr_index_path(tmp_path, video_id).is_file()
+    summary = service.local_video_ocr_summary(video_id)
+    assert summary["frame_count"] == summary["ocr_count"] == summary["vector_count"] == 1
+    results = service.search_multimodal(query="inflation", video_id=video_id, source_mode="ocr")
+    assert results["results"][0]["text"] == "Inflation expectations"
 
 
 def test_local_api_multimodal_search_merges_transcript_and_ocr(monkeypatch, tmp_path):

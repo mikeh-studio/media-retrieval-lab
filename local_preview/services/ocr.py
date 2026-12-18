@@ -52,9 +52,10 @@ class OcrServiceMixin:
     """Local video OCR jobs and multimodal search."""
 
     REQUIRES_HOST = (
-        "_append_ingest_log",
+        "append_ingest_log",
         "engine",
         "ocr_job_store",
+        "paths",
         "retrieve",
     )
     OPTIONAL_HOST = ()
@@ -94,9 +95,6 @@ class OcrServiceMixin:
             raise ValueError(f"video_path must be a supported video file: {extensions}")
         return path
 
-    def _local_ocr_data_dir(self) -> Path:
-        return _shared.ROOT_DIR / "data"
-
     def start_local_video_ocr_job(
         self,
         *,
@@ -124,7 +122,7 @@ class OcrServiceMixin:
             updated_at=now_iso(),
         )
         self._store_ocr_job(job)
-        self._append_ingest_log(
+        self.append_ingest_log(
             level="info",
             event="local_ocr.job.created",
             message="local video OCR job created",
@@ -145,7 +143,7 @@ class OcrServiceMixin:
         job = self.get_ocr_job(job_id)
         if not job:
             return
-        data_dir = self._local_ocr_data_dir()
+        data_dir = self.paths.data_dir
         started_at = time.time()
         try:
             self._update_ocr_job(job_id, status="running", step="extract_frames")
@@ -186,7 +184,7 @@ class OcrServiceMixin:
                 vector_count=len(records),
                 completed_at=completed_at,
             )
-            self._append_ingest_log(
+            self.append_ingest_log(
                 level="info",
                 event="local_ocr.job.completed",
                 message="local video OCR job completed",
@@ -206,7 +204,7 @@ class OcrServiceMixin:
                 error_message=str(exc)[:500],
                 completed_at=now_iso(),
             )
-            self._append_ingest_log(
+            self.append_ingest_log(
                 level="error",
                 event="local_ocr.job.failed",
                 message="local video OCR job failed",
@@ -219,7 +217,7 @@ class OcrServiceMixin:
 
     def local_video_ocr_summary(self, video_id: str) -> dict:
         scoped_video_id = validate_local_video_id(video_id)
-        data_dir = self._local_ocr_data_dir()
+        data_dir = self.paths.data_dir
 
         def _count_jsonl(path: Path) -> int:
             if not path.exists():
@@ -282,7 +280,7 @@ class OcrServiceMixin:
 
         if scoped_source in {"both", "ocr"}:
             retriever = OCREvidenceRetriever(
-                data_dir=self._local_ocr_data_dir(),
+                data_dir=self.paths.data_dir,
                 processor=self.engine.library.processor,
             )
             ocr_results = retriever.search(

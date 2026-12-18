@@ -3151,7 +3151,7 @@ def test_ingest_persists_library_and_initializes_summary_cache():
     service.engine = DummyEngine()
     service.lock = threading.Lock()
     service.title_cache = {}
-    service._append_ingest_log = lambda **kwargs: None
+    service.append_ingest_log = lambda **kwargs: None
     service._hydrate_video_title = lambda video_id: None
 
     result = service.ingest(
@@ -3216,7 +3216,7 @@ def test_ingest_reingests_stale_video_without_force():
     service.engine = DummyEngine()
     service.lock = threading.Lock()
     service.title_cache = {}
-    service._append_ingest_log = lambda **kwargs: None
+    service.append_ingest_log = lambda **kwargs: None
     service._hydrate_video_title = lambda video_id: None
 
     result = service.ingest(
@@ -3239,6 +3239,14 @@ def test_ingest_reingests_stale_video_without_force():
 class _ModelSelectionEngine:
     def __init__(self, model="claude-sonnet-4-5-20250929"):
         self.model = model
+
+
+def test_default_llm_model_uses_host_resolver(monkeypatch):
+    service = _make_service()
+    resolver = MagicMock(return_value="configured-model")
+    monkeypatch.setattr(service, "_resolve_llm_model", resolver)
+    assert service.default_llm_model("claude") == "configured-model"
+    resolver.assert_called_once_with("claude", None)
 
 
 def test_resolve_llm_model_defaults_to_provider_default():
@@ -3480,8 +3488,8 @@ def test_llm_options_route_returns_models_and_defaults(monkeypatch, installed):
         sakana_model = "fugu"
         engine = _ModelSelectionEngine()
 
-        def _resolve_llm_model(self, provider, model):
-            return LocalRAGService._resolve_llm_model(self, provider, model)
+        default_llm_model = LocalRAGService.default_llm_model
+        _resolve_llm_model = LocalRAGService._resolve_llm_model
 
     class FakeHandler:
         def __init__(self, path):
@@ -3563,11 +3571,11 @@ def test_strict_evidence_citations_are_canonical_not_model_quotes():
     assert calls[0]['max_tokens'] == 123
 
 
-def test_evidence_routes_enforce_estimate_and_acknowledgement(monkeypatch):
-    service = _make_service(enabled=False)
+def test_evidence_routes_enforce_estimate_and_acknowledgement(monkeypatch, tmp_path):
     from types import SimpleNamespace
-    service.engine = SimpleNamespace(library=SimpleNamespace(videos={'vid1': {'title': 'Demo', 'language': 'en', 'chunks': [
+    engine = SimpleNamespace(library=SimpleNamespace(videos={'vid1': {'title': 'Demo', 'language': 'en', 'chunks': [
         {'raw_text': 'The app runs locally.', 'start': 5, 'end': 10}]}}))
+    service = LocalRAGService(engine=engine, data_dir=tmp_path)
     calls = []
     service._llm_text_response = lambda **kwargs: calls.append(kwargs) or {
         'model': 'test', 'text': json.dumps({'status': 'answered', 'answer': 'Locally [1]', 'citations': [{'citation_id': 1}]})}

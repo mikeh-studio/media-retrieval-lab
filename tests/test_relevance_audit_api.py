@@ -24,7 +24,7 @@ def request(method, path, body=None):
 def api(monkeypatch, workflow):  # noqa: F811
     service = workflow[0]
     monkeypatch.setattr(
-        local_api, "SERVICE", SimpleNamespace(_label_draft_service=lambda: service)
+        local_api, "SERVICE", SimpleNamespace(label_drafts=lambda: service)
     )
     return service
 
