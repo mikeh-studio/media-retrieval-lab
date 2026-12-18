@@ -48,6 +48,22 @@ class FakeService:
         raise AssertionError("Must not retrieve again")
 
 
+def test_host_creates_one_workspace_under_lock(monkeypatch, tmp_path):
+    monkeypatch.setenv("YT_RAG_SKIP_GLOBAL_SERVICE", "1")
+    from local_preview import local_api
+
+    service = local_api.LocalRAGService(engine=object(), data_dir=tmp_path)
+
+    def create_workspace(host):
+        assert host.lock.locked()
+        return EvidenceWorkspace(host)
+
+    monkeypatch.setattr(local_api, "EvidenceWorkspace", create_workspace)
+    workspace = service.evidence_workspace()
+    assert workspace.service is service
+    assert service.evidence_workspace() is workspace
+
+
 def selection(workspace):
     return workspace.create(
         {

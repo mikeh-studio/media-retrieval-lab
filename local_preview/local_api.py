@@ -21,7 +21,7 @@ import traceback
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, BinaryIO, Dict, List, Optional
 from urllib.parse import parse_qs, urlparse, unquote
 
 _root_path = str(Path(__file__).resolve().parent.parent)
@@ -48,13 +48,18 @@ load_app_environment(_shared.ROOT_DIR)
 from browser_boundary import BrowserBoundary  # noqa: E402
 from local_preview.ask_telemetry import AskTelemetry, begin_provider_call, provider_usage  # noqa: E402, F401
 from local_preview.audio_ingest import IngestJob  # noqa: E402
-from local_preview.audio_media import serve_media  # noqa: E402
+from local_preview.audio_media import open_registered_media, serve_media  # noqa: E402
 from local_preview.collection_summary import CollectionSummaryError  # noqa: E402
 from local_preview.feeds import preview_feed  # noqa: E402
 from local_preview.job_store import InMemoryJobStore, JobStore  # noqa: E402
 from local_preview.key_areas import KeyAreasGenerationError  # noqa: E402
 from local_preview.digest import DigestNotFound, DigestService  # noqa: E402
+from local_preview.evaluation_reports import EvaluationReportStore  # noqa: E402
 from local_preview.evidence_selection import EvidenceSelection  # noqa: E402
+from local_preview.evidence_workspace import (  # noqa: E402
+    EvidenceWorkspace,
+    settings as evidence_workspace_settings,
+)
 from local_preview.novelty import NoveltyError  # noqa: E402
 from local_preview.runtime_paths import RuntimePaths  # noqa: E402
 from local_preview.stt.base import capabilities as stt_capabilities  # noqa: E402
@@ -296,6 +301,10 @@ class LocalRAGService(
         self.lock = threading.Lock()
         self.library_write_lock = threading.RLock()
         self._audio_ingest = None
+        self._eval_generator = None
+        self._label_drafts = None
+        self._digests = None
+        self._evidence_workspace = None
         self.engine = RAGEngine() if engine is None else engine
         self.openai_model = (
             str(os.environ.get("OPENAI_MODEL") or "gpt-5.4-mini").strip()
@@ -403,11 +412,30 @@ class LocalRAGService(
             ),
         )
 
-    def _eval_generator_service(self) -> EvalGeneratorService:
+    def open_source_media(self, source_id: str) -> tuple[BinaryIO, Path] | None:
+        """Open a registered file under the library lock for the caller to stream and close."""
+        with self.library_write_lock:
+            return open_registered_media(self.engine.library, source_id)
+
+    def evaluation_report_store(self) -> EvaluationReportStore:
+        """Use the report directory for this library."""
+        return EvaluationReportStore(self.paths.evaluation_reports_dir)
+
+    def evidence_workspace(self) -> EvidenceWorkspace:
+        """Share snapshots and estimates across requests to this server."""
+        with self.lock:
+            if self._evidence_workspace is None:
+                self._evidence_workspace = EvidenceWorkspace(self)
+            return self._evidence_workspace
+
+    def workspace_settings(self) -> dict:
+        """Return provider settings for the evidence workspace."""
+        return evidence_workspace_settings(self, LLM_MODEL_OPTIONS)
+
+    def eval_generator(self) -> EvalGeneratorService:
         """Return the lazy local Codex evaluation generator service."""
         with self.lock:
-            service = getattr(self, "eval_generator", None)
-            if service is None:
+            if self._eval_generator is None:
                 def generator_video(video_id: str):
                     video = self.engine.library.videos.get(video_id)
                     if not isinstance(video, dict):
@@ -419,33 +447,30 @@ class LocalRAGService(
                         ),
                     }
 
-                service = EvalGeneratorService(
+                self._eval_generator = EvalGeneratorService(
                     root_dir=_shared.ROOT_DIR,
                     runtime_dir=self.paths.runtime_dir,
                     video_getter=generator_video,
                     job_store=self.eval_job_store,
                 )
-                self.eval_generator = service
-            return service
+            return self._eval_generator
 
-    def _label_draft_service(self) -> LabelDraftService:
+    def label_drafts(self) -> LabelDraftService:
         """Return the single label workflow service for this server."""
         with self.lock:
-            service = getattr(self, "label_drafts", None)
-            if service is None:
+            if self._label_drafts is None:
                 workspace = os.environ.get("YT_RAG_LABEL_WORKSPACE")
                 label_workspace = Path(workspace) if workspace else _shared.ROOT_DIR / "data"
-                service = LabelDraftService(
+                self._label_drafts = LabelDraftService(
                     root_dir=_shared.ROOT_DIR,
                     runtime_dir=label_workspace / "runtime" if workspace else self.paths.runtime_dir,
                     eval_dir=label_workspace / "evaluation",
                     source_getter=lambda source_id: self.engine.library.videos.get(source_id),
                     drafter=cli_llm.CLI_LLM.text_response,
                     clock=now_iso,
-                    digest_getter=lambda digest_id: self._digest_service().get_digest(digest_id),
+                    digest_getter=lambda digest_id: self.digests().get_digest(digest_id),
                 )
-                self.label_drafts = service
-            return service
+            return self._label_drafts
 
     def _library_source(self, video_id: str, source=None) -> dict:
         if not isinstance(source, dict):
@@ -494,6 +519,10 @@ class LocalRAGService(
         except json.JSONDecodeError:
             return None
         return payload if isinstance(payload, dict) else None
+
+    def default_llm_model(self, provider: str) -> str:
+        """Resolve the configured model without a request override."""
+        return self._resolve_llm_model(provider, None)
 
     def _resolve_llm_model(self, provider: str, model: Optional[str]) -> str:
         scoped_provider = str(provider or DEFAULT_ASK_PROVIDER).strip().lower()
@@ -612,12 +641,11 @@ class LocalRAGService(
             "text": text,
         }
 
-    def _digest_service(self):
+    def digests(self) -> DigestService:
         """Return the digest workflow and its single feedback writer."""
         with self.lock:
-            service = getattr(self, "digest_service", None)
-            if service is None:
-                service = DigestService(
+            if self._digests is None:
+                self._digests = DigestService(
                     self.paths.runtime_dir,
                     library=self.engine.library,
                     retrieve_fn=self.retrieve,
@@ -626,8 +654,7 @@ class LocalRAGService(
                     clock=now_iso,
                     ingest_log_paths=self._existing_log_paths,
                 )
-                self.digest_service = service
-            return service
+            return self._digests
 
 
 SERVICE = (
@@ -756,11 +783,11 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
 
         try:
             if path == "/v1/digests":
-                self._digest_json("digests", SERVICE._digest_service().list_digests)
+                self._digest_json("digests", SERVICE.digests().list_digests)
                 return
 
             if path.startswith("/v1/digest/") and (match := re.fullmatch(r"/v1/digest/([^/]+)", path)):
-                self._digest_json("digest", SERVICE._digest_service().get_digest, unquote(match[1]))
+                self._digest_json("digest", SERVICE.digests().get_digest, unquote(match[1]))
                 return
 
             if path == "/v1/subscriptions":
@@ -787,9 +814,8 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
             if path.startswith("/v1/sources/") and (
                 match := re.fullmatch(r"/v1/sources/([^/]+)/media", path)
             ):
-                if not serve_media(
-                    self, SERVICE.engine.library, SERVICE.library_write_lock, unquote(match[1])
-                ):
+                media = SERVICE.open_source_media(unquote(match[1]))
+                if media is None or not serve_media(self, *media):
                     self._json(
                         {"ok": False, "error": {"code": "NOT_FOUND", "message": "Media not found"}},
                         404,
@@ -797,8 +823,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                 return
 
             if path == "/v1/evaluation/reports" or path.startswith("/v1/evaluation/reports/"):
-                from local_preview.evaluation_reports import EvaluationReportStore
-                store = EvaluationReportStore(SERVICE.paths.evaluation_reports_dir)
+                store = SERVICE.evaluation_report_store()
                 if path == "/v1/evaluation/reports":
                     self._json({"ok": True, "reports": store.list_reports()})
                 else:
@@ -810,8 +835,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                 return
 
             if path == "/v1/workspace/settings":
-                from local_preview.evidence_workspace import settings
-                self._json({"ok": True, **settings(SERVICE, LLM_MODEL_OPTIONS)})
+                self._json({"ok": True, **SERVICE.workspace_settings()})
                 return
 
             if path.startswith("/v1/catalog/"):
@@ -824,28 +848,28 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                 return
 
             if path == "/v1/eval-generator/capabilities":
-                capabilities = SERVICE._eval_generator_service().capabilities()
+                capabilities = SERVICE.eval_generator().capabilities()
                 self._json({"ok": True, "capabilities": capabilities})
                 return
 
             if path == "/v1/labels/tasks":
-                self._label_json("tasks", SERVICE._label_draft_service().list_tasks)
+                self._label_json("tasks", SERVICE.label_drafts().list_tasks)
                 return
 
             if path.startswith("/v1/labels/jobs/") and (
                 match := re.fullmatch(r"/v1/labels/jobs/([^/]+)", path)
             ):
-                self._label_json("job", SERVICE._label_draft_service().get_job, unquote(match[1]))
+                self._label_json("job", SERVICE.label_drafts().get_job, unquote(match[1]))
                 return
 
             if path == "/v1/labels/drafts":
-                self._label_json("drafts", SERVICE._label_draft_service().list_drafts)
+                self._label_json("drafts", SERVICE.label_drafts().list_drafts)
                 return
 
             if path.startswith("/v1/labels/drafts/") and (
                 match := re.fullmatch(r"/v1/labels/drafts/([^/]+)(/context)?", path)
             ):
-                labels = SERVICE._label_draft_service()
+                labels = SERVICE.label_drafts()
                 draft_id = unquote(match[1])
                 if match[2]:
                     item_id = parse_qs(parsed.query).get("item", [""])[0]
@@ -855,17 +879,17 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                 return
 
             if path == "/v1/labels/datasets":
-                self._label_json("datasets", SERVICE._label_draft_service().list_datasets)
+                self._label_json("datasets", SERVICE.label_drafts().list_datasets)
                 return
 
             if path == "/v1/eval-generator/jobs":
-                jobs = SERVICE._eval_generator_service().list_jobs()
+                jobs = SERVICE.eval_generator().list_jobs()
                 self._json({"ok": True, "count": len(jobs), "jobs": jobs})
                 return
 
             if path.startswith("/v1/eval-generator/jobs/"):
                 job_id = unquote(path.rsplit("/", 1)[-1])
-                job = SERVICE._eval_generator_service().get_job(job_id)
+                job = SERVICE.eval_generator().get_job(job_id)
                 if not job:
                     raise EvalGeneratorError(
                         "JOB_NOT_FOUND", "Generator job was not found.", 404
@@ -874,18 +898,18 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                 return
 
             if path == "/v1/eval-generator/drafts":
-                drafts = SERVICE._eval_generator_service().list_drafts()
+                drafts = SERVICE.eval_generator().list_drafts()
                 self._json({"ok": True, "count": len(drafts), "drafts": drafts})
                 return
 
             if path.startswith("/v1/eval-generator/drafts/"):
                 draft_id = unquote(path.rsplit("/", 1)[-1])
-                draft = SERVICE._eval_generator_service().get_draft(draft_id)
+                draft = SERVICE.eval_generator().get_draft(draft_id)
                 self._json({"ok": True, "draft": draft})
                 return
 
             if path == "/v1/eval-generator/datasets":
-                datasets = SERVICE._eval_generator_service().list_datasets()
+                datasets = SERVICE.eval_generator().list_datasets()
                 self._json(
                     {"ok": True, "count": len(datasets), "datasets": datasets}
                 )
@@ -901,7 +925,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                         "DATASET_NOT_FOUND", "Dataset was not found.", 404
                     )
                 dataset_id = unquote(parts[3])
-                filename, payload = SERVICE._eval_generator_service().export_dataset(
+                filename, payload = SERVICE.eval_generator().export_dataset(
                     dataset_id
                 )
                 self._download(payload, filename)
@@ -910,8 +934,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
 
             if path.startswith("/v1/eval-generator/datasets/"):
                 dataset_id = unquote(path.rsplit("/", 1)[-1])
-                dataset = SERVICE._eval_generator_service().get_dataset(dataset_id)
-                result = SERVICE._eval_generator_service()._finalize_response(dataset)
+                result = SERVICE.eval_generator().dataset_response(dataset_id)
                 self._json({"ok": True, **result})
                 return
 
@@ -935,7 +958,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                     **dict.fromkeys(cli_llm.CLI_LLM.installed(), ()),
                 }
                 for provider_id, options in model_options.items():
-                    default_model = SERVICE._resolve_llm_model(provider_id, None)
+                    default_model = SERVICE.default_llm_model(provider_id)
                     models = list(options)
                     if default_model not in {row["id"] for row in models}:
                         models = [
@@ -979,7 +1002,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
 
             if path == "/v1/ingest/jobs":
                 jobs = [asdict(j) for j in SERVICE.list_jobs()[:100]]
-                SERVICE._append_ingest_log(
+                SERVICE.append_ingest_log(
                     level="info",
                     event="jobs.list",
                     message="jobs list requested",
@@ -1008,7 +1031,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
 
             if path == "/v1/videos":
                 videos = SERVICE.list_videos()
-                SERVICE._append_ingest_log(
+                SERVICE.append_ingest_log(
                     level="debug",
                     event="videos.list",
                     message="videos list requested",
@@ -1309,7 +1332,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
 
             if path.startswith("/v1/digest/") and (match := re.fullmatch(r"/v1/digest/([^/]+)/feedback", path)):
                 self._digest_json(
-                    "feedback", SERVICE._digest_service().save_feedback,
+                    "feedback", SERVICE.digests().save_feedback,
                     unquote(match[1]), body, status=201,
                 )
                 return
@@ -1349,16 +1372,12 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                 return
 
             if path == "/v1/evaluation/reports":
-                from local_preview.evaluation_reports import EvaluationReportStore
-                store = EvaluationReportStore(SERVICE.paths.evaluation_reports_dir)
+                store = SERVICE.evaluation_report_store()
                 self._json({"ok": True, "report": store.import_report(body)})
                 return
 
             if path in {"/v1/evidence/snapshots", "/v1/evidence/context", "/v1/evidence/estimate", "/v1/evidence/answer"}:
-                from local_preview.evidence_workspace import EvidenceWorkspace
-                if not hasattr(SERVICE, "_evidence_workspace"):
-                    SERVICE._evidence_workspace = EvidenceWorkspace(SERVICE)
-                workspace = SERVICE._evidence_workspace
+                workspace = SERVICE.evidence_workspace()
                 if path.endswith("/snapshots"):
                     result = workspace.create(body)
                 elif path.endswith("/context"):
@@ -1371,7 +1390,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                 return
 
             if path == "/v1/eval-generator/jobs":
-                job = SERVICE._eval_generator_service().start_job(
+                job = SERVICE.eval_generator().start_job(
                     body.get("video_ids")
                     if isinstance(body.get("video_ids"), list)
                     else []
@@ -1382,12 +1401,12 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
             if path == "/v1/labels/jobs":
                 if body.get("task") == "digest_novelty":
                     self._label_json(
-                        "job", SERVICE._label_draft_service().start_digest_job,
+                        "job", SERVICE.label_drafts().start_digest_job,
                         body.get("digest_id"), status=202,
                     )
                     return
                 self._label_json(
-                    "job", SERVICE._label_draft_service().start_job,
+                    "job", SERVICE.label_drafts().start_job,
                     body.get("task"), body.get("source_ids"), body.get("language"),
                     body.get("seed"),
                     **{key: body[key] for key in ("question_mix", "drafter", "model") if key in body},
@@ -1397,14 +1416,14 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
 
             if path == "/v1/labels/judge-audits":
                 self._label_json(
-                    "draft", SERVICE._label_draft_service().import_judge_audit,
+                    "draft", SERVICE.label_drafts().import_judge_audit,
                     body.get("judgments"), status=201,
                 )
                 return
 
             if path == "/v1/labels/retrieval-relevance-audits":
                 self._label_json(
-                    "draft", SERVICE._label_draft_service().import_retrieval_relevance_audit,
+                    "draft", SERVICE.label_drafts().import_retrieval_relevance_audit,
                     body.get("rows"), body.get("jsonl"), status=201,
                 )
                 return
@@ -1412,7 +1431,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
             if path.startswith("/v1/labels/drafts/") and (
                 match := re.fullmatch(r"/v1/labels/drafts/([^/]+)/(review|finalize)", path)
             ):
-                labels = SERVICE._label_draft_service()
+                labels = SERVICE.label_drafts()
                 draft_id = unquote(match[1])
                 if match[2] == "review":
                     self._label_json("draft", labels.save_review, draft_id, body.get("decisions"))
@@ -1435,7 +1454,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                     raise EvalGeneratorError(
                         "INVALID_REVIEW", "decisions must be a list."
                     )
-                draft = SERVICE._eval_generator_service().save_review(
+                draft = SERVICE.eval_generator().save_review(
                     draft_id, decisions
                 )
                 self._json({"ok": True, "draft": draft})
@@ -1451,7 +1470,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                         "DRAFT_NOT_FOUND", "Draft was not found.", 404
                     )
                 draft_id = unquote(parts[3])
-                result = SERVICE._eval_generator_service().finalize(draft_id)
+                result = SERVICE.eval_generator().finalize(draft_id)
                 self._json({"ok": True, **result})
                 return
 
@@ -1594,13 +1613,14 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
             if path == "/v1/chunking/preview":
                 video_id = str(body.get("video_id") or "").strip()
                 strategy = str(body.get("strategy") or "").strip().lower()
-                if strategy not in SERVICE.CHUNKING_STRATEGIES:
+                strategies = SERVICE.chunking_strategies()
+                if strategy not in strategies:
                     self._json(
                         {
                             "ok": False,
                             "error": {
                                 "code": "INVALID_INPUT",
-                                "message": f"strategy must be one of: {', '.join(sorted(SERVICE.CHUNKING_STRATEGIES))}",
+                                "message": f"strategy must be one of: {', '.join(strategies)}",
                             },
                         },
                         400,
@@ -1614,13 +1634,14 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
             if path == "/v1/chunking/search":
                 video_id = str(body.get("video_id") or "").strip()
                 strategy = str(body.get("strategy") or "").strip().lower()
-                if strategy not in SERVICE.CHUNKING_STRATEGIES:
+                strategies = SERVICE.chunking_strategies()
+                if strategy not in strategies:
                     self._json(
                         {
                             "ok": False,
                             "error": {
                                 "code": "INVALID_INPUT",
-                                "message": f"strategy must be one of: {', '.join(sorted(SERVICE.CHUNKING_STRATEGIES))}",
+                                "message": f"strategy must be one of: {', '.join(strategies)}",
                             },
                         },
                         400,

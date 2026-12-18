@@ -3,7 +3,6 @@
 import http.client
 import json
 import socket
-import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
@@ -11,7 +10,6 @@ import pytest
 
 from evals.digest.runner import main, run_sanity
 from evals.digest.scoring import score_digest
-from local_preview.label_drafts import LabelDraftService
 from local_preview.novelty import (
     NoveltyError,
     check_claims,
@@ -22,7 +20,6 @@ from local_preview.transcript_lines import fingerprint_lines, numbered_lines
 from multilingual.video_library import VideoLibrary
 from tests.test_eval_generator_api import _request, local_api
 from tests.test_label_drafts import wait_for_job
-from tests.test_local_api_summary_and_retrieval import _make_service
 
 
 REPEATED = [
@@ -91,9 +88,8 @@ def app(tmp_path, monkeypatch):
     library = VideoLibrary(data_dir=library.data_dir, processor=library.processor)
     assert all(record["ingested_at"] for record in library.videos.values())
 
-    service = _make_service(data_dir=tmp_path)
-    service.lock = threading.Lock()
-    service.engine = SimpleNamespace(library=library)
+    service = local_api.LocalRAGService(engine=SimpleNamespace(library=library), data_dir=tmp_path)
+    service.paths = local_api.RuntimePaths.for_data_dir(tmp_path, legacy_dir=tmp_path / "legacy")
     calls = {"classifier": [], "retrieval": []}
     original_retrieve = service.retrieve
 
@@ -152,15 +148,10 @@ def app(tmp_path, monkeypatch):
     service.retrieve = retrieve
     service.generate_key_areas = key_areas
     service._llm_text_response = classify
-    service.label_drafts = LabelDraftService(
-        tmp_path,
-        service.paths.runtime_dir,
-        tmp_path / "evaluation",
-        library.videos.get,
-        lambda **_: pytest.fail("Unexpected label drafter call"),
-        lambda: "2026-03-10T00:00:00Z",
-        service._digest_service().get_digest,
-    )
+    monkeypatch.setenv("YT_RAG_LABEL_WORKSPACE", str(tmp_path))
+    labels = service.label_drafts()
+    labels.drafter = lambda **_: pytest.fail("Unexpected label drafter call")
+    labels.clock = lambda: "2026-03-10T00:00:00Z"
     return service, calls
 
 
@@ -253,7 +244,7 @@ def test_digest_recovers_legacy_ingest_time_from_completed_jobs(app):
 
 def test_digest_ranks_extension_and_counts_downgrade(app):
     service, _ = app
-    store = service._digest_service()
+    store = service.digests()
     original = store.llm
 
     def classify(**request):
@@ -415,10 +406,10 @@ def test_evidence_required_for_every_prior_relation(relation):
 
 def test_partial_classifier_result_does_not_publish(app):
     service, _ = app
-    service._digest_service().llm = lambda **_: {"text": '{"claims":[]}'}
+    service.digests().llm = lambda **_: {"text": '{"claims":[]}'}
     with pytest.raises(NoveltyError, match="did not decide"):
         service.build_digest({"source_ids": [RELEASE]})
-    assert service._digest_service().list_digests() == []
+    assert service.digests().list_digests() == []
 
 
 def _json_request(method, path, body=None, **options):
@@ -491,7 +482,7 @@ def test_digest_routes_feedback_and_owner_labels(app, monkeypatch):
     assert _json_request("GET", path) == (200, {"ok": True, "digest": digest})
     assert _json_request("GET", "/v1/digest/%2e%2e%2fother")[0] == 404
     assert _json_request("GET", "/v1/digests")[1]["digests"][0]["reviewable_count"] == 3
-    directory = service._digest_service().directory
+    directory = service.digests().directory
     assert ((directory / f"{digest_id}.json").stat().st_mode & 0o777) == 0o600
 
     feedback = {
@@ -516,13 +507,13 @@ def test_digest_routes_feedback_and_owner_labels(app, monkeypatch):
     with ThreadPoolExecutor(4) as workers:
         list(
             workers.map(
-                lambda i: service._digest_service().save_feedback(
+                lambda i: service.digests().save_feedback(
                     digest_id, {**feedback, "note": str(i)}
                 ),
                 range(8),
             )
         )
-    feedback_path = service._digest_service().feedback_path
+    feedback_path = service.digests().feedback_path
     assert (feedback_path.stat().st_mode & 0o777) == 0o600
     records = [json.loads(line) for line in feedback_path.read_text().splitlines()]
     assert {row["note"] for row in records} == {
@@ -539,7 +530,7 @@ def test_digest_routes_feedback_and_owner_labels(app, monkeypatch):
         "POST", "/v1/labels/jobs", {"task": "digest_novelty", "digest_id": digest_id}
     )
     assert status == 202
-    completed = wait_for_job(service.label_drafts, data["job"]["job_id"])
+    completed = wait_for_job(service.label_drafts(), data["job"]["job_id"])
     assert completed["status"] == "completed", completed
     draft_path = f"/v1/labels/drafts/{completed['draft_id']}"
     draft = _json_request("GET", draft_path)[1]["draft"]
@@ -585,7 +576,7 @@ def test_digest_routes_feedback_and_owner_labels(app, monkeypatch):
     assert dataset["row_count"] == dataset["review_counts"]["rejected"] == 3
     assert len(calls["classifier"]) == 1
     rows = (
-        service.label_drafts.labels_dir
+        service.label_drafts().labels_dir
         / "digest_novelty"
         / f"{dataset['dataset_id']}.jsonl"
     )

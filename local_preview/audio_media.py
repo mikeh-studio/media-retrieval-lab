@@ -67,16 +67,20 @@ def byte_range(value, size):
     return start, end
 
 
-def serve_media(handler, library, lock, source_id):
-    """Open a registered file under the write lock, then stream its stable descriptor."""
-    with lock:
-        path = registered_media_path(library, source_id)
-        if path is None:
-            return False
-        try:
-            file = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
-        except OSError:
-            return False
+def open_registered_media(library, source_id):
+    """Resolve and open media while the caller holds the library write lock."""
+    path = registered_media_path(library, source_id)
+    if path is None:
+        return None
+    try:
+        file = os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb")
+    except OSError:
+        return None
+    return file, path
+
+
+def serve_media(handler, file, path):
+    """Check, stream and close the open descriptor outside the library lock."""
     with file:
         metadata = os.fstat(file.fileno())
         if not stat.S_ISREG(metadata.st_mode):

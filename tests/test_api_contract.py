@@ -238,7 +238,6 @@ def _adapter(root, patch, transport, route=None):
     service = local_api.LocalRAGService(engine=engine, data_dir=root)
     patch.setattr(service, "paths", local_api.RuntimePaths.for_data_dir(
         root, legacy_dir=root / "legacy"), raising=True)
-    patch.setattr(service, "_local_ocr_data_dir", lambda: root, raising=True)
     patch.setattr(service, "_study_provider_available", lambda provider: False, raising=True)
     patch.setattr(service, "_llm_text_response", _model_reply, raising=True)
     patch.setattr(service, "_summarize_transcript_single_pass", lambda **kw: {

@@ -67,10 +67,11 @@ def test_host_and_factories_use_runtime_paths(tmp_path, monkeypatch):
     assert paths == RuntimePaths.for_data_dir(tmp_path)
     assert paths.legacy_dir == Path(local_api.__file__).resolve().parent / "data"
     assert service.subscription_store().subscriptions_path == paths.runtime_dir / "subscriptions.json"
-    assert service._eval_generator_service().runtime_dir == paths.runtime_dir / "eval_generator"
-    assert service._label_draft_service().draft_dir == paths.runtime_dir / "label_drafts" / "drafts"
+    assert service.evaluation_report_store().directory == paths.evaluation_reports_dir
+    assert service.eval_generator().runtime_dir == paths.runtime_dir / "eval_generator"
+    assert service.label_drafts().draft_dir == paths.runtime_dir / "label_drafts" / "drafts"
     service.engine = SimpleNamespace(library=object())
-    assert service._digest_service().directory == paths.runtime_dir / "digests"
+    assert service.digests().directory == paths.runtime_dir / "digests"
 
 
 def test_label_workspace_override(tmp_path, monkeypatch):
@@ -80,7 +81,7 @@ def test_label_workspace_override(tmp_path, monkeypatch):
     from local_preview.local_api import LocalRAGService
 
     service = LocalRAGService(engine=object(), data_dir=tmp_path)
-    labels = service._label_draft_service()
+    labels = service.label_drafts()
     assert labels.draft_dir == workspace / "runtime" / "label_drafts" / "drafts"
     assert labels.labels_dir == workspace / "evaluation" / "labels"
     assert service.paths.runtime_dir == tmp_path / "runtime"

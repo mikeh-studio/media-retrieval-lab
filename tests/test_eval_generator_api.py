@@ -55,8 +55,8 @@ class FakeGenerator:
             "query_set": {"id": "qs_test", "queries": []},
         }
 
-    @staticmethod
-    def _finalize_response(dataset):
+    def dataset_response(self, dataset_id):
+        dataset = self.get_dataset(dataset_id)
         return {
             "dataset": {
                 "dataset_id": dataset["dataset_id"],
@@ -92,7 +92,7 @@ class FakeService:
     def __init__(self):
         self.generator = FakeGenerator()
 
-    def _eval_generator_service(self):
+    def eval_generator(self):
         return self.generator
 
 
@@ -161,7 +161,7 @@ def test_concurrent_first_requests_share_eval_generator(monkeypatch, tmp_path):
 
     def get_generator():
         start.wait()
-        return service._eval_generator_service()
+        return service.eval_generator()
 
     monkeypatch.setattr(local_api, "EvalGeneratorService", slow_constructor)
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -175,7 +175,7 @@ def test_concurrent_first_requests_share_eval_generator(monkeypatch, tmp_path):
 def test_generator_busy_returns_409(monkeypatch, tmp_path, state):
     service = local_api.LocalRAGService(engine=object(), data_dir=tmp_path)
     monkeypatch.setattr(local_api, "SERVICE", service)
-    generator = service._eval_generator_service()
+    generator = service.eval_generator()
     monkeypatch.setattr(generator, "video_getter", lambda video_id: {"chunks": [{}]})
     monkeypatch.setattr(
         generator, "capabilities", lambda **kw: {"available": True, "authenticated": True}

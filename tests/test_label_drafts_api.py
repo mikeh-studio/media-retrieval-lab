@@ -24,7 +24,7 @@ def request(method, path, body=None):
 def test_label_http_lifecycle(monkeypatch, workflow):
     service, _, _ = workflow
     monkeypatch.setattr(
-        local_api, "SERVICE", SimpleNamespace(_label_draft_service=lambda: service)
+        local_api, "SERVICE", SimpleNamespace(label_drafts=lambda: service)
     )
     status, payload = request("GET", "/v1/labels/tasks")
     assert status == 200 and payload["tasks"][0]["task"] == TASK
@@ -71,7 +71,7 @@ def test_label_http_lifecycle(monkeypatch, workflow):
 def test_label_route_errors(monkeypatch, workflow):
     service, _, _ = workflow
     monkeypatch.setattr(
-        local_api, "SERVICE", SimpleNamespace(_label_draft_service=lambda: service)
+        local_api, "SERVICE", SimpleNamespace(label_drafts=lambda: service)
     )
     status, body = request("GET", "/v1/labels/jobs/missing")
     assert status == 404 and body["error"]["code"] == "JOB_NOT_FOUND"
@@ -91,7 +91,7 @@ def test_label_route_errors(monkeypatch, workflow):
 def test_judge_audit_import_and_all_disagree(monkeypatch, workflow):
     service, cli, _ = workflow
     monkeypatch.setattr(
-        local_api, "SERVICE", SimpleNamespace(_label_draft_service=lambda: service)
+        local_api, "SERVICE", SimpleNamespace(label_drafts=lambda: service)
     )
     gold, _ = load_gold(GOLD, MANIFEST)
     predictions = load_predictions(PREDICTIONS, gold)
@@ -152,7 +152,7 @@ def test_label_post_requires_browser_session(monkeypatch, path):
         pytest.fail("A label route ran without a browser session")
 
     monkeypatch.setattr(
-        local_api, "SERVICE", SimpleNamespace(_label_draft_service=unexpected)
+        local_api, "SERVICE", SimpleNamespace(label_drafts=unexpected)
     )
     client, server = socket.socketpair()
     with client, server:

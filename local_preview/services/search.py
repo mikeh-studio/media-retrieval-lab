@@ -525,6 +525,11 @@ class SearchServiceMixin:
             )
         return video, ft
 
+    @classmethod
+    def chunking_strategies(cls) -> List[str]:
+        """List supported strategies in the order used by validation messages."""
+        return sorted(cls.CHUNKING_STRATEGIES)
+
     def preview_chunking(self, video_id, strategy, params):
         """Re-chunk a video in memory and return chunk preview (no embeddings)."""
         video, ft = self._get_video_with_transcript(video_id)
