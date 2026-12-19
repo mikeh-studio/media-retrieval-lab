@@ -27,6 +27,7 @@ from local_preview.store.history import (
     require_imported,
     resolve_import_source,
     upsert_feedback,
+    validate_record,
 )
 from multilingual.source_model import timestamp_url
 
@@ -219,7 +220,7 @@ class FeedbackServiceMixin:
                 query, language=query_language
             )
 
-        return {
+        record = {
             "id": str(row.get("id") or f"fb_{uuid.uuid4().hex[:12]}"),
             "key": key,
             "chunk_key": chunk_key,
@@ -249,6 +250,8 @@ class FeedbackServiceMixin:
             "created_at": created_at,
             "updated_at": updated_at,
         }
+        validate_record(record)
+        return record
 
     @staticmethod
     def _parse_iso_datetime(value: str) -> Optional[datetime]:

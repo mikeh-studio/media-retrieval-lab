@@ -25,7 +25,7 @@ class InspectionUnavailable(StoreError):
 
 
 class _StoreChanged(InspectionUnavailable):
-    """The database or WAL changed during a lock-free inspection."""
+    """The database or WAL changed during inspection."""
 
 
 class MigrationError(StoreError):
@@ -62,6 +62,17 @@ def _load_migrations(directory: Path | None) -> list[_Migration]:
 
 def _user_version(conn: sqlite3.Connection) -> int:
     return conn.execute("PRAGMA user_version").fetchone()[0]
+
+
+def _inspect_imports(conn: sqlite3.Connection, version: int) -> tuple[list[str], list[str]]:
+    """Read the ledger and check for untracked history in the same snapshot."""
+    domains = [row[0] for row in conn.execute("SELECT domain FROM imports ORDER BY domain")]
+    untracked = []
+    if version >= 3:
+        for domain in ("search_feedback", "ask_history"):
+            if domain not in domains and conn.execute(f"SELECT 1 FROM {domain} LIMIT 1").fetchone():
+                untracked.append(domain)
+    return domains, untracked
 
 
 def _schema(conn: sqlite3.Connection, migrations: list[_Migration]) -> tuple[int, str]:
@@ -333,7 +344,11 @@ class Database:
 
     @contextmanager
     def _inspection(self) -> Iterator[sqlite3.Connection]:
-        """Inspect without creating sidecars or updating a live WAL's reader marks."""
+        """Inspect using SQLite's normal locking for a live WAL.
+
+        A read-only open may create or update shared memory (-shm).
+        Without a WAL, immutable mode avoids creating sidecars.
+        """
         path = self.path.resolve()
         wal = Path(f"{path}-wal")
         shm = Path(f"{path}-shm")
@@ -356,27 +371,19 @@ class Database:
                 # WAL alone. Give the sidecars time to settle before rechecking.
                 time.sleep(0.005)
                 raise StoreError("SQLite WAL needs recovery before schema inspection")
-            # Opening an empty WAL with a private index can remove it on close.
-            if wal_state is None or wal_state[1] == 0:
-                with self._connect(path, options="mode=ro&immutable=1") as conn:
-                    yield conn
-                return
-
-            # Even mode=ro normally writes to -shm. Use a private WAL index.
-            uri = f"{path.as_uri()}?mode=ro&vfs=unix-none"
-            try:
-                connection = sqlite3.connect(uri, uri=True, isolation_level=None)
-            except sqlite3.OperationalError as exc:
-                if "no such vfs" in str(exc).lower():
-                    raise InspectionUnavailable(f"Cannot inspect live WAL ({exc})") from exc
-                raise
-            with closing(connection) as conn:
-                conn.execute("PRAGMA locking_mode = EXCLUSIVE")
-                conn.execute("PRAGMA query_only = ON")
+            options = "mode=ro" if wal_state is not None else "mode=ro&immutable=1"
+            with self._connect(path, options=options) as conn:
                 yield conn
+        except sqlite3.OperationalError as exc:
+            code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+            if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or (
+                not code and ("locked" in str(exc).lower() or "busy" in str(exc).lower())
+            ):
+                raise _StoreChanged("Store busy; retry doctor") from exc
+            raise
         finally:
-            # Neither branch holds locks. Discard even an apparent schema
-            # error when a concurrent write invalidated the snapshot.
+            # A writer can start or close between the sidecar check and
+            # opening the snapshot. Retry even an apparent schema error.
             if before != snapshot():
                 raise _StoreChanged("Store busy; retry doctor")
 
@@ -385,7 +392,7 @@ class Database:
         migrations = _load_migrations(self._migrations_dir)
         exists = self.path.exists()
         version, state = 0, "missing"
-        domains = set()
+        domains, untracked = [], []
         if exists:
             attempts = 5
             for attempt in range(attempts):
@@ -393,9 +400,9 @@ class Database:
                     with self._inspection() as conn:
                         conn.execute("BEGIN")
                         version, state = _schema(conn, migrations)
-                        domains = set()
+                        domains, untracked = [], []
                         if include_imports and version and state in {"behind", "current"}:
-                            domains = {row[0] for row in conn.execute("SELECT domain FROM imports")}
+                            domains, untracked = _inspect_imports(conn, version)
                     break
                 except _StoreChanged:
                     if attempt == attempts - 1:
@@ -403,7 +410,8 @@ class Database:
                     time.sleep(0.005)
         report = {"exists": exists, "version": version, "latest": len(migrations), "state": state}
         if include_imports:
-            report["imports"] = sorted(domains)
+            report["imports"] = domains
+            report["untracked"] = untracked
         return report
 
     def backup(self, dest_path: Path | str) -> None:

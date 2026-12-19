@@ -4,6 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.client import HTTPConnection
 import json
+import multiprocessing
 import os
 from pathlib import Path
 from queue import Queue
@@ -247,7 +248,7 @@ def test_doctor_pending_imports_are_read_only(doctor, tmp_path, monkeypatch, sta
 
     def snapshot():
         return {p: (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
-                for p in runtime.rglob("*")}
+                for p in runtime.rglob("*") if p.name != "mrl.sqlite3-shm"}
 
     def check():
         before = snapshot()
@@ -714,24 +715,78 @@ def test_doctor_during_commits(tmp_path, monkeypatch, empty_wal):
     assert 1 < calls <= 5
 
 
-def test_doctor_warns_when_unix_none_unavailable(tmp_path, monkeypatch):
+@pytest.mark.parametrize("wal", ["absent", "empty", "live"])
+def test_doctor_read_only_open_modes(tmp_path, monkeypatch, wal):
+    db = Database(tmp_path / "store.sqlite3")
+    db.migrate()
+    with closing(sqlite3.connect(db.path, isolation_level=None)) as writer:
+        writer.execute("CREATE TABLE activity (id INTEGER PRIMARY KEY)")
+        if wal == "absent":
+            writer.close()
+        elif wal == "empty":
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        connect = Mock(wraps=sqlite3.connect)
+        monkeypatch.setattr(sqlite3, "connect", connect)
+        assert db.schema_status()["state"] == "current"
+        options = "mode=ro&immutable=1" if wal == "absent" else "mode=ro"
+        assert connect.call_args.args[0] == f"{db.path.resolve().as_uri()}?{options}"
+        if wal == "absent":
+            assert list(tmp_path.iterdir()) == [db.path]
+
+
+def _cycle_writer(path, ready, start):
+    for i in range(150):
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute("INSERT INTO activity DEFAULT VALUES")
+            conn.commit()
+            if i == 0:
+                ready.set()
+                assert start.wait(timeout=10)
+
+
+def test_doctor_during_last_writer_close(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
     db = Database(tmp_path / "data/runtime/mrl.sqlite3")
-    db.migrate()
-    connect = sqlite3.connect
+    with db.transaction() as conn:
+        conn.execute("CREATE TABLE activity (id INTEGER PRIMARY KEY)")
+    ctx = multiprocessing.get_context("spawn")
+    ready, start = ctx.Event(), ctx.Event()
+    writer = ctx.Process(target=_cycle_writer, args=(db.path, ready, start))
+    reports = []
+    writer.start()
+    try:
+        assert ready.wait(timeout=10)
+        start.set()
+        for _ in range(40):
+            cli._check_store(lambda *row: reports.append(row))
+    finally:
+        writer.join(timeout=15)
+        if writer.is_alive():
+            writer.terminate()
+            writer.join()
+    assert writer.exitcode == 0
+    with closing(sqlite3.connect(db.path)) as reader:
+        assert reader.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert reader.execute("SELECT count(*) FROM activity").fetchone() == (150,)
+    assert len(reports) == 40
+    assert not [detail for _, status, detail in reports if status == "error"]
 
-    def unavailable(database, **kwargs):
-        if "vfs=unix-none" in database:
-            raise sqlite3.OperationalError("no such vfs: unix-none")
-        return connect(database, **kwargs)
 
-    with closing(connect(db.path, isolation_level=None)) as writer:
-        writer.execute("CREATE TABLE activity (id INTEGER PRIMARY KEY)")
-        monkeypatch.setattr(sqlite3, "connect", unavailable)
-        reports = []
+@pytest.mark.parametrize("code", [sqlite3.SQLITE_BUSY_SNAPSHOT, sqlite3.SQLITE_LOCKED])
+def test_doctor_retries_sqlite_contention(tmp_path, monkeypatch, code):
+    from local_preview.store import database
+
+    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
+    Database(tmp_path / "data/runtime/mrl.sqlite3").migrate()
+    error = sqlite3.OperationalError("database is locked")
+    error.sqlite_errorcode = code
+    schema = Mock(side_effect=[error, (3, "current"), *([error] * 5)])
+    monkeypatch.setattr(database, "_schema", schema)
+    reports = []
+    for _ in range(2):
         cli._check_store(lambda *row: reports.append(row))
-    (_, status, detail), = reports
-    assert status == "warn" and "unix-none" in detail
+    assert [status for _, status, _ in reports] == ["ok", "warn"]
+    assert schema.call_count == 7
 
 
 @pytest.mark.parametrize("race", ["disappearing_sidecar", "starting_writer"])

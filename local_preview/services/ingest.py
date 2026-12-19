@@ -229,9 +229,16 @@ class IngestServiceMixin:
                     """, (video_id, now_iso()))
             # Hold the router lock through the save so an in-flight router
             # build cannot write the deleted source's excerpts back.
-            with self.video_router_lock:
-                self.engine.library.remove_video(video_id)
-                self.engine.library.save()
+            saved = False
+            try:
+                with self.video_router_lock:
+                    self.engine.library.remove_video(video_id)
+                    self.engine.library.save()
+                    saved = True
+            finally:
+                if saved:
+                    self._mark_video_router_stale()
+                    self.title_cache.pop(video_id, None)
             # Keep a previous confirmation if a second deletion of the same
             # ID fails. Re-ingesting a video cannot restore its old questions.
             with self.store.transaction() as conn:
@@ -239,7 +246,6 @@ class IngestServiceMixin:
                     "UPDATE deleted_sources SET confirmed_at = ? WHERE video_id = ?",
                     (now_iso(), video_id),
                 )
-            self._mark_video_router_stale()
             self._delete_ask_history(video_id)
 
     def append_ingest_log(

@@ -251,6 +251,12 @@ def _check_store(add):
             add("store", "error", "migration checksum or version history mismatch")
             return
 
+        if report["untracked"]:
+            names = ", ".join(report["untracked"])
+            add("store", "error", f"{names}: SQLite holds rows without an import record. "
+                "Preserve the JSON and back up the database before investigating.")
+            return
+
         detail = {
             "missing": "not created yet",
             "current": f"schema v{report['version']}",

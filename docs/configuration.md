@@ -76,7 +76,9 @@ Ask history is pending, video-scoped requests to `/v1/ask` and `/v1/answer`
 return 503 before retrieval or generation. Search still runs without
 feedback adjustments when feedback is unavailable.
 The other domain works independently. The server logs the count of invalid
-rows it skips. If every row is invalid, the import stays pending.
+rows it skips, including records that cannot be encoded as UTF-8 JSON.
+If every row is invalid, the import stays pending. New feedback and Ask
+records that fail UTF-8 validation return HTTP 400 (`INVALID_INPUT`).
 
 Run `mrl doctor --offline` to check for pending imports. The read-only
 `store` check warns when a source file exists without an import record,
@@ -87,17 +89,23 @@ present or complete an empty import if neither file exists. If backup
 creation failed, check that `data/runtime/backups/` is a writable directory.
 The importer tries up to five names if a backup directory already exists.
 
-Doctor retries a changing SQLite snapshot up to five times in total.
-If the store stays busy, run doctor again when writes slow down. A busy
-store or an unavailable SQLite `unix-none` driver for reading a live WAL
-produces a warning. A persistent schema mismatch remains an error.
+Doctor opens a database without a WAL in immutable mode. With a WAL,
+it uses SQLite's normal read-only locking, which may create or update
+shared memory (`-shm`). A WAL that remains without `-shm` needs recovery.
+Doctor makes up to five attempts if the store is busy, locked or changing,
+then warns. Run it again when writes slow down. A persistent schema
+mismatch is an error. Doctor also reports an error if a domain has rows
+without an import record, even when the JSON source is absent. Preserve
+the JSON and back up the database before investigating.
 
 Video deletion still works while Ask history is unavailable. After the
-library save succeeds, the server confirms the deletion in SQLite. Import
-discards the old questions even if the same video ID has since been
-re-ingested. For an unconfirmed deletion, recovery keeps the questions
-only if the saved library still contains the video. Deleting a video
-leaves its search feedback intact.
+library save succeeds, the server invalidates the video router before
+confirming the deletion in SQLite. If cleanup fails, loading Ask history
+discards the old questions for a confirmed deletion, even after re-ingest.
+Saving a new question for that ID first clears the old history and deletion
+mark in the same transaction as the new entry. For an unconfirmed deletion,
+recovery on load keeps the questions only if the saved library still contains
+the video. Deleting a video leaves its search feedback intact.
 
 Run these commands from the server checkout while using its Python environment.
 
@@ -110,8 +118,7 @@ Both commands use the server's data root, require an existing database
 and refuse to overwrite files. Export writes private JSON files from one
 snapshot. It skips domains awaiting import and reports that JSON is still
 their source. If SQLite contains rows for a domain without an import
-record, both import and export refuse to proceed. Preserve the JSON and
-back up the database before investigating. Backup includes committed
+record, both import and export refuse to proceed. Backup includes committed
 SQLite changes even while the server is running.
 
 If a video deletion is pending, export still writes imported feedback but

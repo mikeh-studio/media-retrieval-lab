@@ -41,6 +41,7 @@ from local_preview.store.history import (
     read_ask_history,
     require_imported,
     resolve_import_source,
+    validate_record,
 )
 from multilingual.source_model import canonical_url, normalize_source, timestamp_url
 
@@ -112,6 +113,7 @@ class AskServiceMixin:
         "ask_history",
         "ask_history_lock",
         "engine",
+        "library_write_lock",
         "paths",
         "store",
     )
@@ -285,7 +287,7 @@ class AskServiceMixin:
             if hasattr(self.engine.library, "get_video_chunking_metadata")
             else {"version": "unknown"}
         )
-        return {
+        record = {
             "id": str(row.get("id") or f"ask_{uuid.uuid4()}").strip(),
             "video_id": scoped_video_id,
             "video_title": title,
@@ -330,6 +332,8 @@ class AskServiceMixin:
                 or self._ask_history_source_fingerprint(sources)
             ).strip(),
         }
+        validate_record(record)
+        return record
 
     def _normalize_ask_history_file(self, raw) -> dict:
         if not isinstance(raw, dict):
@@ -382,12 +386,23 @@ class AskServiceMixin:
         if not record:
             raise ValueError("video_id and question are required")
         video_id = record["video_id"]
-        with self.ask_history_lock:
+        # Do not consume a mark while delete_video is still saving the library.
+        with self.library_write_lock, self.ask_history_lock:
+            with self.store.transaction() as conn:
+                pending = conn.execute(
+                    "SELECT 1 FROM deleted_sources WHERE video_id = ?", (video_id,)
+                ).fetchone()
+                if pending:
+                    require_imported(conn, "ask_history")
+                    conn.execute("DELETE FROM ask_history WHERE video_id = ?", (video_id,))
+                    conn.execute("DELETE FROM deleted_sources WHERE video_id = ?", (video_id,))
+                insert_history(conn, video_id, [record], ASK_HISTORY_LIMIT_PER_VIDEO)
+            if pending:
+                # Reinsert the video at its new position for cross-video ties.
+                self.ask_history.pop(video_id, None)
             rows = list(self.ask_history.get(video_id, []))
             rows.insert(0, record)
             rows.sort(key=lambda row: row.get("created_at", ""), reverse=True)
-            with self.store.transaction() as conn:
-                insert_history(conn, video_id, [record], ASK_HISTORY_LIMIT_PER_VIDEO)
             self.ask_history[video_id] = rows[:ASK_HISTORY_LIMIT_PER_VIDEO]
         return deepcopy(record)
 

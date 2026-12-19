@@ -817,3 +817,106 @@ def test_scoped_ask_checks_ledger_before_generation(tmp_path, monkeypatch):
     service.retrieve.assert_not_called()
     (status, body), = replies
     assert status == 503 and body["error"]["code"] == "STORE_IMPORT_PENDING"
+
+
+def test_reingested_history_survives_failed_delete(tmp_path):
+    library = SimpleNamespace(videos={"v": {}}, save=Mock())
+    library.remove_video = library.videos.pop
+    service = host(tmp_path, library)
+    old = service.save_ask_history({"video_id": "v", "question": "old"})
+    with service.store.transaction() as conn:
+        conn.execute("""
+            CREATE TRIGGER fail_delete BEFORE DELETE ON ask_history
+            BEGIN SELECT RAISE(ABORT, 'delete failed'); END
+        """)
+    with pytest.raises(sqlite3.IntegrityError, match="delete failed"):
+        service.delete_video("v")
+    with service.store.transaction() as conn:
+        assert conn.execute("SELECT confirmed_at FROM deleted_sources").fetchone()[0]
+        conn.execute("DROP TRIGGER fail_delete")
+        conn.execute("""
+            CREATE TRIGGER fail_insert BEFORE INSERT ON ask_history
+            BEGIN SELECT RAISE(ABORT, 'insert failed'); END
+        """)
+    library.videos["v"] = {"title": "re-ingested"}
+    library.save()
+    with pytest.raises(sqlite3.IntegrityError, match="insert failed"):
+        service.save_ask_history({"video_id": "v", "question": "failed"})
+    assert service.list_ask_history() == [old]
+    with service.store.transaction() as conn:
+        assert conn.execute("SELECT confirmed_at FROM deleted_sources").fetchone()[0]
+        assert json.loads(conn.execute("SELECT record FROM ask_history").fetchone()[0]) == old
+        conn.execute("DROP TRIGGER fail_insert")
+    new = service.save_ask_history({"video_id": "v", "question": "new"})
+    assert host(tmp_path, library).list_ask_history() == [new]
+    assert service.list_ask_history() == [new]
+    with service.store.read() as conn:
+        assert not conn.execute("SELECT 1 FROM deleted_sources").fetchone()
+
+
+@pytest.mark.parametrize("domain", ["search_feedback", "ask_history"])
+def test_api_rejects_lone_surrogate(tmp_path, monkeypatch, domain):
+    from local_preview import local_api
+
+    service = host(tmp_path)
+    monkeypatch.setattr(local_api, "SERVICE", service)
+    if domain == "ask_history":
+        path = "/v1/ask"
+        payload = {"video_id": "v", "question": "\ud800", "agentic": False}
+        service.retrieve = Mock(return_value={"retrieval_mode": "dense", "details": {}, "results": []})
+        service.ask_with_sources = Mock(return_value={
+            "provider": "openai", "model": "test", "status": "answered", "confidence": "low",
+            "answer": "a", "citations": [], "warnings": [], "retrieved_chunks": [], "sources": [],
+        })
+    else:
+        path = "/v1/feedback/search-review"
+        payload = dict(REVIEW, video_title="\ud800")
+    replies = []
+    local_api.Handler.do_POST(SimpleNamespace(
+        path=path, _read_json_body=lambda: payload,
+        _json=lambda body, status=200: replies.append((status, body)),
+    ))
+    (status, body), = replies
+    assert status == 400 and body["error"]["code"] == "INVALID_INPUT"
+    json.dumps(body, ensure_ascii=False).encode("utf-8")
+    assert not service.feedback and not service.ask_history
+    with service.store.read() as conn:
+        assert not conn.execute(f"SELECT 1 FROM {domain}").fetchone()
+
+
+@pytest.mark.parametrize("domain", ["search_feedback", "ask_history"])
+def test_import_skips_lone_surrogate(tmp_path, caplog, domain):
+    service = host(tmp_path)
+    service.paths.runtime_dir.mkdir()
+    if domain == "ask_history":
+        service.paths.ask_history_file.write_text(json.dumps({
+            "v": [{"question": "\ud800"}, {"question": "日本語"}],
+        }))
+        assert [r["question"] for r in service.list_ask_history()] == ["日本語"]
+    else:
+        service.paths.feedback_file.write_text(json.dumps([
+            dict(REVIEW, video_title="\ud800"), dict(REVIEW, chunk_index=1),
+        ]))
+        assert [r["chunk_index"] for r in service.list_search_feedback()] == [1]
+    assert f"{domain}: skipped 1 invalid" in caplog.text
+
+
+@pytest.mark.parametrize("domain", ["search_feedback", "ask_history"])
+@pytest.mark.parametrize("source", [False, True])
+def test_doctor_reports_untracked_rows(tmp_path, monkeypatch, domain, source):
+    from local_preview import cli
+
+    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
+    service = host(tmp_path / "data")
+    service.save_search_feedback(REVIEW)
+    service.save_ask_history({"video_id": "v", "question": "q"})
+    with service.store.transaction() as conn:
+        conn.execute("DELETE FROM imports WHERE domain = ?", (domain,))
+    if source:
+        (service.paths.runtime_dir / f"{domain}.json").write_text("{}")
+    reports = []
+    cli._check_store(lambda *row: reports.append(row))
+    (_, status, detail), = reports
+    assert status == "error", detail
+    assert domain in detail and "rows without an import" in detail
+    assert "back up" in detail.lower()

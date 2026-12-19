@@ -52,6 +52,14 @@ def require_empty_domain(conn: sqlite3.Connection, domain: str) -> None:
         raise StoreError(f"{domain} has SQLite rows without an import ledger entry")
 
 
+def validate_record(record: dict) -> None:
+    """Require the same UTF-8 JSON representation used by HTTP and export."""
+    try:
+        json.dumps(record, ensure_ascii=False).encode("utf-8")
+    except (TypeError, UnicodeEncodeError) as exc:
+        raise ValueError("Record must be encodable as UTF-8 JSON") from exc
+
+
 def check_skipped_rows(domain: str, skipped: int, normalized: dict) -> None:
     """Distinguish an empty source from a failed normalization."""
     if skipped:
