@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import logging
 import math
 import uuid
 from datetime import datetime, timezone
@@ -31,6 +33,8 @@ from local_preview.store.history import (
     validate_record,
 )
 from multilingual.source_model import timestamp_url
+
+logger = logging.getLogger(__name__)
 
 
 REVIEW_LABELS = {"relevant", "not_relevant"}
@@ -360,7 +364,13 @@ class FeedbackServiceMixin:
         if not rows:
             return {"results": [], "adjusted_count": 0}
         if tuning_enabled:
-            self._ensure_feedback_loaded()
+            try:
+                self._ensure_feedback_loaded()
+            except Exception:
+                # Search must not fail because feedback storage is busy or
+                # broken. Return unadjusted results; the load retries later.
+                logger.warning("Feedback unavailable; returning unadjusted results", exc_info=True)
+                tuning_enabled = False
 
         query_language = self._infer_query_language(query)
         query_tokens = self._tokenize_for_lexical(query, language=query_language)
@@ -547,21 +557,23 @@ class FeedbackServiceMixin:
         if not scoped_video and not scoped_label:
             raise ValueError("at least one filter is required: video_id or label")
 
+        def matches(row: dict) -> bool:
+            return (not scoped_video or str(row.get("video_id") or "") == scoped_video) and (
+                not scoped_label or str(row.get("label") or "").lower() == scoped_label
+            )
+
         with self.feedback_lock:
-            keys = [
-                key
-                for key, row in self.feedback.items()
-                if (not scoped_video or str(row.get("video_id") or "") == scoped_video)
-                and (
-                    not scoped_label
-                    or str(row.get("label") or "").lower() == scoped_label
-                )
-            ]
-            if not keys:
-                return 0
+            # Match against committed rows, not this process's cache, so a
+            # stale cache can never delete a review that has since changed.
             with self.store.transaction() as conn:
                 require_imported(conn, "search_feedback")
+                keys = [
+                    key for key, record in conn.execute("SELECT key, record FROM search_feedback")
+                    if matches(json.loads(record))
+                ]
                 conn.executemany("DELETE FROM search_feedback WHERE key = ?", [(k,) for k in keys])
+            if not keys:
+                return 0
             for key in keys:
                 self.feedback.pop(key, None)
             self._rebuild_feedback_index()

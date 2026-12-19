@@ -414,6 +414,20 @@ class Database:
             report["untracked"] = untracked
         return report
 
+    def make_private(self) -> None:
+        """Restrict an existing database and its sidecars to the owner.
+
+        New databases are created 0600, but one created elsewhere may not be.
+        SQLite creates new sidecars with the database file's mode.
+        """
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            path = Path(f"{self.path}{suffix}")
+            try:
+                if path.stat().st_mode & 0o077:
+                    os.chmod(path, 0o600)
+            except FileNotFoundError:
+                continue
+
     def backup(self, dest_path: Path | str) -> None:
         """Copy the existing database as-is without overwriting a previous backup."""
         dest = Path(dest_path)

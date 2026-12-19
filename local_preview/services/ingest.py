@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import re
 import time
 import uuid
@@ -104,16 +103,14 @@ def fetch_video_title(video_id: str) -> Optional[str]:
 
 
 def _remove_and_save_video(library, video_id: str) -> None:
-    """Reload the saved manifest and index on failure, preserving the original error."""
-    try:
-        library.remove_video(video_id)
-        library.save()
-    except Exception:
-        try:
-            library.load()
-        except Exception:
-            logging.exception("Failed to reload library after deleting %s", video_id)
-        raise
+    """Remove and save. Do not reload on failure.
+
+    A reload skips any record it cannot read, and a later save would then
+    drop those unrelated videos for good. A failed save leaves the in-memory
+    library ahead of disk, as before; a restart reads the saved manifest.
+    """
+    library.remove_video(video_id)
+    library.save()
 
 
 class IngestServiceMixin:

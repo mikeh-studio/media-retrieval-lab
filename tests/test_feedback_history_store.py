@@ -5,6 +5,7 @@ from contextlib import closing, contextmanager
 from copy import deepcopy
 import json
 import multiprocessing
+import os
 from pathlib import Path
 import sqlite3
 import stat
@@ -341,6 +342,17 @@ def test_feedback_persistence_rerank_and_lazy_snapshot(tmp_path, monkeypatch):
     assert "token_version" not in first
     tuned = search(service)
     assert tuned[0]["chunk_index"] == 0 and tuned[0]["feedback_signal"]["applied"]
+    busy = host(tmp_path)
+    monkeypatch.setattr(
+        busy.store, "read", Mock(side_effect=sqlite3.OperationalError("database is locked"))
+    )
+    plain = search(busy)
+    assert [r["chunk_index"] for r in plain] == [
+        r["chunk_index"] for r in search(service, tuning=False)
+    ]
+    assert not busy._feedback_loaded
+    monkeypatch.delattr(busy.store, "read")
+    assert search(busy) == tuned
     restarted = host(tmp_path)
     assert search(restarted) == tuned
     assert not restarted._ask_history_loaded
@@ -900,3 +912,24 @@ def test_api_rejects_nonfinite_ask(tmp_path, monkeypatch, bad):
     assert status == 400 and body["error"]["code"] == "INVALID_INPUT"
     assert not service.list_ask_history()
     assert not host(tmp_path).list_ask_history()
+
+
+def test_feedback_delete_filters_committed_rows(tmp_path):
+    first = host(tmp_path)
+    first.save_search_feedback(REVIEW)
+    stale = host(tmp_path)
+    assert [r["label"] for r in stale.list_search_feedback()] == ["relevant"]
+    first.save_search_feedback(dict(REVIEW, label="not_relevant"))
+    assert stale.delete_search_feedback(video_id="v", label="relevant") == 0
+    assert [r["label"] for r in host(tmp_path).list_search_feedback()] == ["not_relevant"]
+
+
+def test_import_makes_existing_database_private(tmp_path):
+    service = host(tmp_path)
+    service.store.migrate()
+    os.chmod(service.store.path, 0o644)
+    assert service.list_search_feedback() == []
+    for suffix in ("", "-wal", "-shm"):
+        path = Path(f"{service.store.path}{suffix}")
+        if path.exists():
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600, path

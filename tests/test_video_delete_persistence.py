@@ -79,9 +79,10 @@ def test_failed_library_save_loses_history_and_allows_retry(tmp_path, service, m
     monkeypatch.setattr(library, "save", Mock(side_effect=OSError("disk full")))
     with pytest.raises(OSError, match="disk full"):
         service.delete_video(VIDEO_ID)
-    for app in (service, open_service(tmp_path)):
-        assert app.list_ask_history() == []
-        assert app.engine.library.videos[VIDEO_ID]["title"] == "Sailing"
+    assert service.list_ask_history() == []
+    reopened = open_service(tmp_path)
+    assert reopened.list_ask_history() == []
+    assert reopened.engine.library.videos[VIDEO_ID]["title"] == "Sailing"
     restarted = open_service(tmp_path)
     restarted.delete_video(VIDEO_ID)
     assert VIDEO_ID not in open_service(tmp_path).engine.library.videos
@@ -96,6 +97,15 @@ def test_reingest_only_keeps_new_questions(tmp_path, service):
     new = service.save_ask_history({"video_id": VIDEO_ID, "question": "new"})
     assert service.list_ask_history() == [new]
     assert open_service(tmp_path).list_ask_history() == [new]
+
+
+def test_failed_save_never_reloads_the_library(service, monkeypatch):
+    library = service.engine.library
+    monkeypatch.setattr(library, "save", Mock(side_effect=OSError("disk full")))
+    monkeypatch.setattr(library, "load", Mock(side_effect=AssertionError("reloaded")))
+    with pytest.raises(OSError, match="disk full"):
+        service.delete_video(VIDEO_ID)
+    library.load.assert_not_called()
 
 
 def test_delete_saves_while_holding_the_router_lock(service):

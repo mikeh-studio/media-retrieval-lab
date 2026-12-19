@@ -349,7 +349,12 @@ def _doctor(offline, as_json):
 
 
 def _store(action: str, out: Path) -> int:
-    store = Database(RuntimePaths.for_data_dir(ROOT_DIR / "data").database_file)
+    paths = RuntimePaths.for_data_dir(ROOT_DIR / "data", legacy_dir=ROOT_DIR / "local_preview" / "data")
+    store = Database(paths.database_file)
+    sources = {
+        "search_feedback": (paths.feedback_file, paths.legacy_feedback_file),
+        "ask_history": (paths.ask_history_file, paths.legacy_ask_history_file),
+    }
     try:
         if not store.path.is_file():
             raise FileNotFoundError(f"Database missing: {store.path}")
@@ -359,7 +364,11 @@ def _store(action: str, out: Path) -> int:
         else:
             for domain, path in export_json(store, out).items():
                 if path is None:
-                    print(f"Skipped {domain}. JSON in runtime is still the source for {domain}.")
+                    source = resolve_import_source(*sources[domain])
+                    if source is None:
+                        print(f"Skipped {domain}: not imported yet and no JSON source exists.")
+                    else:
+                        print(f"Skipped {domain}: not imported yet. {source} is still its source.")
                 else:
                     print(f"Exported {path}")
     except (OSError, sqlite3.Error, StoreError, ValueError) as exc:

@@ -634,8 +634,13 @@ def test_store_commands_use_server_root_without_loading_engine(tmp_path, monkeyp
     db = Database(tmp_path / "data" / "runtime" / "mrl.sqlite3")
     with db.transaction() as conn:
         conn.execute("INSERT INTO imports VALUES ('search_feedback', 'today', NULL, '[]', 0)")
+    legacy = tmp_path / "local_preview" / "data"
     assert cli.main(["store", "export", "--out", "out"]) == 0
-    assert "Skipped ask_history. JSON in runtime" in capsys.readouterr().out
+    assert "Skipped ask_history: not imported yet and no JSON source exists." in capsys.readouterr().out
+    legacy.mkdir(parents=True)
+    (legacy / "ask_history.json").write_text("{}")
+    assert cli.main(["store", "export", "--out", "out2"]) == 0
+    assert f"{legacy / 'ask_history.json'} is still its source." in capsys.readouterr().out
     assert not Path("out/ask_history.json").exists()
     assert Path("out/search_feedback.json").read_text() == "{}"
     Path("out/search_feedback.json").write_text("preserve me")

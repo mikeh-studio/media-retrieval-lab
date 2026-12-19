@@ -150,6 +150,12 @@ def import_json_once(
                 )
                 return f"{domain}: import pending. Please repair {backups_dir}, then restart."
 
+        try:
+            store.make_private()
+        except OSError:
+            logger.exception("Cannot restrict permissions on %s.", store.path)
+            return f"{domain}: import pending. Please make {store.path} private (chmod 600), then restart."
+
         with store.transaction() as conn:
             # Another process may have finished while we prepared the input.
             if imported(conn, domain):
