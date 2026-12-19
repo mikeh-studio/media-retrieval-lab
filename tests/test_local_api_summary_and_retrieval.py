@@ -185,16 +185,10 @@ def test_ask_history_reads_legacy_file_only_when_runtime_file_is_missing():
     assert service.ask_history["vidStudy001"][0]["question"] == "current"
 
 
-def test_ingest_jobs_use_only_the_jobs_lock(tmp_path):
+def test_ingest_job_operations_never_take_host_or_library_locks(tmp_path):
     service = LocalRAGService(engine=object(), data_dir=tmp_path)
-    assert service.jobs_lock is not service.lock
-    # The host must hand its own locks to the stores, as the README lock table says.
-    assert service.ingest_job_store._lock is service.jobs_lock
-    assert service.ocr_job_store._lock is service.ocr_lock
-    assert service.eval_job_store._lock not in {service.lock, service.jobs_lock, service.ocr_lock}
-    service.jobs_lock = MagicMock()
-    service.ingest_job_store = InMemoryJobStore(lock=service.jobs_lock)
-    service.lock = None
+    service.lock = MagicMock()
+    service.library_write_lock = MagicMock()
     job = local_api.IngestJob(
         job_id="job1", video_id="vid1", url="", language="en", mode="single",
         status="running", attempts=1, error_code=None, error_message=None,
@@ -205,7 +199,8 @@ def test_ingest_jobs_use_only_the_jobs_lock(tmp_path):
     saved = service.get_job(job.job_id)
     assert saved.status == "completed"
     assert service.list_jobs() == [saved]
-    assert service.jobs_lock.__enter__.call_count == 4
+    assert not service.lock.mock_calls
+    assert not service.library_write_lock.mock_calls
 
 
 def test_list_videos_tolerates_videos_added_during_listing():

@@ -55,13 +55,21 @@ Read runtime, cache, and legacy locations from `self.paths`, the immutable
 `RuntimePaths` instance built by the host. Add new locations as properties in
 `../runtime_paths.py`.
 
-The host creates three in-memory `JobStore` instances. Ingest (including audio)
-and OCR use `ingest_job_store` and `ocr_job_store`. The lazy eval generator receives
-`eval_job_store`. Treat job snapshots as read-only and fetch again after updates.
+Ingest (including audio), OCR and eval generator jobs live in `self.store`.
+Treat snapshots as read-only and fetch again after updates. Each process holds
+a UUID lock file in `runtime/job-owners/` from its first write until exit.
+A job-list request creates or migrates the database if needed. Each job store
+checks for dead owners on first use. A GET may run a short recovery write
+transaction at most once every 30 seconds per store. If a final result still
+cannot be written after two attempts, the process retries it on the next
+SQLite job store operation. Eval claims are shared across processes. At claim time the
+store also checks the owner of an active foreign claim inside the transaction.
+Recovery marks queued or running jobs of dead owners as failed with
+`JOB_INTERRUPTED` and clears their claims. The subscription poller returns
+interrupted podcast releases to pending and retries them on the next poll.
 
 The operational store is `self.store` (`local_preview/store`). Add a new numbered
-migration for each schema change and never edit an applied migration. Take
-`library_write_lock` first, then narrower locks, then a short store transaction.
+migration for each schema change and never edit an applied migration.
 Never acquire an in-process lock while a SQLite transaction is open.
 Let `sqlite3` errors propagate out of the store transaction instead of catching
 them and continuing. If SQLite rolls back after `OR ROLLBACK`, `RAISE(ROLLBACK)`,
@@ -71,18 +79,15 @@ in autocommit mode before `transaction()` raises `StoreError`.
 ### Locks
 
 The host creates its locks in `LocalRAGService.__init__`. When two are held together, take
-them in this order: `library_write_lock` first, then the narrower lock. Never acquire
-`library_write_lock` while holding another lock.
+them in this order: `library_write_lock` first, then the narrower lock. Keep store
+transactions short and innermost. Job callbacks must never touch the store.
 
 | Lock | Guards | Taken inside `library_write_lock`? |
 | --- | --- | --- |
 | `library_write_lock` (reentrant) | library mutations, persistence, transcript saves, media lookup and open | outermost |
-| `jobs_lock` | ingest job store | yes (audio completion) |
 | `video_router_lock` | router build and invalidation | yes |
 | `ask_history_lock` | Ask history reads and writes | yes |
 | `log_lock` | ingest log files | yes |
-| `ocr_lock` | OCR job store | no |
-| `eval_job_store` internal lock | eval jobs and single-flight claim | no |
 | `feedback_lock` | search feedback store | no |
 | `lock` | lazy creation of the eval generator, label drafts, digests, evidence workspace and audio queue | no |
 | `search._LEXICAL_INDEX_LOCK` | lexical index build | no |

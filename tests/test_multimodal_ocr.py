@@ -30,6 +30,7 @@ from pipelines.video_ocr_common import (
 )
 from retrieval.ocr_retriever import OCREvidenceRetriever
 from retrieval.search_multimodal import merge_evidence
+from tests.job_helpers import fail_completion
 
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -306,7 +307,8 @@ def test_ocr_start_reads_latest_snapshot(monkeypatch, tmp_path):
     assert response["job"]["step"] == "extract_frames"
 
 
-def test_local_api_starts_local_video_ocr_job(monkeypatch, tmp_path):
+@pytest.mark.parametrize("retry", [False, True])
+def test_local_api_starts_local_video_ocr_job(monkeypatch, tmp_path, retry):
     local_api = _load_local_api()
     service = _make_local_api_service(local_api, tmp_path)
     video_path = tmp_path / "demo.mp4"
@@ -328,6 +330,8 @@ def test_local_api_starts_local_video_ocr_job(monkeypatch, tmp_path):
         lambda **kwargs: [{"id": "demo_001:frame_000000:ocr"}],
     )
 
+    if retry:
+        attempts = fail_completion(monkeypatch, service.ocr_job_store)
     response = service.start_local_video_ocr_job(
         video_id="demo_001",
         video_path=str(video_path),
@@ -347,6 +351,8 @@ def test_local_api_starts_local_video_ocr_job(monkeypatch, tmp_path):
     assert job.frame_count == 2
     assert job.ocr_count == 1
     assert job.vector_count == 1
+    if retry:
+        assert attempts == ["completed", "completed"]
 
 
 def test_ocr_job_writes_and_searches_configured_data_dir(monkeypatch, tmp_path):

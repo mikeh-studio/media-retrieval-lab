@@ -71,6 +71,20 @@ def test_first_read_migrates_and_repeat_migration_is_inert(db):
         assert conn.execute("SELECT * FROM schema_migrations ORDER BY version").fetchall() == rows
 
 
+def test_jobs_migration_preserves_existing_imports(db, tmp_path):
+    first = resources.files("local_preview.store") / "migrations" / "0001_imports_ledger.sql"
+    (tmp_path / first.name).write_bytes(first.read_bytes())
+    with Database(db.path, migrations_dir=tmp_path).transaction() as conn:
+        conn.execute(INSERT)
+        original = conn.execute("SELECT * FROM schema_migrations").fetchone()
+    assert db.schema_status()["state"] == "behind"
+    with db.read() as conn:
+        assert conn.execute("SELECT * FROM schema_migrations WHERE version = 1").fetchone() == original
+        assert conn.execute("SELECT domain FROM imports").fetchall() == [("example",)]
+        assert conn.execute("SELECT * FROM jobs").fetchall() == []
+        assert conn.execute("SELECT * FROM job_claims").fetchall() == []
+
+
 def test_concurrent_first_transactions_migrate_once(db):
     start = threading.Barrier(2, timeout=5)
 
@@ -272,7 +286,7 @@ def test_instance_rejects_older_user_version(db, operation):
             pytest.fail("older store was opened")
 
 
-@pytest.mark.parametrize("version", [0, 2])
+@pytest.mark.parametrize("version", [0, 3])
 def test_user_version_must_match_history(db, version):
     with db.transaction() as conn:
         conn.execute(f"PRAGMA user_version = {version}")
@@ -422,6 +436,13 @@ def test_connection_settings_and_lifetime(db, operation):
         conn.execute("SELECT 1")
 
 
+def test_best_effort_transaction_does_not_change_default_timeout(db):
+    with db.transaction(wait=False) as conn:
+        assert conn.execute("PRAGMA busy_timeout").fetchone() == (0,)
+    with db.transaction() as conn:
+        assert conn.execute("PRAGMA busy_timeout").fetchone() == (5000,)
+
+
 def test_transaction_commits_and_rolls_back_on_base_exception(db):
     with db.transaction() as conn:
         conn.execute(INSERT)
@@ -563,13 +584,13 @@ def test_backup_copies_committed_rows_and_refuses_overwrite(db, tmp_path):
 
 
 def test_schema_status_missing_does_not_create_parent(db):
-    assert db.schema_status() == {"exists": False, "version": 0, "latest": 1, "state": "missing"}
+    assert db.schema_status() == {"exists": False, "version": 0, "latest": 2, "state": "missing"}
     assert not db.path.exists()
     assert not db.path.parent.exists()
 
 
 @pytest.mark.parametrize("state, version", [
-    ("behind", 0), ("current", 1), ("newer", 9999), ("mismatch", 1),
+    ("behind", 0), ("current", 2), ("newer", 9999), ("mismatch", 2),
 ])
 def test_schema_status_does_not_change_files(tmp_path, state, version):
     db = Database(tmp_path / "a space & #?.sqlite3")
@@ -578,12 +599,12 @@ def test_schema_status_does_not_change_files(tmp_path, state, version):
     else:
         with db.transaction() as conn:
             if state == "newer":
-                conn.execute("UPDATE schema_migrations SET version = 9999")
+                conn.execute("UPDATE schema_migrations SET version = 9999 WHERE version = 2")
                 conn.execute("PRAGMA user_version = 9999")
             elif state == "mismatch":
                 conn.execute("UPDATE schema_migrations SET checksum = 'tampered'")
     before = db.path.read_bytes()
-    assert db.schema_status() == {"exists": True, "version": version, "latest": 1, "state": state}
+    assert db.schema_status() == {"exists": True, "version": version, "latest": 2, "state": state}
     assert list(tmp_path.iterdir()) == [db.path]
     assert db.path.read_bytes() == before
 

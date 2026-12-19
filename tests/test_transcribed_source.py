@@ -1,7 +1,7 @@
 """Exercise indexed audio through the library and local service without providers."""
 
 import json
-import threading
+from dataclasses import asdict
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -118,9 +118,8 @@ def test_ingest_rechunks_stale_audio_from_canonical_segments(library, monkeypatc
     add_video = Mock(side_effect=AssertionError("Unexpected transcript acquisition"))
     monkeypatch.setattr(library, "add_video", add_video)
 
-    service = _make_service()
-    service.engine = SimpleNamespace(library=library)
-    service.lock = threading.Lock()
+    engine = SimpleNamespace(library=library)
+    service = local_api.LocalRAGService(engine=engine, data_dir=library.data_dir)
     service.video_router = object()
     monkeypatch.setattr(local_api, "SERVICE", service)
     status, _, payload = _request(
@@ -132,9 +131,14 @@ def test_ingest_rechunks_stale_audio_from_canonical_segments(library, monkeypatc
     job, = result["jobs"]
     assert job["status"] == "completed"
     assert job["language"] == "en"
+    completed = asdict(service.get_job(job["job_id"]))
+    restarted = local_api.LocalRAGService(engine=engine, data_dir=library.data_dir)
+    assert [asdict(row) for row in restarted.list_jobs()] == [completed]
+    monkeypatch.setattr(local_api, "SERVICE", restarted)
     status, _, payload = _request("GET", "/v1/ingest/jobs")
     assert status == 200
     saved_job, = json.loads(payload)["jobs"]
+    assert saved_job == completed
     assert (saved_job["job_id"], saved_job["status"], saved_job["url"]) == (
         job["job_id"], "completed", PAGE
     )

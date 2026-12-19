@@ -106,16 +106,18 @@ def ingest_podcast(subscription, item, show, *, library, write_lock, get_queue, 
     except ValueError:
         return {"status": "failed", "reason": "ingest_failed", "source_id": source_id}
     if wait:
-        return podcast_job_outcome(
+        # The worker signaled done. A nonterminal snapshot means the final write was lost.
+        outcome = podcast_job_outcome(
             subscription, item, job, library=library, write_lock=write_lock, get_job=get_job,
         )
+        return outcome if outcome is not None else {"status": "pending", "reason": "job_lost"}
     return {"status": "ingesting", "reason": None, "source_id": source_id, "job_id": job.job_id}
 
 
 def podcast_job_outcome(subscription, item, job_id, *, library, write_lock, get_job):
     """Read a finished job's outcome, or detect a job lost after a restart."""
     job = get_job(job_id)
-    if job is None:
+    if job is None or job.error_code == "JOB_INTERRUPTED":
         return {"status": "pending", "reason": "job_lost"}
     if job.status in {"queued", "running"}:
         return None

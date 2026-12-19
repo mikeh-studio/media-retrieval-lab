@@ -31,6 +31,10 @@ class RuntimePaths:
         return self.runtime_dir / "mrl.sqlite3"
 
     @property
+    def job_owners_dir(self) -> Path:
+        return self.runtime_dir / "job-owners"
+
+    @property
     def backups_dir(self) -> Path:
         return self.runtime_dir / "backups"
 

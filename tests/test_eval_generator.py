@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.job_helpers import fail_completion
+
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 LOCAL_PREVIEW_DIR = ROOT_DIR / "local_preview"
@@ -271,3 +273,14 @@ def test_context_sampling_stays_within_total_character_budget(tmp_path):
     indices = context["videos"][0]["included_chunk_indices"]
     assert indices == sorted(indices)
     assert len(indices) < len(video["chunks"])
+
+
+def test_eval_retries_completion_write(monkeypatch, tmp_path):
+    service = _service(tmp_path)
+    monkeypatch.setattr(service, "_codex_path", lambda: "/usr/local/bin/codex")
+    attempts = fail_completion(monkeypatch, service.job_store)
+    job = service.start_job(["video000001"])
+    completed = _wait_for_job(service, job["job_id"])
+    assert completed["status"] == "completed"
+    assert service.get_draft(completed["draft_id"])
+    assert attempts == ["completed", "completed"]
