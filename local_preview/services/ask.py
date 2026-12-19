@@ -97,6 +97,10 @@ def answer_retrieval(service, question, retrieve, *, provider, model):
     return retrieval, answer
 
 
+class _DeletionMarkPending(Exception):
+    """A deletion mark appeared after the lock-free check; retry under the library lock."""
+
+
 class AskServiceMixin:
     """Grounded answers and per-video Ask history."""
 
@@ -386,24 +390,50 @@ class AskServiceMixin:
         if not record:
             raise ValueError("video_id and question are required")
         video_id = record["video_id"]
-        # Do not consume a mark while delete_video is still saving the library.
+        with self.store.read() as conn:
+            marked = conn.execute(
+                "SELECT 1 FROM deleted_sources WHERE video_id = ?", (video_id,)
+            ).fetchone()
+        if not marked:
+            # Common path: never wait on library_write_lock, which ingests
+            # hold for a whole fetch and embed.
+            try:
+                with self.ask_history_lock:
+                    return self._store_ask_history(record, resolve_mark=False)
+            except _DeletionMarkPending:
+                pass  # A delete started after the check. Resolve it below.
+        # Rare path: judge a deletion mark only while no delete_video is saving
+        # the library, so library membership is settled.
         with self.library_write_lock, self.ask_history_lock:
-            with self.store.transaction() as conn:
-                pending = conn.execute(
-                    "SELECT 1 FROM deleted_sources WHERE video_id = ?", (video_id,)
-                ).fetchone()
-                if pending:
-                    require_imported(conn, "ask_history")
+            return self._store_ask_history(record, resolve_mark=True)
+
+    def _store_ask_history(self, record: dict, *, resolve_mark: bool) -> dict:
+        video_id = record["video_id"]
+        reset = False
+        with self.store.transaction() as conn:
+            mark = conn.execute(
+                "SELECT confirmed_at FROM deleted_sources WHERE video_id = ?", (video_id,)
+            ).fetchone()
+            if mark:
+                if not resolve_mark:
+                    raise _DeletionMarkPending()  # Rolls back; nothing written.
+                require_imported(conn, "ask_history")
+                # Same rule as restart recovery: a confirmed deletion, or a
+                # video that is gone, means the old rows were deleted by the
+                # user. An unconfirmed mark for a present video is a failed
+                # delete, so its history stays.
+                if mark[0] is not None or video_id not in self.engine.library.videos:
                     conn.execute("DELETE FROM ask_history WHERE video_id = ?", (video_id,))
-                    conn.execute("DELETE FROM deleted_sources WHERE video_id = ?", (video_id,))
-                insert_history(conn, video_id, [record], ASK_HISTORY_LIMIT_PER_VIDEO)
-            if pending:
-                # Reinsert the video at its new position for cross-video ties.
-                self.ask_history.pop(video_id, None)
-            rows = list(self.ask_history.get(video_id, []))
-            rows.insert(0, record)
-            rows.sort(key=lambda row: row.get("created_at", ""), reverse=True)
-            self.ask_history[video_id] = rows[:ASK_HISTORY_LIMIT_PER_VIDEO]
+                    reset = True
+                conn.execute("DELETE FROM deleted_sources WHERE video_id = ?", (video_id,))
+            insert_history(conn, video_id, [record], ASK_HISTORY_LIMIT_PER_VIDEO)
+        if reset:
+            # Reinsert the video at its new position for cross-video ties.
+            self.ask_history.pop(video_id, None)
+        rows = list(self.ask_history.get(video_id, []))
+        rows.insert(0, record)
+        rows.sort(key=lambda row: row.get("created_at", ""), reverse=True)
+        self.ask_history[video_id] = rows[:ASK_HISTORY_LIMIT_PER_VIDEO]
         return deepcopy(record)
 
     def list_ask_history(

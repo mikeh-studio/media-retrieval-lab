@@ -10,6 +10,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import UUID
@@ -852,6 +853,63 @@ def test_reingested_history_survives_failed_delete(tmp_path):
     assert service.list_ask_history() == [new]
     with service.store.read() as conn:
         assert not conn.execute("SELECT 1 FROM deleted_sources").fetchone()
+
+
+def test_save_keeps_history_for_unconfirmed_mark_on_present_video(tmp_path):
+    library = SimpleNamespace(videos={"v": {}}, save=Mock(side_effect=OSError("disk full")))
+    library.remove_video = library.videos.pop
+    service = host(tmp_path, library)
+    old = service.save_ask_history({"video_id": "v", "question": "old"})
+    with pytest.raises(OSError, match="disk full"):
+        service.delete_video("v")
+    with service.store.read() as conn:
+        assert conn.execute("SELECT confirmed_at FROM deleted_sources").fetchone() == (None,)
+    library.videos["v"] = {"title": "still on disk"}
+    new = service.save_ask_history({"video_id": "v", "question": "new"})
+    assert service.list_ask_history(video_id="v") == [new, old]
+    assert host(tmp_path, library).list_ask_history(video_id="v") == [new, old]
+    with service.store.read() as conn:
+        assert not conn.execute("SELECT 1 FROM deleted_sources").fetchone()
+
+
+def test_unmarked_save_does_not_wait_for_ingest(tmp_path):
+    service = host(tmp_path)
+    service.save_ask_history({"video_id": "v", "question": "warm"})
+    done = threading.Event()
+
+    def save():
+        service.save_ask_history({"video_id": "v", "question": "during ingest"})
+        done.set()
+
+    with service.library_write_lock:
+        worker = threading.Thread(target=save, daemon=True)
+        worker.start()
+        assert done.wait(10), "Ask save waited on library_write_lock"
+    worker.join(10)
+
+
+def test_mark_created_after_check_is_resolved_under_library_lock(tmp_path, monkeypatch):
+    library = SimpleNamespace(videos={}, save=Mock())
+    service = host(tmp_path, library)
+    service.save_ask_history({"video_id": "v", "question": "old"})
+    real_store = service._store_ask_history
+    calls = []
+
+    def racing_store(record, *, resolve_mark):
+        calls.append(resolve_mark)
+        if not resolve_mark:
+            with service.store.transaction() as conn:
+                conn.execute(
+                    "INSERT INTO deleted_sources (video_id, deleted_at, confirmed_at)"
+                    " VALUES ('v', 'now', 'now')"
+                )
+        return real_store(record, resolve_mark=resolve_mark)
+
+    monkeypatch.setattr(service, "_store_ask_history", racing_store)
+    new = service.save_ask_history({"video_id": "v", "question": "new"})
+    assert calls == [False, True]
+    assert service.list_ask_history(video_id="v") == [new]
+    assert host(tmp_path, library).list_ask_history(video_id="v") == [new]
 
 
 @pytest.mark.parametrize("domain", ["search_feedback", "ask_history"])
