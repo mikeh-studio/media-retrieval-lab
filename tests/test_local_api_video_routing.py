@@ -766,12 +766,13 @@ def test_ask_route_uses_video_first_only_for_all_videos(
             calls.append(("plain", kwargs))
             return {"retrieval_mode": "hybrid", "details": {}, "results": []}
 
-        def require_ask_history_writable(self):
-            pass
+        def require_ask_history_writable(self, video_id):
+            return 0
 
-        def save_ask_history(self, row):
+        def save_ask_history(self, row, *, deletion_count):
             nonlocal elapsed
             elapsed += 0.125
+            return row
 
         def ask_with_sources(self, question, sources, **kwargs):
             return {

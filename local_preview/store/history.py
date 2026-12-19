@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import sqlite3
 from datetime import datetime, timezone
@@ -52,11 +53,28 @@ def require_empty_domain(conn: sqlite3.Connection, domain: str) -> None:
         raise StoreError(f"{domain} has SQLite rows without an import ledger entry")
 
 
+def optional_record_int(value, default: int | None = None) -> int | None:
+    """Keep legacy defaults for malformed integers, but reject non-finite numbers."""
+    if value is None or value == "":
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        # A default would hide NaN or Infinity from validate_record.
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return default
+        if not math.isfinite(number):
+            raise ValueError("Expected a finite integer")
+        return default
+
+
 def validate_record(record: dict) -> None:
     """Require the same UTF-8 JSON representation used by HTTP and export."""
     try:
-        json.dumps(record, ensure_ascii=False).encode("utf-8")
-    except (TypeError, UnicodeEncodeError) as exc:
+        json.dumps(record, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
         raise ValueError("Record must be encodable as UTF-8 JSON") from exc
 
 
@@ -137,8 +155,7 @@ def import_json_once(
             if imported(conn, domain):
                 return None
             require_empty_domain(conn, domain)
-            # Claim the domain before reconciling deletions. The claim, rows
-            # and final count roll back together on any failure.
+            # The insert helpers require a ledger entry. Commit it with the rows and count.
             conn.execute("""
                 INSERT INTO imports (domain, imported_at, backup_dir, source_files, row_count)
                 VALUES (?, ?, ?, ?, 0)

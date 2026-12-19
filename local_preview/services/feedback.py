@@ -23,6 +23,7 @@ from local_preview.store.history import (
     StoreUnavailableError,
     check_skipped_rows,
     import_json_once,
+    optional_record_int,
     read_feedback,
     require_imported,
     resolve_import_source,
@@ -144,15 +145,6 @@ class FeedbackServiceMixin:
             return None
 
     @staticmethod
-    def _coerce_optional_int(value):
-        if value is None or value == "":
-            return None
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            return None
-
-    @staticmethod
     def _feedback_key(
         video_id: str, chunk_index: Optional[int], start: float, end: float
     ) -> str:
@@ -183,7 +175,7 @@ class FeedbackServiceMixin:
             return None
 
         try:
-            chunk_index = self._coerce_optional_int(row.get("chunk_index"))
+            chunk_index = optional_record_int(row.get("chunk_index"))
             start = float(row.get("start", 0.0))
             end = float(row.get("end", start))
         except Exception:
@@ -246,7 +238,7 @@ class FeedbackServiceMixin:
             "dense_score": self._coerce_optional_float(row.get("dense_score")),
             "lexical_score": self._coerce_optional_float(row.get("lexical_score")),
             "hybrid_score": self._coerce_optional_float(row.get("hybrid_score")),
-            "rank": self._coerce_optional_int(row.get("rank")),
+            "rank": optional_record_int(row.get("rank")),
             "created_at": created_at,
             "updated_at": updated_at,
         }
@@ -434,10 +426,10 @@ class FeedbackServiceMixin:
         if not video_id:
             raise ValueError("video_id is required")
 
-        chunk_index = self._coerce_optional_int(payload.get("chunk_index"))
+        chunk_index = optional_record_int(payload.get("chunk_index"))
         start = float(payload.get("start", 0.0))
         end = float(payload.get("end", start))
-        rank = self._coerce_optional_int(payload.get("rank"))
+        rank = optional_record_int(payload.get("rank"))
         chunk_key = self._feedback_key(video_id, chunk_index, start, end)
         query_hash = self._feedback_query_hash(query, retrieval_mode)
         identity = self._feedback_record_key(chunk_key, query_hash)

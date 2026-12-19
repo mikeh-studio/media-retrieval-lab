@@ -35,9 +35,9 @@ from local_preview.services.search import normalize_language, strongest_evidence
 from local_preview.store.history import (
     StoreUnavailableError,
     check_skipped_rows,
-    imported,
     import_json_once,
     insert_history,
+    optional_record_int,
     read_ask_history,
     require_imported,
     resolve_import_source,
@@ -97,14 +97,11 @@ def answer_retrieval(service, question, retrieve, *, provider, model):
     return retrieval, answer
 
 
-class _DeletionMarkPending(Exception):
-    """A deletion mark appeared after the lock-free check; retry under the library lock."""
-
-
 class AskServiceMixin:
     """Grounded answers and per-video Ask history."""
 
     REQUIRES_HOST = (
+        "_ask_history_deletions",
         "_ask_history_import_error",
         "_ask_history_loaded",
         "_chunk_identity",
@@ -117,7 +114,6 @@ class AskServiceMixin:
         "ask_history",
         "ask_history_lock",
         "engine",
-        "library_write_lock",
         "paths",
         "store",
     )
@@ -140,26 +136,8 @@ class AskServiceMixin:
                 self.ask_history = {}
             else:
                 with self.store.read() as conn:
-                    pending = conn.execute("SELECT 1 FROM deleted_sources LIMIT 1").fetchone()
-                if pending:
-                    with self.store.transaction() as conn:
-                        for video_id in self._consume_history_deletions(conn):
-                            conn.execute("DELETE FROM ask_history WHERE video_id = ?", (video_id,))
-                with self.store.read() as conn:
                     self.ask_history = read_ask_history(conn)
             self._ask_history_loaded = True
-
-    def _consume_history_deletions(self, conn) -> set[str]:
-        """Resolve marks against the loaded library in the caller's transaction."""
-        # Only an unconfirmed mark needs the saved library to resolve a crash.
-        deleted = {
-            video_id for video_id, confirmed in conn.execute(
-                "SELECT video_id, confirmed_at FROM deleted_sources"
-            )
-            if confirmed is not None or video_id not in self.engine.library.videos
-        }
-        conn.execute("DELETE FROM deleted_sources")
-        return deleted
 
     def ask_history_summary(self, video_id: str) -> dict:
         """Return the history fields for one video in the library listing."""
@@ -211,30 +189,16 @@ class AskServiceMixin:
                 continue
             start_seconds = float(row.get("start_seconds", row.get("start", 0.0)))
             end_seconds = float(row.get("end_seconds", row.get("end", start_seconds)))
-            citation_id = row.get("citation_id")
-            try:
-                normalized_citation_id = int(citation_id)
-            except (TypeError, ValueError):
-                normalized_citation_id = len(normalized) + 1
-            chunk_index = row.get("chunk_index")
-            try:
-                normalized_chunk_index = (
-                    int(chunk_index)
-                    if chunk_index is not None and str(chunk_index).strip() != ""
-                    else None
-                )
-            except (TypeError, ValueError):
-                normalized_chunk_index = None
             normalized.append(
                 {
-                    "citation_id": normalized_citation_id,
+                    "citation_id": optional_record_int(row.get("citation_id"), len(normalized) + 1),
                     "video_id": video_id,
                     "video_title": str(row.get("video_title") or video_id).strip(),
                     "chunk_id": str(
                         row.get("chunk_id")
                         or f"{video_id}:{int(start_seconds * 1000)}:{int(end_seconds * 1000)}"
                     ).strip(),
-                    "chunk_index": normalized_chunk_index,
+                    "chunk_index": optional_record_int(row.get("chunk_index")),
                     "start_seconds": start_seconds,
                     "end_seconds": end_seconds,
                     "timestamp_label": str(row.get("timestamp_label") or "").strip(),
@@ -365,12 +329,10 @@ class AskServiceMixin:
         return normalized
 
     def _import_ask_history(self, conn, history: dict) -> int:
-        deleted = self._consume_history_deletions(conn)
         written = 0
         for video_id, rows in history.items():
-            if video_id not in deleted:
-                insert_history(conn, video_id, rows, ASK_HISTORY_LIMIT_PER_VIDEO)
-                written += len(rows)
+            insert_history(conn, video_id, rows, ASK_HISTORY_LIMIT_PER_VIDEO)
+            written += len(rows)
         return written
 
     def _require_ask_history_import(self) -> None:
@@ -378,63 +340,35 @@ class AskServiceMixin:
         if self._ask_history_import_error:
             raise StoreUnavailableError(self._ask_history_import_error)
 
-    def require_ask_history_writable(self) -> None:
-        """Check the current ledger before spending time or tokens on a scoped answer."""
+    def require_ask_history_writable(self, video_id: str = "") -> int:
+        """Check the ledger and capture the scoped source's deletion count before generation."""
         self._require_ask_history_import()
-        with self.store.read() as conn:
+        with self.ask_history_lock, self.store.read() as conn:
             require_imported(conn, "ask_history")
+            return self._ask_history_deletions.get(video_id, 0)
 
-    def save_ask_history(self, payload: dict) -> dict:
+    def save_ask_history(
+        self, payload: dict, *, deletion_count: Optional[int] = None
+    ) -> Optional[dict]:
+        """Save a question unless its source was deleted while generating the answer."""
         self._require_ask_history_import()
-        record = self._normalize_ask_history_record(payload.get("video_id"), payload)
-        if not record:
-            raise ValueError("video_id and question are required")
-        video_id = record["video_id"]
-        with self.store.read() as conn:
-            marked = conn.execute(
-                "SELECT 1 FROM deleted_sources WHERE video_id = ?", (video_id,)
-            ).fetchone()
-        if not marked:
-            # Common path: never wait on library_write_lock, which ingests
-            # hold for a whole fetch and embed.
-            try:
-                with self.ask_history_lock:
-                    return self._store_ask_history(record, resolve_mark=False)
-            except _DeletionMarkPending:
-                pass  # A delete started after the check. Resolve it below.
-        # Rare path: judge a deletion mark only while no delete_video is saving
-        # the library, so library membership is settled.
-        with self.library_write_lock, self.ask_history_lock:
-            return self._store_ask_history(record, resolve_mark=True)
-
-    def _store_ask_history(self, record: dict, *, resolve_mark: bool) -> dict:
-        video_id = record["video_id"]
-        reset = False
-        with self.store.transaction() as conn:
-            mark = conn.execute(
-                "SELECT confirmed_at FROM deleted_sources WHERE video_id = ?", (video_id,)
-            ).fetchone()
-            if mark:
-                if not resolve_mark:
-                    raise _DeletionMarkPending()  # Rolls back; nothing written.
-                require_imported(conn, "ask_history")
-                # Same rule as restart recovery: a confirmed deletion, or a
-                # video that is gone, means the old rows were deleted by the
-                # user. An unconfirmed mark for a present video is a failed
-                # delete, so its history stays.
-                if mark[0] is not None or video_id not in self.engine.library.videos:
-                    conn.execute("DELETE FROM ask_history WHERE video_id = ?", (video_id,))
-                    reset = True
-                conn.execute("DELETE FROM deleted_sources WHERE video_id = ?", (video_id,))
-            insert_history(conn, video_id, [record], ASK_HISTORY_LIMIT_PER_VIDEO)
-        if reset:
-            # Reinsert the video at its new position for cross-video ties.
-            self.ask_history.pop(video_id, None)
-        rows = list(self.ask_history.get(video_id, []))
-        rows.insert(0, record)
-        rows.sort(key=lambda row: row.get("created_at", ""), reverse=True)
-        self.ask_history[video_id] = rows[:ASK_HISTORY_LIMIT_PER_VIDEO]
-        return deepcopy(record)
+        video_id = str(payload.get("video_id") or "").strip()
+        with self.ask_history_lock:
+            # Standalone saves can refer to unlisted sources. A scoped request
+            # spans generation and must also detect deletion followed by re-ingest.
+            current_count = self._ask_history_deletions.get(video_id, 0)
+            if deletion_count is not None and deletion_count != current_count:
+                return None
+            record = self._normalize_ask_history_record(video_id, payload)
+            if not record:
+                raise ValueError("video_id and question are required")
+            with self.store.transaction() as conn:
+                insert_history(conn, video_id, [record], ASK_HISTORY_LIMIT_PER_VIDEO)
+            rows = list(self.ask_history.get(video_id, []))
+            rows.insert(0, record)
+            rows.sort(key=lambda row: row.get("created_at", ""), reverse=True)
+            self.ask_history[video_id] = rows[:ASK_HISTORY_LIMIT_PER_VIDEO]
+            return deepcopy(record)
 
     def list_ask_history(
         self,
@@ -457,17 +391,12 @@ class AskServiceMixin:
         return deepcopy(rows[:safe_limit])
 
     def _delete_ask_history(self, video_id: str) -> None:
-        self._ensure_ask_history_loaded()
-        scoped_video_id = str(video_id or "").strip()
-        if self._ask_history_import_error or not scoped_video_id:
-            return
-        with self.ask_history_lock:
-            with self.store.transaction() as conn:
-                if not imported(conn, "ask_history"):
-                    return
-                conn.execute("DELETE FROM ask_history WHERE video_id = ?", (scoped_video_id,))
-                conn.execute("DELETE FROM deleted_sources WHERE video_id = ?", (scoped_video_id,))
-            self.ask_history.pop(scoped_video_id, None)
+        """Delete under the caller's ask_history_lock, invalidating in-flight answers on commit."""
+        with self.store.transaction() as conn:
+            require_imported(conn, "ask_history")
+            conn.execute("DELETE FROM ask_history WHERE video_id = ?", (video_id,))
+        self.ask_history.pop(video_id, None)
+        self._ask_history_deletions[video_id] = self._ask_history_deletions.get(video_id, 0) + 1
 
     def ask_with_sources(
         self,

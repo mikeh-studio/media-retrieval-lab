@@ -368,15 +368,17 @@ def test_ask_cap_and_ties_survive_restart(tmp_path):
     service.save_ask_history({"video_id": "v", "question": "older", "created_at": "earlier"})
     rows = service.list_ask_history(limit=100)
     assert [r["question"] for r in rows] == [*map(str, range(22, 2, -1)), "other"]
-    restarted = host(tmp_path)
+    library = SimpleNamespace(videos={"v": {}}, save=Mock())
+    library.remove_video = library.videos.pop
+    restarted = host(tmp_path, library)
     assert restarted.ask_history_summary("v") == {"ask_history_count": 20, "last_ask_at": "same"}
     assert restarted.list_ask_history(limit=100) == rows
-    restarted._delete_ask_history("v")
+    restarted.delete_video("v")
     assert host(tmp_path).list_ask_history() == rows[-1:]
 
 
 def test_rollback_keeps_both_caches_and_index(tmp_path, monkeypatch):
-    service = host(tmp_path)
+    service = host(tmp_path, SimpleNamespace(videos={"v": {}}))
     service.save_search_feedback(REVIEW)
     service.save_ask_history({"video_id": "v", "question": "original"})
     original = deepcopy((service.feedback, service.feedback_index, service.ask_history))
@@ -393,7 +395,7 @@ def test_rollback_keeps_both_caches_and_index(tmp_path, monkeypatch):
         lambda: service.save_search_feedback(dict(REVIEW, label="not_relevant")),
         lambda: service.delete_search_feedback(video_id="v"),
         lambda: service.save_ask_history({"video_id": "v", "question": "changed"}),
-        lambda: service._delete_ask_history("v"),
+        lambda: service.delete_video("v"),
     ):
         with pytest.raises(sqlite3.OperationalError, match="commit failed"):
             change()
@@ -422,108 +424,15 @@ def test_failed_import_rolls_back_records_and_retries(tmp_path):
     assert len(service.list_ask_history()) == 1
 
 
-@pytest.mark.parametrize("crash", [None, "library_save", "history_delete"])
-def test_delete_video_recovery_only_touches_marked_history(tmp_path, crash):
-    # The saved library is separate from the mutated in-memory dictionary.
-    persisted = {"v": {}}
-    library = SimpleNamespace(videos=persisted.copy())
-    library.remove_video = library.videos.pop
-    library.save = persisted.clear
-    initial = host(tmp_path, library)
-    initial.save_search_feedback(REVIEW)
-    for video_id in ("v", "unlisted"):
-        initial.save_ask_history({"video_id": video_id, "question": video_id})
-    service = host(tmp_path, library)
-    if crash:
-        failure = Mock(side_effect=RuntimeError("crash"))
-        if crash == "library_save":
-            library.save = failure
-        else:
-            service._delete_ask_history = failure
-        with pytest.raises(RuntimeError, match="crash"):
-            service.delete_video("v")
-    else:
-        service.delete_video("v")
-        assert service.list_ask_history(video_id="v") == []
-    assert not service._feedback_loaded
-    with service.store.read() as conn:
-        pending = conn.execute("SELECT video_id FROM deleted_sources").fetchall()
-        assert pending == ([("v",)] if crash else [])
-        assert conn.execute("SELECT count(*) FROM ask_history").fetchone() == (2 if crash else 1,)
-
-    restarted = host(tmp_path, SimpleNamespace(videos=persisted))
-    assert bool(restarted.list_ask_history(video_id="v")) == (crash == "library_save")
-    assert restarted.ask_history_summary("unlisted")["ask_history_count"] == 1
-    assert restarted.list_search_feedback()[0]["video_id"] == "v"
-    with restarted.store.read() as conn:
-        assert conn.execute("SELECT * FROM deleted_sources").fetchall() == []
-
-
 def test_empty_library_and_unknown_delete_preserve_history(tmp_path):
     service = host(tmp_path)
     row = service.save_ask_history({"video_id": "missing", "question": "why?"})
-    service.engine.library.remove_video = service.engine.library.videos.pop
+    restarted = host(tmp_path)
+    restarted.engine.library.remove_video = restarted.engine.library.videos.pop
     with pytest.raises(KeyError):
-        service.delete_video("missing")
+        restarted.delete_video("missing")
+    assert not restarted._ask_history_loaded
     assert host(tmp_path).list_ask_history() == [row]
-
-
-@pytest.mark.parametrize("save_failed", [False, True])
-def test_delete_survives_failed_history_import(tmp_path, monkeypatch, save_failed):
-    library = SimpleNamespace(videos={"v": {}}, save=Mock())
-    library.remove_video = library.videos.pop
-    service = host(tmp_path, library)
-    path = service.paths.ask_history_file
-    path.parent.mkdir()
-    path.write_text("{")
-    service.save_search_feedback(REVIEW)
-    assert service.list_ask_history() == []
-    if save_failed:
-        library.save.side_effect = RuntimeError("save failed")
-        with pytest.raises(RuntimeError, match="save failed"):
-            service.delete_video("v")
-    else:
-        transaction = Mock(wraps=service.store.transaction)
-        monkeypatch.setattr(service.store, "transaction", transaction)
-        service.delete_video("v")
-        assert "v" not in library.videos
-        assert transaction.call_count == 2  # Mark and confirm only, no history write.
-    library.save.assert_called_once()
-    with service.store.read() as conn:
-        assert conn.execute(
-            "SELECT video_id, confirmed_at IS NULL FROM deleted_sources"
-        ).fetchall() == [("v", save_failed)]
-        assert not conn.execute("SELECT 1 FROM ask_history").fetchone()
-    persisted = SimpleNamespace(videos={"v": {}} if save_failed else {})
-    assert host(tmp_path, persisted).list_ask_history() == []
-    path.write_text(json.dumps({"v": [{"question": "marked"}], "a": [{"question": "kept"}]}))
-    restarted = host(tmp_path, persisted)
-    questions = {row["question"] for row in restarted.list_ask_history()}
-    assert questions == ({"kept", "marked"} if save_failed else {"kept"})
-    assert restarted.list_search_feedback()[0]["video_id"] == "v"
-    with service.store.read() as conn:
-        assert conn.execute("SELECT * FROM deleted_sources").fetchall() == []
-        count = conn.execute("SELECT row_count FROM imports WHERE domain='ask_history'").fetchone()
-        assert count == (len(questions),)
-
-
-def test_history_import_and_tombstone_cleanup_are_atomic(tmp_path):
-    service = host(tmp_path)
-    with service.store.transaction() as conn:
-        conn.execute("INSERT INTO deleted_sources (video_id, deleted_at) VALUES ('v', 'today')")
-        conn.execute("""
-            CREATE TRIGGER fail_cleanup BEFORE DELETE ON deleted_sources
-            BEGIN SELECT RAISE(ABORT, 'cleanup failed'); END
-        """)
-    service.paths.ask_history_file.write_text(json.dumps({
-        "v": [{"question": "deleted"}], "a": [{"question": "kept"}],
-    }))
-    with pytest.raises(sqlite3.IntegrityError, match="cleanup failed"):
-        service.list_ask_history()
-    with service.store.read() as conn:
-        assert conn.execute("SELECT * FROM imports").fetchall() == []
-        assert conn.execute("SELECT * FROM ask_history").fetchall() == []
-        assert conn.execute("SELECT video_id FROM deleted_sources").fetchall() == [("v",)]
 
 
 @pytest.mark.parametrize("domain", ["search_feedback", "ask_history"])
@@ -584,30 +493,6 @@ def test_refuse_untracked_domain_rows(tmp_path, monkeypatch, capsys, domain, ope
     with service.store.read() as conn:
         assert not conn.execute("SELECT 1 FROM imports WHERE domain=?", (domain,)).fetchone()
         assert conn.execute(f"SELECT count(*) FROM {domain}").fetchone() == (1,)
-
-
-@pytest.mark.parametrize("imported", [True, False])
-def test_export_blocks_pending_deletion_but_exports_feedback(tmp_path, monkeypatch, capsys, imported):
-    from local_preview import cli
-
-    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
-    service = host(tmp_path / "data")
-    service.save_search_feedback(REVIEW)
-    if not imported:
-        service.paths.ask_history_file.write_text("{")
-    else:
-        service.save_ask_history({"video_id": "v", "question": "pending"})
-    service.list_ask_history()
-    with service.store.transaction() as conn:
-        conn.execute("INSERT INTO deleted_sources (video_id, deleted_at) VALUES ('v', 'today')")
-    out = tmp_path / "out"
-    assert cli.main(["store", "export", "--out", str(out)]) == 1
-    error = capsys.readouterr().err.lower()
-    assert "start the server" in error and "deletion" in error
-    assert not (out / "ask_history.json").exists()
-    assert json.loads((out / "search_feedback.json").read_text())
-    with service.store.read() as conn:
-        assert conn.execute("SELECT video_id FROM deleted_sources").fetchall() == [("v",)]
 
 
 @pytest.mark.parametrize("bad", [{"language": 42}, {"query_language": ["en"]}])
@@ -677,32 +562,6 @@ def test_feedback_sequence_survives_upsert_and_vacuum(tmp_path):
     restarted = host(tmp_path)
     restarted.list_search_feedback()
     assert list(restarted.feedback) == [key for _, key in before]
-
-
-@pytest.mark.parametrize("save_failed", [False, True])
-def test_pending_delete_recovery_with_video_present(tmp_path, save_failed):
-    library = SimpleNamespace(videos={"v": {}}, save=Mock())
-    library.remove_video = library.videos.pop
-    service = host(tmp_path, library)
-    source = service.paths.ask_history_file
-    source.parent.mkdir()
-    source.write_text("{")
-    if save_failed:
-        library.save.side_effect = RuntimeError("save failed")
-        with pytest.raises(RuntimeError, match="save failed"):
-            service.delete_video("v")
-    else:
-        service.delete_video("v")
-        library.videos["v"] = {"title": "re-ingested"}
-        library.save()
-
-    source.write_text(json.dumps({"v": [{"question": "old"}]}))
-    persisted = {"v": {}} if save_failed else library.videos.copy()
-    restarted = host(tmp_path, SimpleNamespace(videos=persisted))
-    assert [r["question"] for r in restarted.list_ask_history()] == (["old"] if save_failed else [])
-    with restarted.store.read() as conn:
-        assert conn.execute("SELECT row_count FROM imports").fetchall() == [(int(save_failed),)]
-        assert not conn.execute("SELECT 1 FROM deleted_sources").fetchone()
 
 
 @pytest.mark.parametrize("failure", ["dangling", "unreadable"])
@@ -820,59 +679,7 @@ def test_scoped_ask_checks_ledger_before_generation(tmp_path, monkeypatch):
     assert status == 503 and body["error"]["code"] == "STORE_IMPORT_PENDING"
 
 
-def test_reingested_history_survives_failed_delete(tmp_path):
-    library = SimpleNamespace(videos={"v": {}}, save=Mock())
-    library.remove_video = library.videos.pop
-    service = host(tmp_path, library)
-    old = service.save_ask_history({"video_id": "v", "question": "old"})
-    with service.store.transaction() as conn:
-        conn.execute("""
-            CREATE TRIGGER fail_delete BEFORE DELETE ON ask_history
-            BEGIN SELECT RAISE(ABORT, 'delete failed'); END
-        """)
-    with pytest.raises(sqlite3.IntegrityError, match="delete failed"):
-        service.delete_video("v")
-    with service.store.transaction() as conn:
-        assert conn.execute("SELECT confirmed_at FROM deleted_sources").fetchone()[0]
-        conn.execute("DROP TRIGGER fail_delete")
-        conn.execute("""
-            CREATE TRIGGER fail_insert BEFORE INSERT ON ask_history
-            BEGIN SELECT RAISE(ABORT, 'insert failed'); END
-        """)
-    library.videos["v"] = {"title": "re-ingested"}
-    library.save()
-    with pytest.raises(sqlite3.IntegrityError, match="insert failed"):
-        service.save_ask_history({"video_id": "v", "question": "failed"})
-    assert service.list_ask_history() == [old]
-    with service.store.transaction() as conn:
-        assert conn.execute("SELECT confirmed_at FROM deleted_sources").fetchone()[0]
-        assert json.loads(conn.execute("SELECT record FROM ask_history").fetchone()[0]) == old
-        conn.execute("DROP TRIGGER fail_insert")
-    new = service.save_ask_history({"video_id": "v", "question": "new"})
-    assert host(tmp_path, library).list_ask_history() == [new]
-    assert service.list_ask_history() == [new]
-    with service.store.read() as conn:
-        assert not conn.execute("SELECT 1 FROM deleted_sources").fetchone()
-
-
-def test_save_keeps_history_for_unconfirmed_mark_on_present_video(tmp_path):
-    library = SimpleNamespace(videos={"v": {}}, save=Mock(side_effect=OSError("disk full")))
-    library.remove_video = library.videos.pop
-    service = host(tmp_path, library)
-    old = service.save_ask_history({"video_id": "v", "question": "old"})
-    with pytest.raises(OSError, match="disk full"):
-        service.delete_video("v")
-    with service.store.read() as conn:
-        assert conn.execute("SELECT confirmed_at FROM deleted_sources").fetchone() == (None,)
-    library.videos["v"] = {"title": "still on disk"}
-    new = service.save_ask_history({"video_id": "v", "question": "new"})
-    assert service.list_ask_history(video_id="v") == [new, old]
-    assert host(tmp_path, library).list_ask_history(video_id="v") == [new, old]
-    with service.store.read() as conn:
-        assert not conn.execute("SELECT 1 FROM deleted_sources").fetchone()
-
-
-def test_unmarked_save_does_not_wait_for_ingest(tmp_path):
+def test_save_does_not_wait_for_ingest(tmp_path):
     service = host(tmp_path)
     service.save_ask_history({"video_id": "v", "question": "warm"})
     done = threading.Event()
@@ -886,30 +693,7 @@ def test_unmarked_save_does_not_wait_for_ingest(tmp_path):
         worker.start()
         assert done.wait(10), "Ask save waited on library_write_lock"
     worker.join(10)
-
-
-def test_mark_created_after_check_is_resolved_under_library_lock(tmp_path, monkeypatch):
-    library = SimpleNamespace(videos={}, save=Mock())
-    service = host(tmp_path, library)
-    service.save_ask_history({"video_id": "v", "question": "old"})
-    real_store = service._store_ask_history
-    calls = []
-
-    def racing_store(record, *, resolve_mark):
-        calls.append(resolve_mark)
-        if not resolve_mark:
-            with service.store.transaction() as conn:
-                conn.execute(
-                    "INSERT INTO deleted_sources (video_id, deleted_at, confirmed_at)"
-                    " VALUES ('v', 'now', 'now')"
-                )
-        return real_store(record, resolve_mark=resolve_mark)
-
-    monkeypatch.setattr(service, "_store_ask_history", racing_store)
-    new = service.save_ask_history({"video_id": "v", "question": "new"})
-    assert calls == [False, True]
-    assert service.list_ask_history(video_id="v") == [new]
-    assert host(tmp_path, library).list_ask_history(video_id="v") == [new]
+    assert host(tmp_path).list_ask_history()[0]["question"] == "during ingest"
 
 
 @pytest.mark.parametrize("domain", ["search_feedback", "ask_history"])
@@ -978,3 +762,141 @@ def test_doctor_reports_untracked_rows(tmp_path, monkeypatch, domain, source):
     assert status == "error", detail
     assert domain in detail and "rows without an import" in detail
     assert "back up" in detail.lower()
+
+
+def test_delete_pending_ask_import_returns_503(tmp_path, monkeypatch):
+    from local_preview import local_api
+
+    library = SimpleNamespace(videos={"v": {}}, save=Mock())
+    library.remove_video = library.videos.pop
+    service = host(tmp_path, library)
+    service.paths.runtime_dir.mkdir()
+    service.paths.ask_history_file.write_text("{")
+    monkeypatch.setattr(local_api, "SERVICE", service)
+    replies = []
+    local_api.Handler.do_DELETE(SimpleNamespace(
+        path="/v1/videos/v", _json=lambda body, status=200: replies.append((status, body)),
+    ))
+    (status, body), = replies
+    assert status == 503 and body["error"]["code"] == "STORE_IMPORT_PENDING"
+    assert library.videos == {"v": {}}
+    library.save.assert_not_called()
+    with service.store.read() as conn:
+        assert not conn.execute("SELECT 1 FROM imports WHERE domain='ask_history'").fetchone()
+        assert not conn.execute("SELECT 1 FROM ask_history").fetchone()
+
+
+@pytest.mark.parametrize("reingest", [False, True])
+def test_inflight_ask_returns_answer_without_history(tmp_path, monkeypatch, reingest):
+    from local_preview import local_api
+
+    library = SimpleNamespace(videos={"v": {}}, save=Mock())
+    library.remove_video = library.videos.pop
+    service = host(tmp_path, library)
+    monkeypatch.setattr(local_api, "SERVICE", service)
+    service.retrieve = Mock(return_value={"retrieval_mode": "dense", "details": {}, "results": []})
+    service.ask_with_sources = Mock(return_value={
+        "provider": "openai", "model": "test", "status": "answered", "confidence": "high",
+        "answer": "generated", "citations": [], "warnings": ["existing"],
+        "retrieved_chunks": [], "sources": [],
+    })
+    save = service.save_ask_history
+
+    def delete_before_save(*args, **kwargs):
+        service.ask_with_sources.assert_called_once()
+        service.delete_video("v")
+        if reingest:
+            library.videos["v"] = {"title": "new"}
+            library.save()
+        return save(*args, **kwargs)
+
+    monkeypatch.setattr(service, "save_ask_history", delete_before_save)
+    replies = []
+    local_api.Handler.do_POST(SimpleNamespace(
+        path="/v1/ask",
+        _read_json_body=lambda: {"question": "what?", "video_id": "v", "agentic": False},
+        _json=lambda body, status=200: replies.append((status, body)),
+    ))
+    (status, body), = replies
+    assert status == 200 and body["answer"] == "generated"
+    assert service.list_ask_history() == []
+    with service.store.read() as conn:
+        assert not conn.execute("SELECT 1 FROM ask_history").fetchone()
+    assert host(tmp_path, library).list_ask_history() == []
+    assert body["warnings"] == ["existing", "history_not_saved: source was deleted"]
+
+
+@pytest.mark.parametrize("bad", [
+    {"score": "NaN"}, {"dense_score": "Infinity"}, {"hybrid_score": "-Infinity"},
+    {"start": "Infinity"}, {"rank": float("inf")}, {"chunk_index": float("nan")}, {"rank": "NaN"},
+])
+def test_api_rejects_nonfinite_feedback(tmp_path, monkeypatch, bad):
+    from local_preview import local_api
+
+    service = host(tmp_path)
+    monkeypatch.setattr(local_api, "SERVICE", service)
+    replies = []
+    local_api.Handler.do_POST(SimpleNamespace(
+        path="/v1/feedback/search-review", _read_json_body=lambda: dict(REVIEW, **bad),
+        _json=lambda body, status=200: replies.append((status, body)),
+    ))
+    (status, body), = replies
+    assert status == 400 and body["error"]["code"] == "INVALID_INPUT"
+    assert not service.list_search_feedback()
+    assert not host(tmp_path).list_search_feedback()
+
+
+def test_nonfinite_import_skips_rows_and_exports_strict_json(tmp_path, caplog):
+    from local_preview.store.exports import export_json
+
+    service = host(tmp_path)
+    service.paths.runtime_dir.mkdir()
+    service.paths.feedback_file.write_text(json.dumps([
+        dict(REVIEW, score="NaN"), dict(REVIEW, chunk_index=1, score=0.5),
+    ]))
+    service.paths.ask_history_file.write_text(json.dumps({
+        "v": [{"question": "bad", "retrieval_details": {"score": float("inf")}},
+              {"question": "kept"}],
+    }))
+    service.list_search_feedback()
+    service.list_ask_history()
+    paths = export_json(service.store, tmp_path / "export")
+
+    def reject_constant(value):
+        pytest.fail(f"Non-finite JSON number: {value}")
+
+    for domain, expected in (
+        ("search_feedback", service.feedback), ("ask_history", service.ask_history),
+    ):
+        exported = json.loads(paths[domain].read_text(), parse_constant=reject_constant)
+        assert exported == expected
+        assert f"{domain}: skipped 1 invalid" in caplog.text
+    assert [r["chunk_index"] for r in service.list_search_feedback()] == [1]
+    assert [r["question"] for r in service.list_ask_history()] == ["kept"]
+
+
+@pytest.mark.parametrize("bad", [
+    {"retrieved_chunks": [{"score": float("nan")}]},
+    {"sources": [{"video_id": "v", "start": "Infinity"}]},
+    {"citations": [{"video_id": "v", "chunk_index": float("nan")}]},
+])
+def test_api_rejects_nonfinite_ask(tmp_path, monkeypatch, bad):
+    from local_preview import local_api
+
+    service = host(tmp_path)
+    monkeypatch.setattr(local_api, "SERVICE", service)
+    service.retrieve = Mock(return_value={"retrieval_mode": "dense", "details": {}, "results": []})
+    service.ask_with_sources = Mock(return_value={
+        "provider": "openai", "model": "test", "status": "answered", "confidence": "high",
+        "answer": "a", "citations": [], "warnings": [], "retrieved_chunks": [], "sources": [],
+        **bad,
+    })
+    replies = []
+    local_api.Handler.do_POST(SimpleNamespace(
+        path="/v1/ask", _read_json_body=lambda: {"video_id": "v", "question": "q", "agentic": False},
+        _json=lambda body, status=200: replies.append((status, body)),
+    ))
+    (status, body), = replies
+    assert status == 400 and body["error"]["code"] == "INVALID_INPUT"
+    assert not service.list_ask_history()
+    assert not host(tmp_path).list_ask_history()

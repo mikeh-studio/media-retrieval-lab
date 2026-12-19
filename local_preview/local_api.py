@@ -345,6 +345,7 @@ class LocalRAGService(
             os.environ.get("YT_RAG_FEEDBACK_TUNING", "1")
         ).strip().lower() not in {"0", "false", "off", "no"}
         self.ask_history_lock = threading.Lock()
+        self._ask_history_deletions: Dict[str, int] = {}
         self.ask_history: Dict[str, List[dict]] = {}
         self.log_lock = threading.Lock()
         self._feedback_import_error = None
@@ -1989,12 +1990,12 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                     return SERVICE.retrieve(question, video_id=video_id, **options)
 
                 if video_id:
-                    SERVICE.require_ask_history_writable()
+                    deletion_count = SERVICE.require_ask_history_writable(video_id)
                 retrieval, result = answer_retrieval(
                     SERVICE, question, retrieve, provider=provider, model=model_override,
                 )
                 if video_id:
-                    SERVICE.save_ask_history(
+                    saved = SERVICE.save_ask_history(
                         {
                             "video_id": video_id,
                             "question": question,
@@ -2011,8 +2012,11 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                             "retrieved_chunks": result["retrieved_chunks"],
                             "sources": result["sources"],
                             "retrieval_details": retrieval["details"],
-                        }
+                        },
+                        deletion_count=deletion_count,
                     )
+                    if saved is None:
+                        result["warnings"].append("history_not_saved: source was deleted")
                 response = {
                     "ok": True,
                     "question": question,
@@ -2047,7 +2051,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                 {"ok": False, "error": {"code": "STORE_IMPORT_PENDING", "message": str(exc)}},
                 503,
             )
-        except ValueError as exc:
+        except (ValueError, OverflowError) as exc:
             self._json(
                 {"ok": False, "error": {"code": "INVALID_INPUT", "message": str(exc)}},
                 400,

@@ -1877,10 +1877,10 @@ def test_answer_route_alias_returns_grounded_answer_payload(monkeypatch):
                 "model": "gpt-4o-mini",
             }
 
-        def require_ask_history_writable(self):
-            pass
+        def require_ask_history_writable(self, video_id):
+            return 0
 
-        def save_ask_history(self, payload):
+        def save_ask_history(self, payload, *, deletion_count):
             saved_history.update(payload)
             return payload
 

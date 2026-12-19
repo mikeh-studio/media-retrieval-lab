@@ -69,12 +69,18 @@ Other processes see a snapshot from their first load. Reranking uses the
 in-memory feedback index, so pending feedback contributes no adjustment.
 See [configuration](../../docs/configuration.md) for recovery and export.
 
-Video deletion records a tombstone before saving the library. With imported
-history, it then removes the video's history and tombstone together. While
-import is pending, it leaves the tombstone for the import transaction.
-Recovery checks only marked videos, excludes history for those missing
-from the library and clears the marks in the same transaction. Videos still
-present keep their history. Deletion leaves search feedback intact.
+Video deletion holds `library_write_lock` and requires a completed Ask
+import. Under `ask_history_lock` it commits the history deletion, updates
+the cache, then removes and saves the video under `video_router_lock`.
+The SQLite transaction ends before the library save. If the history write
+fails, both remain. If the library save fails, retry deletion to remove
+the video. Its history is already gone. Search feedback stays intact.
+
+Scoped Ask requests capture a per-video deletion count before retrieval.
+The save checks it under `ask_history_lock`, without taking
+`library_write_lock`. A change skips the save and adds a warning to the
+answer, even after re-ingest. Counts live only in the serving process.
+Standalone history writes can still refer to unlisted videos.
 
 Ingest (including audio), OCR and eval generator jobs live in `self.store`.
 Treat snapshots as read-only and fetch again after updates. Each process holds

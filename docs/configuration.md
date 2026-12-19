@@ -76,9 +76,10 @@ Ask history is pending, video-scoped requests to `/v1/ask` and `/v1/answer`
 return 503 before retrieval or generation. Search still runs without
 feedback adjustments when feedback is unavailable.
 The other domain works independently. The server logs the count of invalid
-rows it skips, including records that cannot be encoded as UTF-8 JSON.
-If every row is invalid, the import stays pending. New feedback and Ask
-records that fail UTF-8 validation return HTTP 400 (`INVALID_INPUT`).
+rows it skips, including records with non-finite numbers (NaN or infinity)
+or invalid UTF-8. If every row is invalid, the import stays pending.
+New feedback and Ask records that fail these checks return HTTP 400
+(`INVALID_INPUT`).
 
 Run `mrl doctor --offline` to check for pending imports. The read-only
 `store` check warns when a source file exists without an import record,
@@ -98,14 +99,18 @@ mismatch is an error. Doctor also reports an error if a domain has rows
 without an import record, even when the JSON source is absent. Preserve
 the JSON and back up the database before investigating.
 
-Video deletion still works while Ask history is unavailable. After the
-library save succeeds, the server invalidates the video router before
-confirming the deletion in SQLite. If cleanup fails, loading Ask history
-discards the old questions for a confirmed deletion, even after re-ingest.
-Saving a new question for that ID first clears the old history and deletion
-mark in the same transaction as the new entry. For an unconfirmed deletion,
-recovery on load keeps the questions only if the saved library still contains
-the video. Deleting a video leaves its search feedback intact.
+Deleting a video also deletes its Ask history and leaves search feedback
+intact. A missing video returns 404 without touching history. If the Ask
+import is pending, deletion returns HTTP 503 (`STORE_IMPORT_PENDING`).
+Repair the import and restart before retrying.
+
+The server deletes history in SQLite before saving the library. If the
+history transaction fails, both the video and history remain. If the
+library save fails or the server crashes between the two steps, the video
+remains without its history. Retry deletion to remove the video. An Ask
+request already in progress still returns its answer with the warning
+`history_not_saved: source was deleted`, even if the same video ID has
+since been added again.
 
 Run these commands from the server checkout while using its Python environment.
 
@@ -120,11 +125,6 @@ snapshot. It skips domains awaiting import and reports that JSON is still
 their source. If SQLite contains rows for a domain without an import
 record, both import and export refuse to proceed. Backup includes committed
 SQLite changes even while the server is running.
-
-If a video deletion is pending, export still writes imported feedback but
-skips Ask history and exits with an error. Repair any unreadable history
-file, start the server and load Ask history to finish deletion. Retry the
-export in a fresh directory before rolling back.
 
 ### Roll back to a JSON-based version
 

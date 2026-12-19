@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import time
 import uuid
@@ -102,15 +103,28 @@ def fetch_video_title(video_id: str) -> Optional[str]:
     return None
 
 
+def _remove_and_save_video(library, video_id: str) -> None:
+    """Reload the saved manifest and index on failure, preserving the original error."""
+    try:
+        library.remove_video(video_id)
+        library.save()
+    except Exception:
+        try:
+            library.load()
+        except Exception:
+            logging.exception("Failed to reload library after deleting %s", video_id)
+        raise
+
+
 class IngestServiceMixin:
     """Ingest jobs, audio queue, video library operations, and ingest logs."""
 
     REQUIRES_HOST = (
         "_audio_ingest",
         "_delete_ask_history",
-        "_ensure_ask_history_loaded",
         "_library_source",
         "_mark_video_router_stale",
+        "ask_history_lock",
         "ask_history_summary",
         "engine",
         "ingest_job_store",
@@ -118,7 +132,7 @@ class IngestServiceMixin:
         "lock",
         "log_lock",
         "paths",
-        "store",
+        "require_ask_history_writable",
         "title_cache",
         "video_router_lock",
     )
@@ -217,36 +231,24 @@ class IngestServiceMixin:
         return results
 
     def delete_video(self, video_id: str):
+        """Delete the video's Ask history first, leaving search feedback intact."""
         with self.library_write_lock:
-            # Finish any recovery before creating our own tombstone. A
-            # missing video must still raise without marking unrelated history.
-            self._ensure_ask_history_loaded()
-            if video_id in self.engine.library.videos:
-                with self.store.transaction() as conn:
-                    conn.execute("""
-                        INSERT INTO deleted_sources (video_id, deleted_at) VALUES (?, ?)
-                        ON CONFLICT(video_id) DO UPDATE SET deleted_at = excluded.deleted_at
-                    """, (video_id, now_iso()))
-            # Hold the router lock through the save so an in-flight router
-            # build cannot write the deleted source's excerpts back.
-            saved = False
-            try:
-                with self.video_router_lock:
-                    self.engine.library.remove_video(video_id)
-                    self.engine.library.save()
-                    saved = True
-            finally:
-                if saved:
+            library = self.engine.library
+            if video_id not in library.videos:
+                raise KeyError(f"Video {video_id} not found in library.")
+            self.require_ask_history_writable()
+            # A history failure changes neither store. After commit, a crash
+            # or failed library save leaves the video without history. Retry
+            # the delete to finish. Keep scoped Asks out of the gap.
+            with self.ask_history_lock:
+                self._delete_ask_history(video_id)
+                try:
+                    # A concurrent router build must not republish removed excerpts.
+                    with self.video_router_lock:
+                        _remove_and_save_video(library, video_id)
+                finally:
                     self._mark_video_router_stale()
                     self.title_cache.pop(video_id, None)
-            # Keep a previous confirmation if a second deletion of the same
-            # ID fails. Re-ingesting a video cannot restore its old questions.
-            with self.store.transaction() as conn:
-                conn.execute(
-                    "UPDATE deleted_sources SET confirmed_at = ? WHERE video_id = ?",
-                    (now_iso(), video_id),
-                )
-            self._delete_ask_history(video_id)
 
     def append_ingest_log(
         self, *, level: str, event: str, message: str, **context
