@@ -323,31 +323,51 @@ class Database:
             with _guard_transaction(conn):
                 yield conn
 
-    def schema_status(self) -> dict:
-        """Report schema compatibility.
+    @contextmanager
+    def _inspection(self) -> Iterator[sqlite3.Connection]:
+        """Inspect without creating sidecars or updating a live WAL's reader marks."""
+        path = self.path.resolve()
+        wal = Path(f"{path}-wal")
+        if wal.exists() and not Path(f"{path}-shm").exists():
+            raise StoreError("SQLite WAL needs recovery before schema inspection")
+        # A checkpointed database needs no WAL access. Opening an empty
+        # WAL with a private index can remove the sidecar on close.
+        if not wal.exists() or wal.stat().st_size == 0:
+            with self._connect(path, options="mode=ro&immutable=1") as conn:
+                yield conn
+            return
 
-        This never creates the database or modifies the database or WAL contents.
-        A read-only open after an unclean shutdown may rebuild shared memory (-shm).
-        """
+        # Even mode=ro normally writes to -shm. On POSIX use a private,
+        # in-memory WAL index for inspection only. No locks protect this
+        # snapshot, so refuse a result if either file changed during the read.
+        def signature():
+            return [(st.st_ino, st.st_size, st.st_mtime_ns) for st in (path.stat(), wal.stat())]
+
+        before = signature()
+        uri = f"{path.as_uri()}?mode=ro&vfs=unix-none"
+        with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as conn:
+            conn.execute("PRAGMA locking_mode = EXCLUSIVE")
+            conn.execute("PRAGMA query_only = ON")
+            yield conn
+        if signature() != before:
+            raise StoreError("Store changed during inspection. Retry doctor.")
+
+    def schema_status(self, *, include_imports: bool = False) -> dict:
+        """Report compatibility and optionally the ledger from one read-only snapshot."""
         migrations = _load_migrations(self._migrations_dir)
         exists = self.path.exists()
         version, state = 0, "missing"
+        domains = set()
         if exists:
-            # Even mode=ro can create WAL sidecars. A checkpointed database
-            # needs none, but immutable would hide commits in a live WAL.
-            path = self.path.resolve()
-            if Path(f"{path}-wal").exists():
-                if not Path(f"{path}-shm").exists():
-                    raise StoreError("SQLite WAL needs recovery before schema inspection")
-                options = "mode=ro"
-            else:
-                # A writer starting between the WAL check and this immutable read
-                # can briefly make only this report stale or unreadable.
-                options = "mode=ro&immutable=1"
-            with self._connect(path, options=options) as conn:
+            with self._inspection() as conn:
                 conn.execute("BEGIN")
                 version, state = _schema(conn, migrations)
-        return {"exists": exists, "version": version, "latest": len(migrations), "state": state}
+                if include_imports and version and state in {"behind", "current"}:
+                    domains = {row[0] for row in conn.execute("SELECT domain FROM imports")}
+        report = {"exists": exists, "version": version, "latest": len(migrations), "state": state}
+        if include_imports:
+            report["imports"] = sorted(domains)
+        return report
 
     def backup(self, dest_path: Path | str) -> None:
         """Copy the existing database as-is without overwriting a previous backup."""

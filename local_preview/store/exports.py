@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from .database import Database, StoreError
-from .history import imported, read_ask_history, read_feedback, write_private
+from .history import imported, read_ask_history, read_feedback, require_empty_domain, write_private
 
 
 def export_json(store: Database, directory: Path) -> dict[str, Path | None]:
@@ -13,15 +13,18 @@ def export_json(store: Database, directory: Path) -> dict[str, Path | None]:
     destinations = {}
     with store.read(migrate=False) as conn:
         # Older, read-only snapshots predate both history and tombstones.
+        has_history = conn.execute("PRAGMA user_version").fetchone()[0] >= 3
         pending = (
-            conn.execute("PRAGMA user_version").fetchone()[0] >= 3
+            has_history
             and conn.execute("SELECT 1 FROM deleted_sources LIMIT 1").fetchone() is not None
         )
         for domain, read in (("search_feedback", read_feedback), ("ask_history", read_ask_history)):
-            if domain == "ask_history" and pending:
-                continue
             if not imported(conn, domain):
+                if has_history:
+                    require_empty_domain(conn, domain)
                 destinations[domain] = None
+                continue
+            if domain == "ask_history" and pending:
                 continue
             path = directory / f"{domain}.json"
             if path.exists() or path.is_symlink():

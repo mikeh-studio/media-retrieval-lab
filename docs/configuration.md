@@ -65,12 +65,23 @@ before importing the records. Ask retains the 20 newest entries per video.
 The original files stay in place. After a successful import the server
 ignores them, even if they change. A missing file counts as an empty import.
 
-If a file cannot be parsed, the server logs the error and continues with
-the rows in SQLite. Repair the file and restart the server to retry on next
-use. A file label replaces a saved label only when its `updated_at` (or
-`created_at` as a fallback) is strictly newer. When merging Ask history
-with saved questions for the same video, entries without a source date
-keep an empty `created_at` and rank last under the 20-entry limit.
+If a file is unreadable or normalization fails, the affected domain stays
+empty and rejects writes with HTTP 503 (`STORE_IMPORT_PENDING`). Search
+still runs without feedback adjustments when feedback is unavailable.
+The other domain works independently. The server logs the count of invalid
+rows it skips. If every row is invalid, the import stays pending.
+
+Run `mrl doctor --offline` to check for pending imports. The read-only
+`store` check warns when a source file exists without an import record,
+including before the server first uses that domain. Check the server log,
+repair the named file or move it somewhere safe, then restart. The server
+retries on first use. Moving the file lets the server use a legacy file if
+present or complete an empty import if neither file exists.
+
+Video deletion still works while Ask history is unavailable. On import,
+the server excludes history for marked videos that are gone from the
+library. It keeps history for videos whose deletion failed. Deleting a
+video leaves its search feedback intact.
 
 Run these commands from the server checkout while using its Python environment.
 
@@ -82,9 +93,10 @@ mrl store backup --out ~/mrl-backup.sqlite3
 Both commands use the server's data root, require an existing database
 and refuse to overwrite files. Export writes private JSON files from one
 snapshot. It skips domains awaiting import and reports that JSON is still
-their source. If an import failed, repair and retry it before rollback so
-the export includes subsequent writes. Backup includes committed SQLite
-changes even while the server is running.
+their source. If SQLite contains rows for a domain without an import
+record, both import and export refuse to proceed. Preserve the JSON and
+back up the database before investigating. Backup includes committed
+SQLite changes even while the server is running.
 
 If a video deletion is pending, export still writes imported feedback but
 skips Ask history and exits with an error. Repair any unreadable history

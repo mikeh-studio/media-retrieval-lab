@@ -63,6 +63,7 @@ from local_preview.evidence_workspace import (  # noqa: E402
 from local_preview.novelty import NoveltyError  # noqa: E402
 from local_preview.runtime_paths import RuntimePaths  # noqa: E402
 from local_preview.store import Database  # noqa: E402
+from local_preview.store.history import StoreUnavailableError  # noqa: E402
 from local_preview.store.owners import JobOwner  # noqa: E402
 from local_preview.stt.base import capabilities as stt_capabilities  # noqa: E402
 from local_preview.subscription_ingest import (  # noqa: E402
@@ -346,6 +347,8 @@ class LocalRAGService(
         self.ask_history_lock = threading.Lock()
         self.ask_history: Dict[str, List[dict]] = {}
         self.log_lock = threading.Lock()
+        self._feedback_import_error = None
+        self._ask_history_import_error = None
         self._feedback_loaded = False
         self._ask_history_loaded = False
         # Pre-warm the cross-encoder off the request path when reranking is
@@ -1287,6 +1290,11 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                 },
                 502,
             )
+        except StoreUnavailableError as exc:
+            self._json(
+                {"ok": False, "error": {"code": "STORE_IMPORT_PENDING", "message": str(exc)}},
+                503,
+            )
         except ValueError as exc:
             self._json(
                 {"ok": False, "error": {"code": "INVALID_INPUT", "message": str(exc)}},
@@ -2038,6 +2046,11 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                     "error": {"code": exc.code, "message": str(exc)},
                 },
                 exc.status,
+            )
+        except StoreUnavailableError as exc:
+            self._json(
+                {"ok": False, "error": {"code": "STORE_IMPORT_PENDING", "message": str(exc)}},
+                503,
             )
         except ValueError as exc:
             self._json(

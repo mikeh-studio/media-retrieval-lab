@@ -16,7 +16,8 @@ from uuid import UUID
 import pytest
 
 from local_preview.runtime_paths import RuntimePaths
-from local_preview.store import Database
+from local_preview.store import Database, StoreError
+from local_preview.store.history import StoreUnavailableError
 
 
 @pytest.fixture(autouse=True)
@@ -134,6 +135,18 @@ def test_import_matches_legacy_loaders_and_exports(tmp_path, monkeypatch):
     assert restarted.list_ask_history(limit=100) == listed
 
 
+def test_normal_import_duplicate_uses_file_order_for_missing_date(tmp_path, monkeypatch):
+    service = host(tmp_path)
+    service.paths.runtime_dir.mkdir()
+    monkeypatch.setattr("local_preview.services.feedback.now_iso", lambda: "2026-02-01")
+    service.paths.feedback_file.write_text(json.dumps([
+        dict(REVIEW, id="undated"),
+        dict(REVIEW, id="last", created_at="2026-01-01"),
+    ]))
+    row, = service.list_search_feedback()
+    assert row["id"] == "last"
+
+
 def test_missing_files_are_recorded_independently(tmp_path):
     service = host(tmp_path)
     assert service.list_ask_history() == []
@@ -149,36 +162,105 @@ def test_missing_files_are_recorded_independently(tmp_path):
         ]
 
 
-def test_retry_bad_files_merges_writes_and_caps_history(tmp_path, caplog):
+@pytest.mark.parametrize("operation", ["save", "delete", "ask"])
+def test_pending_import_http_errors_and_restart(tmp_path, monkeypatch, operation):
+    from local_preview import local_api
+
     service = host(tmp_path)
+    monkeypatch.setattr(local_api, "SERVICE", service)
     paths = service.paths
     paths.runtime_dir.mkdir()
-    paths.feedback_file.write_bytes(b"{")
-    paths.ask_history_file.write_bytes(b"\xff")
-    saved = service.save_search_feedback(REVIEW)
-    service.save_search_feedback(dict(REVIEW, chunk_index=1))
-    question = service.save_ask_history({"video_id": "v", "question": "recent", "created_at": "2099"})
-    assert "search_feedback" in caplog.text and "ask_history" in caplog.text
-    assert paths.feedback_file.read_bytes() == b"{"
-    assert paths.ask_history_file.read_bytes() == b"\xff"
+    paths.legacy_dir.mkdir()
+    ask = operation == "ask"
+    source = paths.legacy_ask_history_file if ask else paths.feedback_file
+    source.write_bytes(b"\xff" if ask else b"{")
+    if ask:
+        assert service.list_ask_history() == []
+        service.save_search_feedback(REVIEW)
+        service.retrieve = Mock(return_value={"retrieval_mode": "dense", "details": {}, "results": []})
+        service.ask_with_sources = Mock(return_value={
+            "provider": "chatgpt", "model": "test", "status": "answered",
+            "confidence": "high", "answer": "a", "citations": [], "warnings": [],
+            "retrieved_chunks": [], "sources": [],
+        })
+    else:
+        service._dense_search = lambda query, k, language: [
+            {"video_id": "v", "chunk_index": 0, "score": 0.5, "rank": 1}
+        ]
+        result = service.retrieve("boat", k=1, retrieval_mode="dense", feedback_tuning=True)
+        row, = result["results"]
+        assert row["score"] == 0.5 and row["feedback_adjustment"] == 0
+        assert not row["feedback_signal"]["applied"] and service.list_search_feedback() == []
+        service.save_ask_history({"video_id": "v", "question": "independent"})
+
+    replies = []
+    payload = {"question": "new", "video_id": "v", "agentic": False} if ask else REVIEW
+    request = SimpleNamespace(
+        path="/v1/ask" if ask else "/v1/feedback/search-review?video_id=v",
+        _read_json_body=lambda: payload,
+        _json=lambda body, status=200: replies.append((status, body)),
+    )
+    handler = local_api.Handler.do_DELETE if operation == "delete" else local_api.Handler.do_POST
+    handler(request)
+    (status, body), = replies
+    assert status == 503
+    message = body["error"]["message"]
+    assert body == {"ok": False, "error": {"code": "STORE_IMPORT_PENDING", "message": message}}
+    assert f"repair or move {source}, then restart" in message
+    assert source.read_bytes() == (b"\xff" if ask else b"{")
     assert not paths.backups_dir.exists()
+    domain = source.stem
     with service.store.read() as conn:
-        assert conn.execute("SELECT * FROM imports").fetchall() == []
-    assert host(tmp_path).list_ask_history() == [question]
-    paths.feedback_file.write_text(json.dumps({
-        "older": dict(REVIEW, updated_at="2000-01-01", label="not_relevant"),
-        "newer": dict(REVIEW, updated_at="2099-01-01", chunk_index=1, label="not_relevant"),
-    }))
-    paths.ask_history_file.write_text(json.dumps({"v": legacy_history()["b"]}))
+        assert not conn.execute("SELECT 1 FROM imports WHERE domain=?", (domain,)).fetchone()
+        assert not conn.execute(f"SELECT 1 FROM {domain}").fetchone()
+
+    source.write_text(json.dumps({"v": [{"question": "old"}]} if ask else [REVIEW]))
     restarted = host(tmp_path)
-    new, old = restarted.list_search_feedback()
-    assert old["id"] == saved["id"] and old["label"] == "relevant"
-    assert new["label"] == "not_relevant"
-    rows = restarted.list_ask_history(limit=100)
-    assert len(rows) == 20 and rows[0] == question and rows[-1]["question"] == "Q4"
-    with restarted.store.read() as conn:
-        assert conn.execute("SELECT count(*) FROM imports").fetchone() == (2,)
-        assert conn.execute("SELECT count(*) FROM ask_history").fetchone() == (20,)
+    if ask:
+        old, = restarted.list_ask_history()
+        assert old["question"] == "old" and old["created_at"]
+        restarted.save_ask_history({"video_id": "v", "question": "new"})
+        assert len(host(tmp_path).list_ask_history()) == 2
+    else:
+        old, = restarted.list_search_feedback()
+        assert old["query"] == "boat"
+        restarted.save_search_feedback(dict(REVIEW, chunk_index=1))
+        assert restarted.delete_search_feedback(video_id="v") == 2
+        assert host(tmp_path).list_search_feedback() == []
+
+
+@pytest.mark.parametrize("operation", ["save", "delete", "ask"])
+def test_pending_writes_never_open_store(tmp_path, monkeypatch, operation):
+    service = host(tmp_path)
+    service.paths.runtime_dir.mkdir()
+    service.paths.feedback_file.write_text("{")
+    service.paths.ask_history_file.write_text("{")
+    assert service.list_search_feedback() == service.list_ask_history() == []
+    monkeypatch.setattr(service.store, "read", Mock(side_effect=AssertionError("read")))
+    monkeypatch.setattr(service.store, "transaction", Mock(side_effect=AssertionError("write")))
+    with pytest.raises(StoreUnavailableError, match="repair or move"):
+        if operation == "ask":
+            service.save_ask_history({"video_id": "v", "question": "q"})
+        elif operation == "delete":
+            service.delete_search_feedback(video_id="v")
+        else:
+            service.save_search_feedback(REVIEW)
+
+
+@pytest.mark.parametrize("domain", ["search_feedback", "ask_history"])
+def test_writes_require_ledger_even_after_store_change(tmp_path, domain):
+    service = host(tmp_path)
+    service.list_search_feedback()
+    service.list_ask_history()
+    with service.store.transaction() as conn:
+        conn.execute("DELETE FROM imports WHERE domain=?", (domain,))
+    with pytest.raises(StoreUnavailableError, match=domain):
+        if domain == "search_feedback":
+            service.save_search_feedback(REVIEW)
+        else:
+            service.save_ask_history({"video_id": "v", "question": "q"})
+    with service.store.read() as conn:
+        assert not conn.execute(f"SELECT 1 FROM {domain}").fetchone()
 
 
 def _race_import(root, barrier):
@@ -376,21 +458,41 @@ def test_empty_library_and_unknown_delete_preserve_history(tmp_path):
     assert host(tmp_path).list_ask_history() == [row]
 
 
-def test_delete_survives_failed_history_import(tmp_path):
+@pytest.mark.parametrize("save_failed", [False, True])
+def test_delete_survives_failed_history_import(tmp_path, monkeypatch, save_failed):
     library = SimpleNamespace(videos={"v": {}}, save=Mock())
     library.remove_video = library.videos.pop
     service = host(tmp_path, library)
     path = service.paths.ask_history_file
     path.parent.mkdir()
     path.write_text("{")
-    service.save_ask_history({"video_id": "v", "question": "saved during outage"})
-    service.delete_video("v")
-    assert host(tmp_path).list_ask_history() == []  # Another failed attempt.
-    path.write_text(json.dumps({"v": [{"question": "deleted"}], "a": [{"question": "kept"}]}))
-    assert [r["question"] for r in host(tmp_path).list_ask_history()] == ["kept"]
+    service.save_search_feedback(REVIEW)
+    assert service.list_ask_history() == []
+    if save_failed:
+        library.save.side_effect = RuntimeError("save failed")
+        with pytest.raises(RuntimeError, match="save failed"):
+            service.delete_video("v")
+    else:
+        transaction = Mock(wraps=service.store.transaction)
+        monkeypatch.setattr(service.store, "transaction", transaction)
+        service.delete_video("v")
+        assert "v" not in library.videos
+        transaction.assert_called_once()  # Tombstone only, no history write.
+    library.save.assert_called_once()
+    with service.store.read() as conn:
+        assert conn.execute("SELECT video_id FROM deleted_sources").fetchall() == [("v",)]
+        assert not conn.execute("SELECT 1 FROM ask_history").fetchone()
+    persisted = SimpleNamespace(videos={"v": {}} if save_failed else {})
+    assert host(tmp_path, persisted).list_ask_history() == []
+    path.write_text(json.dumps({"v": [{"question": "marked"}], "a": [{"question": "kept"}]}))
+    restarted = host(tmp_path, persisted)
+    questions = {row["question"] for row in restarted.list_ask_history()}
+    assert questions == ({"kept", "marked"} if save_failed else {"kept"})
+    assert restarted.list_search_feedback()[0]["video_id"] == "v"
     with service.store.read() as conn:
         assert conn.execute("SELECT * FROM deleted_sources").fetchall() == []
-        assert conn.execute("SELECT row_count FROM imports WHERE domain='ask_history'").fetchone() == (1,)
+        count = conn.execute("SELECT row_count FROM imports WHERE domain='ask_history'").fetchone()
+        assert count == (len(questions),)
 
 
 def test_history_import_and_tombstone_cleanup_are_atomic(tmp_path):
@@ -412,57 +514,60 @@ def test_history_import_and_tombstone_cleanup_are_atomic(tmp_path):
         assert conn.execute("SELECT video_id FROM deleted_sources").fetchall() == [("v",)]
 
 
-def test_retry_ignores_undated_feedback(tmp_path, monkeypatch):
+@pytest.mark.parametrize("domain", ["search_feedback", "ask_history"])
+@pytest.mark.parametrize("all_bad", [False, True])
+def test_skipped_rows_warn_and_total_failure_retries(tmp_path, caplog, domain, all_bad):
     service = host(tmp_path)
-    path = service.paths.feedback_file
-    path.parent.mkdir()
-    path.write_text("{")
-    monkeypatch.setattr("local_preview.services.feedback.now_iso", lambda: "2026-01-01")
-    saved = service.save_search_feedback(REVIEW)
-    monkeypatch.setattr("local_preview.services.feedback.now_iso", lambda: "2026-02-01")
-    path.write_text(json.dumps([dict(REVIEW, label="not_relevant")]))
-    row, = host(tmp_path).list_search_feedback()
-    assert (row["id"], row["label"]) == (saved["id"], "relevant")
+    service.paths.runtime_dir.mkdir()
+    path = service.paths.runtime_dir / f"{domain}.json"
+    ask = domain == "ask_history"
+    valid = {"question": "q"} if ask else REVIEW
+    bad = {"question": "bad", "k": "invalid"} if ask else dict(REVIEW, start="bad")
+    rows = [None, bad] if all_bad else [None, bad, valid]
+    path.write_text(json.dumps({"v": rows} if ask else rows))
+    listed = service.list_ask_history() if ask else service.list_search_feedback()
+    assert len(listed) == (0 if all_bad else 1)
     with service.store.read() as conn:
-        assert conn.execute("SELECT row_count FROM imports").fetchone() == (0,)
+        assert conn.execute("SELECT row_count FROM imports").fetchall() == ([] if all_bad else [(1,)])
+    assert any(domain in r.message and "skipped 2" in r.message.lower()
+               for r in caplog.records if r.levelname == "WARNING")
+    if all_bad:
+        with pytest.raises(StoreUnavailableError, match="repair or move"):
+            if ask:
+                service.save_ask_history({"video_id": "v", "question": "q"})
+            else:
+                service.save_search_feedback(REVIEW)
+        path.write_text(json.dumps({"v": [valid]} if ask else [valid]))
+        restarted = host(tmp_path)
+        assert len(restarted.list_ask_history() if ask else restarted.list_search_feedback()) == 1
 
 
-def test_retry_counts_only_newer_feedback(tmp_path, monkeypatch):
-    service = host(tmp_path)
-    path = service.paths.feedback_file
-    path.parent.mkdir()
-    path.write_text("{")
-    monkeypatch.setattr("local_preview.services.feedback.now_iso", lambda: "2026-01-01")
-    for i in range(3):
-        service.save_search_feedback(dict(REVIEW, chunk_index=i))
-    path.write_text(json.dumps([
-        dict(REVIEW, chunk_index=i, label="not_relevant", created_at=date)
-        for i, date in enumerate(["2025-01-01", "2026-01-01", "2026-01-02"])
-    ]))
-    assert [r["chunk_index"] for r in host(tmp_path).list_search_feedback(label="not_relevant")] == [2]
+@pytest.mark.parametrize("domain", ["search_feedback", "ask_history"])
+@pytest.mark.parametrize("operation", ["export", "import"])
+def test_refuse_untracked_domain_rows(tmp_path, monkeypatch, capsys, domain, operation):
+    from local_preview import cli
+
+    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
+    service = host(tmp_path / "data")
+    service.save_search_feedback(REVIEW)
+    service.save_ask_history({"video_id": "v", "question": "q"})
+    with service.store.transaction() as conn:
+        conn.execute("DELETE FROM imports WHERE domain=?", (domain,))
+    if operation == "export":
+        out = tmp_path / "out"
+        assert cli.main(["store", "export", "--out", str(out)]) == 1
+        assert domain in capsys.readouterr().err
+        assert not out.exists()
+    else:
+        restarted = host(service.paths.data_dir)
+        with pytest.raises(StoreError, match=domain):
+            if domain == "ask_history":
+                restarted.list_ask_history()
+            else:
+                restarted.list_search_feedback()
     with service.store.read() as conn:
-        assert conn.execute("SELECT row_count FROM imports").fetchone() == (1,)
-
-
-def test_retry_undated_questions_cannot_evict_saved_history(tmp_path, monkeypatch):
-    service = host(tmp_path)
-    path = service.paths.ask_history_file
-    path.parent.mkdir()
-    path.write_text("{")
-    saved = service.save_ask_history({"video_id": "v", "question": "saved", "created_at": "2026-01-01"})
-    monkeypatch.setattr("local_preview.services.ask.now_iso", lambda: "2026-02-01")
-    path.write_text(json.dumps({"v": [{"question": str(i)} for i in range(20)]}))
-    rows = host(tmp_path).list_ask_history()
-    assert saved in rows
-    assert [r["question"] for r in rows if r != saved] == list(map(str, range(19)))
-    assert all(row.keys() == saved.keys() for row in rows)
-    with service.store.read() as conn:
-        assert conn.execute("SELECT row_count FROM imports").fetchone() == (19,)
-    # The next save must not evict the same question via a synthetic date.
-    restarted = host(tmp_path)
-    restarted.save_ask_history({"video_id": "v", "question": "next"})
-    assert saved in restarted.list_ask_history()
-    assert saved in host(tmp_path).list_ask_history()
+        assert not conn.execute("SELECT 1 FROM imports WHERE domain=?", (domain,)).fetchone()
+        assert conn.execute(f"SELECT count(*) FROM {domain}").fetchone() == (1,)
 
 
 @pytest.mark.parametrize("imported", [True, False])
@@ -474,7 +579,9 @@ def test_export_blocks_pending_deletion_but_exports_feedback(tmp_path, monkeypat
     service.save_search_feedback(REVIEW)
     if not imported:
         service.paths.ask_history_file.write_text("{")
-    service.save_ask_history({"video_id": "v", "question": "pending"})
+    else:
+        service.save_ask_history({"video_id": "v", "question": "pending"})
+    service.list_ask_history()
     with service.store.transaction() as conn:
         conn.execute("INSERT INTO deleted_sources VALUES ('v', 'today')")
     out = tmp_path / "out"

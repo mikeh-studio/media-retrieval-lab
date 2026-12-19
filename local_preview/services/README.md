@@ -57,15 +57,24 @@ Read runtime, cache, and legacy locations from `self.paths`, the immutable
 
 Search feedback and Ask history live in `self.store`. Each process loads each
 cache on first use under its domain lock, importing runtime or legacy JSON
-once if needed. The server process writes changes and updates its caches
-after commit. Other processes see a snapshot from their first load. Reranking
-uses the in-memory feedback index. See [configuration](../../docs/configuration.md)
-for backups, export and rollback.
+once if needed. The import ledger entry and rows commit together. An
+unreadable source or failed normalization leaves the domain unclaimed.
+The loader logs skipped rows and treats an entirely invalid file as a
+failure. That process caches an empty result and rejects domain writes
+with `StoreUnavailableError` (HTTP 503, `STORE_IMPORT_PENDING`). Repair or
+move the file and restart to retry on first use.
 
-Video deletion records a tombstone before saving the library, then removes
-the video's Ask history and tombstone together. On first load, Ask checks
-only marked videos against the library. A video still present keeps its
-history. Deletion leaves search feedback intact.
+After import, the server updates its cache only after each write commits.
+Other processes see a snapshot from their first load. Reranking uses the
+in-memory feedback index, so pending feedback contributes no adjustment.
+See [configuration](../../docs/configuration.md) for recovery and export.
+
+Video deletion records a tombstone before saving the library. With imported
+history, it then removes the video's history and tombstone together. While
+import is pending, it leaves the tombstone for the import transaction.
+Recovery checks only marked videos, excludes history for those missing
+from the library and clears the marks in the same transaction. Videos still
+present keep their history. Deletion leaves search feedback intact.
 
 Ingest (including audio), OCR and eval generator jobs live in `self.store`.
 Treat snapshots as read-only and fetch again after updates. Each process holds

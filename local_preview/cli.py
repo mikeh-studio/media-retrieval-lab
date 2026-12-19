@@ -237,19 +237,33 @@ def _check_store(add):
         if error:
             add("store", "error", error)
             return
-        report = Database(paths.database_file).schema_status()
+        report = Database(paths.database_file).schema_status(include_imports=True)
         state = report["state"]
-        if state == "missing":
-            add("store", "ok", "not created yet")
-        elif state == "current":
-            add("store", "ok", f"schema v{report['version']}")
-        elif state == "behind":
-            add("store", "warn", "will migrate on first use")
-        elif state == "newer":
+        if state == "newer":
             detail = f"schema v{report['version']} is newer than supported v{report['latest']}"
             add("store", "error", detail)
-        else:
+            return
+        if state == "mismatch":
             add("store", "error", "migration checksum or version history mismatch")
+            return
+
+        detail = {
+            "missing": "not created yet",
+            "current": f"schema v{report['version']}",
+            "behind": "will migrate on first use",
+        }[state]
+        pending = []
+        for domain, primary, legacy in (
+            ("search_feedback", paths.feedback_file, paths.legacy_feedback_file),
+            ("ask_history", paths.ask_history_file, paths.legacy_ask_history_file),
+        ):
+            if domain in report["imports"]:
+                continue
+            source = primary if primary.exists() else legacy
+            if source.exists():
+                pending.append(f"{domain}: import pending ({source}, see the server log)")
+        status = "warn" if pending or state == "behind" else "ok"
+        add("store", status, ". ".join([detail, *pending]))
     except (StoreError, sqlite3.Error) as exc:
         add("store", "error", f"cannot inspect schema ({type(exc).__name__}: {exc})")
     except Exception as exc:

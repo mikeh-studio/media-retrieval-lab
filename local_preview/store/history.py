@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from .database import Database
+from .database import Database, StoreError
 
 logger = logging.getLogger(__name__)
 
@@ -32,15 +32,43 @@ def imported(conn: sqlite3.Connection, domain: str) -> bool:
     return conn.execute("SELECT 1 FROM imports WHERE domain = ?", (domain,)).fetchone() is not None
 
 
+class StoreUnavailableError(StoreError):
+    """A domain cannot accept writes until its JSON import succeeds."""
+
+
+def require_imported(conn: sqlite3.Connection, domain: str) -> None:
+    """Recheck the ledger inside a write in case the database was replaced."""
+    if not imported(conn, domain):
+        raise StoreUnavailableError(
+            f"{domain}: import pending. Please repair or move {domain}.json, then restart."
+        )
+
+
+def require_empty_domain(conn: sqlite3.Connection, domain: str) -> None:
+    """Never combine untracked SQLite rows with JSON or omit them on export."""
+    if domain not in {"search_feedback", "ask_history"}:
+        raise ValueError(f"Unknown history domain: {domain}")
+    if conn.execute(f"SELECT 1 FROM {domain} LIMIT 1").fetchone():
+        raise StoreError(f"{domain} has SQLite rows without an import ledger entry")
+
+
+def check_skipped_rows(domain: str, skipped: int, normalized: dict) -> None:
+    """Distinguish an empty source from a failed normalization."""
+    if skipped:
+        logger.warning("%s: skipped %d invalid rows", domain, skipped)
+        if not normalized:
+            raise ValueError(f"No valid rows in {domain}")
+
+
 def import_json_once(
     store: Database, domain: str, backups_dir: Path, *,
     source: Callable[[], Path | None], normalize: Callable,
     insert: Callable[[sqlite3.Connection, dict], int],
-) -> bool:
-    """Back up the exact bytes first. Return True only for the winning importer."""
+) -> str | None:
+    """Return a write-blocking message on source failure, otherwise None."""
     with store.read() as conn:
         if imported(conn, domain):
-            return False
+            return None
 
     records = {}
     backup = None
@@ -50,9 +78,10 @@ def import_json_once(
         if path is not None:
             data = path.read_bytes()
             records = normalize(json.loads(data.decode("utf-8")))
-    except Exception:
+    except Exception as exc:
         logger.exception("Cannot import %s from %s. Will retry on next start.", domain, path)
-        return False
+        source_name = path or getattr(exc, "filename", None) or f"{domain}.json"
+        return f"{domain}: import pending. Please repair or move {source_name}, then restart."
     if path is not None:
         while True:
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
@@ -67,6 +96,7 @@ def import_json_once(
     with store.transaction() as conn:
         # Another process may have finished while we prepared the input.
         if not imported(conn, domain):
+            require_empty_domain(conn, domain)
             # Claim the domain before reconciling deletions. The claim, rows
             # and final count roll back together on any failure.
             conn.execute("""
@@ -76,12 +106,12 @@ def import_json_once(
                   json.dumps([str(path)] if path else [])))
             count = insert(conn, records)
             conn.execute("UPDATE imports SET row_count = ? WHERE domain = ?", (count, domain))
-            return True
+            return None
 
     if backup is not None:
         (backup / path.name).unlink()
         backup.rmdir()
-    return False
+    return None
 
 
 def read_feedback(conn: sqlite3.Connection) -> dict[str, dict]:
@@ -92,6 +122,7 @@ def read_feedback(conn: sqlite3.Connection) -> dict[str, dict]:
 
 
 def upsert_feedback(conn: sqlite3.Connection, record: dict) -> None:
+    require_imported(conn, "search_feedback")
     conn.execute("""
         INSERT INTO search_feedback (key, video_id, updated_at, record) VALUES (?, ?, ?, ?)
         ON CONFLICT(key) DO UPDATE SET video_id = excluded.video_id,
@@ -112,6 +143,7 @@ def read_ask_history(conn: sqlite3.Connection) -> dict[str, list[dict]]:
 
 def insert_history(conn: sqlite3.Connection, video_id: str, rows: list[dict], limit: int) -> None:
     """Insert oldest first so id DESC breaks ties in the original list order."""
+    require_imported(conn, "ask_history")
     conn.executemany(
         "INSERT INTO ask_history (video_id, created_at, record) VALUES (?, ?, ?)",
         ((video_id, row["created_at"], json.dumps(row)) for row in reversed(rows)),

@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from queue import Queue
 import socket
+import sqlite3
 import sys
 import tomllib
 from types import SimpleNamespace
@@ -231,6 +232,50 @@ def test_doctor_store(doctor, tmp_path, monkeypatch, state, status, detail):
     else:
         assert list(path.parent.iterdir()) == [path]
         assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("state", ["missing", "current", "empty_wal", "live_wal"])
+def test_doctor_pending_imports_are_read_only(doctor, tmp_path, monkeypatch, state):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    runtime = tmp_path / "data" / "runtime"
+    runtime.mkdir(parents=True)
+    db = Database(runtime / "mrl.sqlite3")
+    feedback = runtime / "search_feedback.json"
+    history = runtime / "ask_history.json"
+    feedback.write_text("{")
+    history.write_text("{}")
+
+    def snapshot():
+        return {p: (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+                for p in runtime.rglob("*")}
+
+    def check():
+        before = snapshot()
+        result = doctor(0)["store"]
+        assert snapshot() == before
+        return result
+
+    if state == "missing":
+        report = check()
+        assert report["status"] == "warn"
+        assert "ask_history: import pending" in report["detail"]
+        assert not db.path.exists()
+    db.migrate()
+    with closing(sqlite3.connect(db.path)) as writer:
+        writer.execute("INSERT INTO imports VALUES ('ask_history', 'today', NULL, '[]', 0)")
+        writer.commit()
+        if state == "empty_wal":
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        elif state != "live_wal":
+            writer.close()
+        report = check()
+        assert report["status"] == "warn"
+        assert "search_feedback: import pending" in report["detail"]
+        assert "runtime/search_feedback.json" in report["detail"]
+        assert "ask_history" not in report["detail"]
+    with db.transaction() as conn:
+        conn.execute("INSERT INTO imports VALUES ('search_feedback', 'today', NULL, '[]', 0)")
+    assert check()["status"] == "ok"
 
 
 def test_doctor_rejects_runtime_file(doctor, tmp_path, monkeypatch):

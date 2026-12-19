@@ -19,7 +19,14 @@ from local_preview.services.search import (
     lexical_token_version,
     normalize_language,
 )
-from local_preview.store.history import import_json_once, read_feedback, upsert_feedback
+from local_preview.store.history import (
+    StoreUnavailableError,
+    check_skipped_rows,
+    import_json_once,
+    read_feedback,
+    require_imported,
+    upsert_feedback,
+)
 from multilingual.source_model import timestamp_url
 
 
@@ -38,6 +45,7 @@ class FeedbackServiceMixin:
 
     REQUIRES_HOST = (
         "_chunk_identity",
+        "_feedback_import_error",
         "_feedback_loaded",
         "_infer_query_language",
         "_library_source",
@@ -68,15 +76,17 @@ class FeedbackServiceMixin:
         with self.feedback_lock:
             if self._feedback_loaded:
                 return
-            import_json_once(
+            self._feedback_import_error = import_json_once(
                 self.store, "search_feedback", self.paths.backups_dir,
                 source=lambda: self._resolve_existing_path(
                     self.paths.feedback_file, self.paths.legacy_feedback_file
                 ),
                 normalize=self._normalize_feedback_file, insert=self._import_feedback,
             )
-            with self.store.read() as conn:
-                records = read_feedback(conn)
+            records = {}
+            if not self._feedback_import_error:
+                with self.store.read() as conn:
+                    records = read_feedback(conn)
             # The active lexical tokenizer can change between server starts.
             for key, record in records.items():
                 if record.get("token_version") != lexical_token_version():
@@ -89,38 +99,39 @@ class FeedbackServiceMixin:
         if not isinstance(raw, (dict, list)):
             raise ValueError("Expected a feedback object or list")
         normalized = {}
+        source_rows = {}
+        skipped = 0
         for row in raw.values() if isinstance(raw, dict) else raw:
             try:
                 record = self._normalize_feedback_record(row)
             except (TypeError, ValueError, OverflowError):
-                continue
+                record = None
             if not record:
+                skipped += 1
                 continue
-            # Never compare a generated default timestamp with a saved label.
-            current = self._feedback_date(row)
-            existing = normalized.get(record["key"])
-            # Query-less duplicates collapse to one key. Later file order
-            # wins unless both dates parse and the existing row is newer.
-            if existing:
-                previous, _ = existing
+            # Resolve duplicates within this file using only source dates.
+            # Generated defaults must not override file order.
+            key = record["key"]
+            if key in source_rows:
+                previous = self._feedback_date(source_rows[key])
+                current = self._feedback_date(row)
                 if previous and current and previous > current:
                     continue
-            normalized[record["key"]] = (current, record)
+            source_rows[key] = row
+            normalized[key] = record
+        check_skipped_rows("search_feedback", skipped, normalized)
         return normalized
 
-    def _import_feedback(self, conn, records: dict) -> int:
-        written = 0
-        for key, (current, record) in records.items():
-            existing = conn.execute(
-                "SELECT updated_at FROM search_feedback WHERE key = ?", (key,)
-            ).fetchone()
-            if existing:
-                previous = self._parse_iso_datetime(existing[0])
-                if not current or not previous or current <= previous:
-                    continue
+    @staticmethod
+    def _import_feedback(conn, records: dict) -> int:
+        for record in records.values():
             upsert_feedback(conn, record)
-            written += 1
-        return written
+        return len(records)
+
+    def _require_feedback_for_write(self) -> None:
+        self._ensure_feedback_loaded()
+        if self._feedback_import_error:
+            raise StoreUnavailableError(self._feedback_import_error)
 
     @staticmethod
     def _coerce_optional_float(value):
@@ -404,7 +415,7 @@ class FeedbackServiceMixin:
         }
 
     def save_search_feedback(self, payload: dict) -> dict:
-        self._ensure_feedback_loaded()
+        self._require_feedback_for_write()
         query = str(payload.get("query") or "").strip()
         retrieval_mode = str(payload.get("retrieval_mode") or "").strip().lower()
         model = str(payload.get("model") or "").strip().lower()
@@ -532,7 +543,7 @@ class FeedbackServiceMixin:
         video_id: Optional[str] = None,
         label: Optional[str] = None,
     ) -> int:
-        self._ensure_feedback_loaded()
+        self._require_feedback_for_write()
         scoped_video = str(video_id or "").strip()
         scoped_label = str(label or "").strip().lower()
 
@@ -554,6 +565,7 @@ class FeedbackServiceMixin:
             if not keys:
                 return 0
             with self.store.transaction() as conn:
+                require_imported(conn, "search_feedback")
                 conn.executemany("DELETE FROM search_feedback WHERE key = ?", [(k,) for k in keys])
             for key in keys:
                 self.feedback.pop(key, None)
