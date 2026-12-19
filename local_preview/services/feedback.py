@@ -90,32 +90,37 @@ class FeedbackServiceMixin:
             raise ValueError("Expected a feedback object or list")
         normalized = {}
         for row in raw.values() if isinstance(raw, dict) else raw:
-            record = self._normalize_feedback_record(row)
+            try:
+                record = self._normalize_feedback_record(row)
+            except (TypeError, ValueError, OverflowError):
+                continue
             if not record:
                 continue
+            # Never compare a generated default timestamp with a saved label.
+            current = self._feedback_date(row)
             existing = normalized.get(record["key"])
             # Query-less duplicates collapse to one key. Later file order
             # wins unless both dates parse and the existing row is newer.
             if existing:
-                previous = self._feedback_date(existing)
-                current = self._feedback_date(record)
+                previous, _ = existing
                 if previous and current and previous > current:
                     continue
-            normalized[record["key"]] = record
+            normalized[record["key"]] = (current, record)
         return normalized
 
     def _import_feedback(self, conn, records: dict) -> int:
-        for key, record in records.items():
+        written = 0
+        for key, (current, record) in records.items():
             existing = conn.execute(
                 "SELECT updated_at FROM search_feedback WHERE key = ?", (key,)
             ).fetchone()
             if existing:
                 previous = self._parse_iso_datetime(existing[0])
-                current = self._parse_iso_datetime(record["updated_at"])
-                if not current or (previous and previous >= current):
+                if not current or not previous or current <= previous:
                     continue
             upsert_feedback(conn, record)
-        return len(records)
+            written += 1
+        return written
 
     @staticmethod
     def _coerce_optional_float(value):
@@ -186,7 +191,7 @@ class FeedbackServiceMixin:
         )
         key = self._feedback_record_key(chunk_key, query_hash)
         query_language = normalize_language(
-            row.get("query_language"),
+            str(row.get("query_language") or ""),
             fallback=self._infer_query_language(query),
         )
         query_tokens = row.get("query_tokens")
@@ -224,7 +229,7 @@ class FeedbackServiceMixin:
                 or timestamp_url(self._library_source(video_id, row.get("source")), start)
             ),
             "video_title": str(row.get("video_title") or f"Video {video_id}"),
-            "language": normalize_language(row.get("language"), fallback="ja"),
+            "language": normalize_language(str(row.get("language") or ""), fallback="ja"),
             "score": self._coerce_optional_float(row.get("score")),
             "dense_score": self._coerce_optional_float(row.get("dense_score")),
             "lexical_score": self._coerce_optional_float(row.get("lexical_score")),

@@ -1,19 +1,20 @@
 """SQLite persistence and legacy JSON compatibility for search feedback and Ask."""
 
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 from copy import deepcopy
 import json
 import multiprocessing
 from pathlib import Path
 import sqlite3
 import stat
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import UUID
 
 import pytest
 
-from local_preview import cli
 from local_preview.runtime_paths import RuntimePaths
 from local_preview.store import Database
 
@@ -74,6 +75,7 @@ REVIEW = {"video_id": "v", "query": "boat", "label": "relevant", "retrieval_mode
 
 
 def test_import_matches_legacy_loaders_and_exports(tmp_path, monkeypatch):
+    from local_preview import cli
     from local_preview.services import feedback
 
     # Captured from f552f37 with the same clock, UUID and tokenizer version.
@@ -180,23 +182,42 @@ def test_retry_bad_files_merges_writes_and_caps_history(tmp_path, caplog):
 
 
 def _race_import(root, barrier):
-    service = host(root)
-    resolve = service._resolve_existing_path
+    from local_preview.store.history import import_json_once, insert_history, upsert_feedback
 
-    def both_saw_missing_ledger(*paths):
+    paths = RuntimePaths.for_data_dir(root)
+    store = Database(paths.database_file)
+
+    def both_saw_missing_ledger(path):
         barrier.wait(timeout=45)
-        return resolve(*paths)
+        return path
 
-    service._resolve_existing_path = both_saw_missing_ledger
-    assert len(service.list_search_feedback()) == 1
-    assert len(service.list_ask_history()) == 1
+    def write_feedback(conn, records):
+        for record in records.values():
+            upsert_feedback(conn, record)
+        return len(records)
+
+    def write_history(conn, history):
+        insert_history(conn, "v", history["v"], limit=20)
+        return len(history["v"])
+
+    import_json_once(
+        store, "search_feedback", paths.backups_dir,
+        source=lambda: both_saw_missing_ledger(paths.feedback_file),
+        normalize=dict, insert=write_feedback,
+    )
+    import_json_once(
+        store, "ask_history", paths.backups_dir,
+        source=lambda: both_saw_missing_ledger(paths.ask_history_file),
+        normalize=dict, insert=write_history,
+    )
+    assert "local_preview.local_api" not in sys.modules and "torch" not in sys.modules
 
 
 def test_two_processes_import_each_domain_once(tmp_path):
     paths = RuntimePaths.for_data_dir(tmp_path)
     paths.runtime_dir.mkdir()
-    paths.feedback_file.write_text(json.dumps([REVIEW]))
-    paths.ask_history_file.write_text(json.dumps({"v": [{"question": "q"}]}))
+    paths.feedback_file.write_text(json.dumps({"k": dict(REVIEW, key="k", updated_at="today")}))
+    paths.ask_history_file.write_text(json.dumps({"v": [{"question": "q", "created_at": "today"}]}))
     ctx = multiprocessing.get_context("spawn")
     barrier = ctx.Barrier(2)
     children = [ctx.Process(target=_race_import, args=(tmp_path, barrier)) for _ in range(2)]
@@ -353,3 +374,183 @@ def test_empty_library_and_unknown_delete_preserve_history(tmp_path):
     with pytest.raises(KeyError):
         service.delete_video("missing")
     assert host(tmp_path).list_ask_history() == [row]
+
+
+def test_delete_survives_failed_history_import(tmp_path):
+    library = SimpleNamespace(videos={"v": {}}, save=Mock())
+    library.remove_video = library.videos.pop
+    service = host(tmp_path, library)
+    path = service.paths.ask_history_file
+    path.parent.mkdir()
+    path.write_text("{")
+    service.save_ask_history({"video_id": "v", "question": "saved during outage"})
+    service.delete_video("v")
+    assert host(tmp_path).list_ask_history() == []  # Another failed attempt.
+    path.write_text(json.dumps({"v": [{"question": "deleted"}], "a": [{"question": "kept"}]}))
+    assert [r["question"] for r in host(tmp_path).list_ask_history()] == ["kept"]
+    with service.store.read() as conn:
+        assert conn.execute("SELECT * FROM deleted_sources").fetchall() == []
+        assert conn.execute("SELECT row_count FROM imports WHERE domain='ask_history'").fetchone() == (1,)
+
+
+def test_history_import_and_tombstone_cleanup_are_atomic(tmp_path):
+    service = host(tmp_path)
+    with service.store.transaction() as conn:
+        conn.execute("INSERT INTO deleted_sources VALUES ('v', 'today')")
+        conn.execute("""
+            CREATE TRIGGER fail_cleanup BEFORE DELETE ON deleted_sources
+            BEGIN SELECT RAISE(ABORT, 'cleanup failed'); END
+        """)
+    service.paths.ask_history_file.write_text(json.dumps({
+        "v": [{"question": "deleted"}], "a": [{"question": "kept"}],
+    }))
+    with pytest.raises(sqlite3.IntegrityError, match="cleanup failed"):
+        service.list_ask_history()
+    with service.store.read() as conn:
+        assert conn.execute("SELECT * FROM imports").fetchall() == []
+        assert conn.execute("SELECT * FROM ask_history").fetchall() == []
+        assert conn.execute("SELECT video_id FROM deleted_sources").fetchall() == [("v",)]
+
+
+def test_retry_ignores_undated_feedback(tmp_path, monkeypatch):
+    service = host(tmp_path)
+    path = service.paths.feedback_file
+    path.parent.mkdir()
+    path.write_text("{")
+    monkeypatch.setattr("local_preview.services.feedback.now_iso", lambda: "2026-01-01")
+    saved = service.save_search_feedback(REVIEW)
+    monkeypatch.setattr("local_preview.services.feedback.now_iso", lambda: "2026-02-01")
+    path.write_text(json.dumps([dict(REVIEW, label="not_relevant")]))
+    row, = host(tmp_path).list_search_feedback()
+    assert (row["id"], row["label"]) == (saved["id"], "relevant")
+    with service.store.read() as conn:
+        assert conn.execute("SELECT row_count FROM imports").fetchone() == (0,)
+
+
+def test_retry_counts_only_newer_feedback(tmp_path, monkeypatch):
+    service = host(tmp_path)
+    path = service.paths.feedback_file
+    path.parent.mkdir()
+    path.write_text("{")
+    monkeypatch.setattr("local_preview.services.feedback.now_iso", lambda: "2026-01-01")
+    for i in range(3):
+        service.save_search_feedback(dict(REVIEW, chunk_index=i))
+    path.write_text(json.dumps([
+        dict(REVIEW, chunk_index=i, label="not_relevant", created_at=date)
+        for i, date in enumerate(["2025-01-01", "2026-01-01", "2026-01-02"])
+    ]))
+    assert [r["chunk_index"] for r in host(tmp_path).list_search_feedback(label="not_relevant")] == [2]
+    with service.store.read() as conn:
+        assert conn.execute("SELECT row_count FROM imports").fetchone() == (1,)
+
+
+def test_retry_undated_questions_cannot_evict_saved_history(tmp_path, monkeypatch):
+    service = host(tmp_path)
+    path = service.paths.ask_history_file
+    path.parent.mkdir()
+    path.write_text("{")
+    saved = service.save_ask_history({"video_id": "v", "question": "saved", "created_at": "2026-01-01"})
+    monkeypatch.setattr("local_preview.services.ask.now_iso", lambda: "2026-02-01")
+    path.write_text(json.dumps({"v": [{"question": str(i)} for i in range(20)]}))
+    rows = host(tmp_path).list_ask_history()
+    assert saved in rows
+    assert [r["question"] for r in rows if r != saved] == list(map(str, range(19)))
+    assert all(row.keys() == saved.keys() for row in rows)
+    with service.store.read() as conn:
+        assert conn.execute("SELECT row_count FROM imports").fetchone() == (19,)
+    # The next save must not evict the same question via a synthetic date.
+    restarted = host(tmp_path)
+    restarted.save_ask_history({"video_id": "v", "question": "next"})
+    assert saved in restarted.list_ask_history()
+    assert saved in host(tmp_path).list_ask_history()
+
+
+@pytest.mark.parametrize("imported", [True, False])
+def test_export_blocks_pending_deletion_but_exports_feedback(tmp_path, monkeypatch, capsys, imported):
+    from local_preview import cli
+
+    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
+    service = host(tmp_path / "data")
+    service.save_search_feedback(REVIEW)
+    if not imported:
+        service.paths.ask_history_file.write_text("{")
+    service.save_ask_history({"video_id": "v", "question": "pending"})
+    with service.store.transaction() as conn:
+        conn.execute("INSERT INTO deleted_sources VALUES ('v', 'today')")
+    out = tmp_path / "out"
+    assert cli.main(["store", "export", "--out", str(out)]) == 1
+    error = capsys.readouterr().err.lower()
+    assert "start the server" in error and "deletion" in error
+    assert not (out / "ask_history.json").exists()
+    assert json.loads((out / "search_feedback.json").read_text())
+    with service.store.read() as conn:
+        assert conn.execute("SELECT video_id FROM deleted_sources").fetchall() == [("v",)]
+
+
+@pytest.mark.parametrize("bad", [{"language": 42}, {"query_language": ["en"]}])
+def test_bad_feedback_language_keeps_search_and_reviews_available(tmp_path, bad):
+    service = host(tmp_path)
+    service.paths.runtime_dir.mkdir()
+    service.paths.feedback_file.write_text(json.dumps([dict(REVIEW, **bad), dict(REVIEW, chunk_index=1)]))
+    service._dense_search = lambda query, k, language: [
+        {"video_id": "v", "chunk_index": 1, "score": 0.5, "rank": 1}
+    ]
+    result = service.retrieve("boat", k=1, retrieval_mode="dense", feedback_tuning=True)
+    assert result["results"][0]["feedback_signal"]["applied"]
+    assert service.list_feedback_videos()[0]["video_id"] == "v"
+    assert any(r["chunk_index"] == 1 for r in service.list_search_feedback())
+    service.save_search_feedback(REVIEW)
+    assert service.delete_search_feedback(video_id="v") == 2
+
+
+def test_bad_history_language_keeps_library_available(tmp_path):
+    library = SimpleNamespace(
+        videos={"v": {"title": "Example title"}},
+        get_video_chunking_metadata=lambda video_id: {"version": "v1"},
+        video_chunking_is_stale=lambda video_id: False,
+    )
+    service = host(tmp_path, library)
+    service.paths.runtime_dir.mkdir()
+    service.paths.ask_history_file.write_text(json.dumps({
+        "v": [{"question": "bad language", "language": 42}, {"question": "valid"}],
+    }))
+    assert service.list_videos()[0]["ask_history_count"] >= 1
+    assert "valid" in [r["question"] for r in service.list_ask_history()]
+
+
+def test_unexpected_normalization_failure_retries_on_restart(tmp_path, caplog):
+    service = host(tmp_path)
+    service.paths.runtime_dir.mkdir()
+    path = service.paths.feedback_file
+    raw = json.dumps([REVIEW])
+    path.write_text(raw)
+    service._normalize_feedback_file = Mock(side_effect=AttributeError("bad source"))
+    assert service.list_search_feedback() == []
+    assert "bad source" in caplog.text and path.read_text() == raw
+    with service.store.read() as conn:
+        assert conn.execute("SELECT * FROM imports").fetchall() == []
+    assert len(host(tmp_path).list_search_feedback()) == 1
+
+
+def test_first_history_read_does_not_wait_for_ingest(tmp_path):
+    service = host(tmp_path)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with service.library_write_lock:
+            summary = pool.submit(service.ask_history_summary, "v").result(timeout=5)
+    assert summary == {"ask_history_count": 0, "last_ask_at": None}
+
+
+def test_feedback_sequence_survives_upsert_and_vacuum(tmp_path):
+    service = host(tmp_path)
+    for i in range(3):
+        service.save_search_feedback(dict(REVIEW, chunk_index=i, video_id="other" if i == 0 else "v"))
+    service.delete_search_feedback(video_id="other")
+    with service.store.read() as conn:
+        before = conn.execute("SELECT seq, key FROM search_feedback ORDER BY seq").fetchall()
+    service.save_search_feedback(dict(REVIEW, chunk_index=1, label="not_relevant"))
+    with closing(sqlite3.connect(service.store.path)) as conn:
+        conn.execute("VACUUM")
+        assert conn.execute("SELECT seq, key FROM search_feedback ORDER BY seq").fetchall() == before
+    restarted = host(tmp_path)
+    restarted.list_search_feedback()
+    assert list(restarted.feedback) == [key for _, key in before]

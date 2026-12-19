@@ -67,8 +67,10 @@ ignores them, even if they change. A missing file counts as an empty import.
 
 If a file cannot be parsed, the server logs the error and continues with
 the rows in SQLite. Repair the file and restart the server to retry on next
-use. The newer feedback timestamp wins for each key. Ask merges the entries
-and reapplies the limit.
+use. A file label replaces a saved label only when its `updated_at` (or
+`created_at` as a fallback) is strictly newer. When merging Ask history
+with saved questions for the same video, entries without a source date
+keep an empty `created_at` and rank last under the 20-entry limit.
 
 Run these commands from the server checkout while using its Python environment.
 
@@ -83,6 +85,11 @@ snapshot. It skips domains awaiting import and reports that JSON is still
 their source. If an import failed, repair and retry it before rollback so
 the export includes subsequent writes. Backup includes committed SQLite
 changes even while the server is running.
+
+If a video deletion is pending, export still writes imported feedback but
+skips Ask history and exits with an error. Repair any unreadable history
+file, start the server and load Ask history to finish deletion. Retry the
+export in a fresh directory before rolling back.
 
 ### Roll back to a JSON-based version
 

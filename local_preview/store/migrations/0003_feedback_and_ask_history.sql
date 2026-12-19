@@ -1,5 +1,6 @@
 CREATE TABLE search_feedback (
-    key TEXT PRIMARY KEY NOT NULL,
+    seq INTEGER PRIMARY KEY,
+    key TEXT UNIQUE NOT NULL,
     video_id TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     record TEXT NOT NULL

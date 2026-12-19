@@ -32,7 +32,7 @@ from local_preview.services._shared import (
     now_iso,
 )
 from local_preview.services.search import normalize_language, strongest_evidence
-from local_preview.store.history import import_json_once, insert_history, read_ask_history
+from local_preview.store.history import imported, import_json_once, insert_history, read_ask_history
 from multilingual.source_model import canonical_url, normalize_source, timestamp_url
 
 
@@ -103,7 +103,6 @@ class AskServiceMixin:
         "ask_history",
         "ask_history_lock",
         "engine",
-        "library_write_lock",
         "paths",
         "store",
     )
@@ -112,30 +111,41 @@ class AskServiceMixin:
     def _ensure_ask_history_loaded(self) -> None:
         if self._ask_history_loaded:
             return
-        with self.library_write_lock, self.ask_history_lock:
+        with self.ask_history_lock:
             if self._ask_history_loaded:
                 return
-            import_json_once(
+            just_imported = import_json_once(
                 self.store, "ask_history", self.paths.backups_dir,
                 source=lambda: self._resolve_existing_path(
                     self.paths.ask_history_file, self.paths.legacy_ask_history_file
                 ),
                 normalize=self._normalize_ask_history_file, insert=self._import_ask_history,
             )
-            # Only an explicit deletion can remove history. A missing or
-            # empty library alone says nothing about the history on disk.
-            with self.store.read() as conn:
-                pending = conn.execute("SELECT video_id FROM deleted_sources").fetchall()
-            if pending:
-                videos = self.engine.library.videos
-                with self.store.transaction() as conn:
-                    for (video_id,) in pending:
-                        if video_id not in videos:
-                            conn.execute("DELETE FROM ask_history WHERE video_id = ?", (video_id,))
-                        conn.execute("DELETE FROM deleted_sources WHERE video_id = ?", (video_id,))
+            if not just_imported:
+                with self.store.read() as conn:
+                    pending = conn.execute("SELECT 1 FROM deleted_sources LIMIT 1").fetchone()
+                if pending:
+                    with self.store.transaction() as conn:
+                        self._reconcile_history_deletions(conn)
             with self.store.read() as conn:
                 self.ask_history = read_ask_history(conn)
             self._ask_history_loaded = True
+
+    def _reconcile_history_deletions(self, conn, *, importing=False) -> set[str]:
+        """Resolve only explicitly marked videos, retaining marks until import."""
+        pending = {row[0] for row in conn.execute("SELECT video_id FROM deleted_sources")}
+        complete = imported(conn, "ask_history")
+        for video_id in pending:
+            # Read membership without waiting for a whole ingest. If a concurrent
+            # re-ingest has restored the id, keep its SQLite history.
+            present = video_id in self.engine.library.videos
+            if not present:
+                conn.execute("DELETE FROM ask_history WHERE video_id = ?", (video_id,))
+            # On a later startup a still-present video means the library
+            # deletion never persisted. During import leave that mark pending.
+            if complete and (not present or not importing):
+                conn.execute("DELETE FROM deleted_sources WHERE video_id = ?", (video_id,))
+        return pending
 
     def ask_history_summary(self, video_id: str) -> dict:
         """Return the history fields for one video in the library listing."""
@@ -164,7 +174,7 @@ class AskServiceMixin:
                     "video_id": video_id,
                     "video_title": str(row.get("video_title") or video_id).strip(),
                     "video_url": str(row.get("video_url") or canonical_url(source)).strip(),
-                    "language": normalize_language(row.get("language"), fallback="ja"),
+                    "language": normalize_language(str(row.get("language") or ""), fallback="ja"),
                     "chunk_index": int(chunk_index)
                     if chunk_index is not None and str(chunk_index).strip() != ""
                     else None,
@@ -257,7 +267,7 @@ class AskServiceMixin:
             row.get("video_title") or video.get("title") or f"Video {scoped_video_id}"
         ).strip()
         language = normalize_language(
-            row.get("language"),
+            str(row.get("language") or ""),
             fallback=normalize_language(video.get("language"), fallback="ja"),
         )
         sources = self._normalize_ask_history_sources(row.get("sources") or [])
@@ -321,21 +331,50 @@ class AskServiceMixin:
             if not isinstance(rows, list):
                 continue
             items = []
+            retry_items = []
             for row in rows:
-                record = self._normalize_ask_history_record(video_id, row)
+                try:
+                    record = self._normalize_ask_history_record(video_id, row)
+                except (TypeError, ValueError, OverflowError):
+                    continue
                 if record:
                     items.append(record)
-            items.sort(key=lambda row: row.get("created_at", ""), reverse=True)
+                    # Preserve clean-import defaults. When merging with SQLite,
+                    # leave unknown dates empty so the next save cannot evict
+                    # real questions based on a synthetic import time either.
+                    date = row.get("created_at")
+                    if not isinstance(date, str) or not date.strip():
+                        record = dict(record, created_at="")
+                    retry_items.append(record)
             if items:
-                normalized[str(video_id).strip()] = items[:ASK_HISTORY_LIMIT_PER_VIDEO]
+                for group in (items, retry_items):
+                    group.sort(key=lambda item: item["created_at"], reverse=True)
+                    del group[ASK_HISTORY_LIMIT_PER_VIDEO:]
+                normalized[str(video_id).strip()] = (items, retry_items)
 
         return normalized
 
-    @staticmethod
-    def _import_ask_history(conn, history: dict) -> int:
-        for video_id, rows in history.items():
-            insert_history(conn, video_id, rows, ASK_HISTORY_LIMIT_PER_VIDEO)
-        return sum(map(len, history.values()))
+    def _import_ask_history(self, conn, history: dict) -> int:
+        pending = self._reconcile_history_deletions(conn, importing=True)
+        written = 0
+        for video_id, (rows, retry_rows) in history.items():
+            if video_id in pending:
+                continue
+            existing = conn.execute(
+                "SELECT created_at FROM ask_history WHERE video_id = ?", (video_id,)
+            ).fetchall()
+            if existing:
+                # SQLite rows reserve slots but are never reinserted or counted.
+                # New rows win timestamp ties, undated imports always come last.
+                ranked = [(row["created_at"], row) for row in retry_rows if row["created_at"]]
+                ranked.extend((date, None) for (date,) in existing)
+                ranked.sort(key=lambda item: item[0], reverse=True)
+                ranked.extend(("", row) for row in retry_rows if not row["created_at"])
+                rows = [row for _, row in ranked[:ASK_HISTORY_LIMIT_PER_VIDEO] if row is not None]
+            if rows:
+                insert_history(conn, video_id, rows, ASK_HISTORY_LIMIT_PER_VIDEO)
+                written += len(rows)
+        return written
 
     def save_ask_history(self, payload: dict) -> dict:
         self._ensure_ask_history_loaded()
@@ -380,7 +419,8 @@ class AskServiceMixin:
         with self.ask_history_lock:
             with self.store.transaction() as conn:
                 conn.execute("DELETE FROM ask_history WHERE video_id = ?", (scoped_video_id,))
-                conn.execute("DELETE FROM deleted_sources WHERE video_id = ?", (scoped_video_id,))
+                if imported(conn, "ask_history"):
+                    conn.execute("DELETE FROM deleted_sources WHERE video_id = ?", (scoped_video_id,))
             self.ask_history.pop(scoped_video_id, None)
 
     def ask_with_sources(

@@ -36,22 +36,24 @@ def import_json_once(
     store: Database, domain: str, backups_dir: Path, *,
     source: Callable[[], Path | None], normalize: Callable,
     insert: Callable[[sqlite3.Connection, dict], int],
-) -> None:
-    """Prepare a byte-exact backup before claiming the import and writing rows."""
+) -> bool:
+    """Back up the exact bytes first. Return True only for the winning importer."""
     with store.read() as conn:
         if imported(conn, domain):
-            return
+            return False
 
-    path = source()
     records = {}
     backup = None
-    if path is not None:
-        try:
+    path = None
+    try:
+        path = source()
+        if path is not None:
             data = path.read_bytes()
             records = normalize(json.loads(data.decode("utf-8")))
-        except (OSError, ValueError, TypeError, OverflowError, RecursionError):
-            logger.exception("Cannot import %s from %s. Will retry on next start.", domain, path)
-            return
+    except Exception:
+        logger.exception("Cannot import %s from %s. Will retry on next start.", domain, path)
+        return False
+    if path is not None:
         while True:
             stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
             backup = backups_dir / f"{stamp}-{domain}"
@@ -65,23 +67,27 @@ def import_json_once(
     with store.transaction() as conn:
         # Another process may have finished while we prepared the input.
         if not imported(conn, domain):
-            count = insert(conn, records)
+            # Claim the domain before reconciling deletions. The claim, rows
+            # and final count roll back together on any failure.
             conn.execute("""
                 INSERT INTO imports (domain, imported_at, backup_dir, source_files, row_count)
-                VALUES (?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, 0)
             """, (domain, datetime.now(timezone.utc).isoformat(), str(backup) if backup else None,
-                  json.dumps([str(path)] if path else []), count))
-            return
+                  json.dumps([str(path)] if path else [])))
+            count = insert(conn, records)
+            conn.execute("UPDATE imports SET row_count = ? WHERE domain = ?", (count, domain))
+            return True
 
     if backup is not None:
         (backup / path.name).unlink()
         backup.rmdir()
+    return False
 
 
 def read_feedback(conn: sqlite3.Connection) -> dict[str, dict]:
     """Retain dict insertion order for timestamp ties and rerank accumulation."""
     return {key: json.loads(record) for key, record in conn.execute(
-        "SELECT key, record FROM search_feedback ORDER BY rowid"
+        "SELECT key, record FROM search_feedback ORDER BY seq"
     )}
 
 

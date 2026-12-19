@@ -3,7 +3,7 @@
 import json
 from pathlib import Path
 
-from .database import Database
+from .database import Database, StoreError
 from .history import imported, read_ask_history, read_feedback, write_private
 
 
@@ -12,7 +12,14 @@ def export_json(store: Database, directory: Path) -> dict[str, Path | None]:
     snapshots = {}
     destinations = {}
     with store.read(migrate=False) as conn:
+        # Older, read-only snapshots predate both history and tombstones.
+        pending = (
+            conn.execute("PRAGMA user_version").fetchone()[0] >= 3
+            and conn.execute("SELECT 1 FROM deleted_sources LIMIT 1").fetchone() is not None
+        )
         for domain, read in (("search_feedback", read_feedback), ("ask_history", read_ask_history)):
+            if domain == "ask_history" and pending:
+                continue
             if not imported(conn, domain):
                 destinations[domain] = None
                 continue
@@ -26,4 +33,11 @@ def export_json(store: Database, directory: Path) -> dict[str, Path | None]:
         directory.mkdir(parents=True, exist_ok=True)
     for path, snapshot in snapshots.items():
         write_private(path, json.dumps(snapshot, ensure_ascii=False, indent=2).encode("utf-8"))
+    if pending:
+        feedback = destinations["search_feedback"]
+        raise StoreError(
+            (f"Exported {feedback}. " if feedback else "")
+            + "Cannot export ask_history.json with a pending deletion. "
+            "Start the server once and load Ask history to finish the deletion."
+        )
     return destinations
