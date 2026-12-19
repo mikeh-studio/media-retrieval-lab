@@ -233,8 +233,6 @@ def _adapter(root, patch, transport, route=None):
     patch.setattr(library, "backfill_source_metadata", Mock(), raising=True)
     engine = SimpleNamespace(library=library, model="fixture", search=library.search)
     # Never look up legacy state in the checkout.
-    patch.setattr(local_api.LocalRAGService, "_load_feedback", lambda self: None, raising=True)
-    patch.setattr(local_api.LocalRAGService, "_load_ask_history", lambda self: None, raising=True)
     service = local_api.LocalRAGService(engine=engine, data_dir=root)
     patch.setattr(service, "paths", local_api.RuntimePaths.for_data_dir(
         root, legacy_dir=root / "legacy"), raising=True)

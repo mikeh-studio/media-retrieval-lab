@@ -1211,6 +1211,7 @@ class VideoLibrary:
         self._reconcile_index_embedding(
             getattr(self, "_loaded_embedding_metadata", None)
         )
+        self._removed_video_ids.clear()
 
     def _reconcile_index_embedding(self, saved_metadata):
         """Ensure the loaded index matches the active embedding space.

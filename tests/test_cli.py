@@ -4,10 +4,12 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.client import HTTPConnection
 import json
+import multiprocessing
 import os
 from pathlib import Path
 from queue import Queue
 import socket
+import sqlite3
 import sys
 import tomllib
 from types import SimpleNamespace
@@ -197,7 +199,7 @@ def test_doctor_json(tmp_path, monkeypatch, capsys, doctor):
 
 @pytest.mark.parametrize("state, status, detail", [
     ("missing", "ok", "not created yet"),
-    ("current", "ok", "schema v2"),
+    ("current", "ok", "schema v3"),
     ("behind", "warn", "will migrate on first use"),
     ("newer", "error", "newer than supported"),
     ("mismatch", "error", "checksum"),
@@ -216,7 +218,7 @@ def test_doctor_store(doctor, tmp_path, monkeypatch, state, status, detail):
     elif state != "missing":
         with db.transaction() as conn:
             if state == "newer":
-                conn.execute("UPDATE schema_migrations SET version = 9999 WHERE version = 2")
+                conn.execute("UPDATE schema_migrations SET version = 9999 WHERE version = 3")
                 conn.execute("PRAGMA user_version = 9999")
             elif state == "mismatch":
                 conn.execute("UPDATE schema_migrations SET checksum = 'changed'")
@@ -231,6 +233,50 @@ def test_doctor_store(doctor, tmp_path, monkeypatch, state, status, detail):
     else:
         assert list(path.parent.iterdir()) == [path]
         assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("state", ["missing", "current", "empty_wal", "live_wal"])
+def test_doctor_pending_imports_are_read_only(doctor, tmp_path, monkeypatch, state):
+    monkeypatch.setenv("YT_RAG_FORCE_HASH_EMBEDDINGS", "1")
+    runtime = tmp_path / "data" / "runtime"
+    runtime.mkdir(parents=True)
+    db = Database(runtime / "mrl.sqlite3")
+    feedback = runtime / "search_feedback.json"
+    history = runtime / "ask_history.json"
+    feedback.write_text("{")
+    history.write_text("{}")
+
+    def snapshot():
+        return {p: (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+                for p in runtime.rglob("*") if p.name != "mrl.sqlite3-shm"}
+
+    def check():
+        before = snapshot()
+        result = doctor(0)["store"]
+        assert snapshot() == before
+        return result
+
+    if state == "missing":
+        report = check()
+        assert report["status"] == "warn"
+        assert "ask_history: import pending" in report["detail"]
+        assert not db.path.exists()
+    db.migrate()
+    with closing(sqlite3.connect(db.path)) as writer:
+        writer.execute("INSERT INTO imports VALUES ('ask_history', 'today', NULL, '[]', 0)")
+        writer.commit()
+        if state == "empty_wal":
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        elif state != "live_wal":
+            writer.close()
+        report = check()
+        assert report["status"] == "warn"
+        assert "search_feedback: import pending" in report["detail"]
+        assert "runtime/search_feedback.json" in report["detail"]
+        assert "ask_history" not in report["detail"]
+    with db.transaction() as conn:
+        conn.execute("INSERT INTO imports VALUES ('search_feedback', 'today', NULL, '[]', 0)")
+    assert check()["status"] == "ok"
 
 
 def test_doctor_rejects_runtime_file(doctor, tmp_path, monkeypatch):
@@ -569,3 +615,215 @@ def test_eval_dispatch(name, monkeypatch, tmp_path):
     args = ["--", "compare", "--help", "--list", "a path"]
     assert cli.main(["eval", name, *args]) == 7
     runner.assert_called_once_with(args)
+
+
+@pytest.mark.parametrize("action", ["export", "backup"])
+def test_store_missing_database_is_an_error(tmp_path, monkeypatch, capsys, action):
+    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
+    assert cli.main(["store", action, "--out", str(tmp_path / "out")]) == 1
+    assert "Database missing" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+
+
+def test_store_commands_use_server_root_without_loading_engine(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
+    monkeypatch.setitem(sys.modules, "local_preview.local_api", None)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    db = Database(tmp_path / "data" / "runtime" / "mrl.sqlite3")
+    with db.transaction() as conn:
+        conn.execute("INSERT INTO imports VALUES ('search_feedback', 'today', NULL, '[]', 0)")
+    legacy = tmp_path / "local_preview" / "data"
+    assert cli.main(["store", "export", "--out", "out"]) == 0
+    assert "Skipped ask_history: not imported yet and no JSON source exists." in capsys.readouterr().out
+    legacy.mkdir(parents=True)
+    (legacy / "ask_history.json").write_text("{}")
+    assert cli.main(["store", "export", "--out", "out2"]) == 0
+    assert f"{legacy / 'ask_history.json'} is still its source." in capsys.readouterr().out
+    assert not Path("out/ask_history.json").exists()
+    assert Path("out/search_feedback.json").read_text() == "{}"
+    Path("out/search_feedback.json").write_text("preserve me")
+    assert cli.main(["store", "export", "--out", "out"]) == 1
+    assert "overwrite" in capsys.readouterr().err
+    assert Path("out/search_feedback.json").read_text() == "preserve me"
+    assert cli.main(["store", "backup", "--out", "copy.sqlite3"]) == 0
+    assert Path("copy.sqlite3").stat().st_mode & 0o777 == 0o600
+    with Database("copy.sqlite3").read() as conn:
+        assert conn.execute("SELECT domain FROM imports").fetchall() == [("search_feedback",)]
+    assert cli.main(["store", "backup", "--out", "copy.sqlite3"]) == 1
+    assert not Path("data").exists()
+
+
+def test_export_skips_unimported_domains_without_upgrading_jobs_database(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
+    directory = Path(cli.__file__).parent / "store" / "migrations"
+    for name in ("0001_imports_ledger.sql", "0002_jobs.sql"):
+        (tmp_path / name).write_bytes((directory / name).read_bytes())
+    path = tmp_path / "data" / "runtime" / "mrl.sqlite3"
+    Database(path, migrations_dir=tmp_path).migrate()
+    out = tmp_path / "out"
+    assert cli.main(["store", "export", "--out", str(out)]) == 0
+    assert capsys.readouterr().out.count("Skipped") == 2
+    assert not out.exists()
+    assert Database(path).schema_status()["version"] == 2
+
+
+@pytest.mark.parametrize("empty_wal", [False, True])
+def test_doctor_during_commits(tmp_path, monkeypatch, empty_wal):
+    from local_preview.store import database
+
+    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
+    db = Database(tmp_path / "data/runtime/mrl.sqlite3")
+    db.migrate()
+    # Synchronize commits with schema reads instead of relying on scheduler timing.
+    requests, committed = Queue(), Queue()
+
+    def write():
+        with closing(sqlite3.connect(db.path, isolation_level=None)) as writer:
+            writer.execute("CREATE TABLE activity (id INTEGER PRIMARY KEY)")
+            if empty_wal:
+                writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            committed.put(True)
+            while requests.get(timeout=5):
+                writer.execute("INSERT INTO activity DEFAULT VALUES")
+                committed.put(True)
+
+    schema = database._schema
+    calls = 0
+
+    def during_read(conn, migrations):
+        nonlocal calls
+        calls += 1
+        if not empty_wal or calls == 1:
+            requests.put(True)
+            committed.get(timeout=5)
+            if empty_wal:
+                raise sqlite3.DatabaseError("database disk image is malformed")
+        return schema(conn, migrations)
+
+    monkeypatch.setattr(database, "_schema", during_read)
+    reports = []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        writer = pool.submit(write)
+        try:
+            committed.get(timeout=5)
+            cli._check_store(lambda *row: reports.append(row))
+        finally:
+            requests.put(False)
+            writer.result(timeout=5)
+    (_, status, detail), = reports
+    if empty_wal:
+        assert status == "ok", detail
+    else:
+        assert status == "warn" and "store busy" in detail.lower(), detail
+    assert 1 < calls <= 5
+
+
+@pytest.mark.parametrize("wal", ["absent", "empty", "live"])
+def test_doctor_read_only_open_modes(tmp_path, monkeypatch, wal):
+    db = Database(tmp_path / "store.sqlite3")
+    db.migrate()
+    with closing(sqlite3.connect(db.path, isolation_level=None)) as writer:
+        writer.execute("CREATE TABLE activity (id INTEGER PRIMARY KEY)")
+        if wal == "absent":
+            writer.close()
+        elif wal == "empty":
+            writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        connect = Mock(wraps=sqlite3.connect)
+        monkeypatch.setattr(sqlite3, "connect", connect)
+        assert db.schema_status()["state"] == "current"
+        options = "mode=ro&immutable=1" if wal == "absent" else "mode=ro"
+        assert connect.call_args.args[0] == f"{db.path.resolve().as_uri()}?{options}"
+        if wal == "absent":
+            assert list(tmp_path.iterdir()) == [db.path]
+
+
+def _cycle_writer(path, ready, start):
+    for i in range(150):
+        with closing(sqlite3.connect(path)) as conn:
+            conn.execute("INSERT INTO activity DEFAULT VALUES")
+            conn.commit()
+            if i == 0:
+                ready.set()
+                assert start.wait(timeout=10)
+
+
+def test_doctor_during_last_writer_close(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
+    db = Database(tmp_path / "data/runtime/mrl.sqlite3")
+    with db.transaction() as conn:
+        conn.execute("CREATE TABLE activity (id INTEGER PRIMARY KEY)")
+    ctx = multiprocessing.get_context("spawn")
+    ready, start = ctx.Event(), ctx.Event()
+    writer = ctx.Process(target=_cycle_writer, args=(db.path, ready, start))
+    reports = []
+    writer.start()
+    try:
+        assert ready.wait(timeout=10)
+        start.set()
+        for _ in range(40):
+            cli._check_store(lambda *row: reports.append(row))
+    finally:
+        writer.join(timeout=15)
+        if writer.is_alive():
+            writer.terminate()
+            writer.join()
+    assert writer.exitcode == 0
+    with closing(sqlite3.connect(db.path)) as reader:
+        assert reader.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        assert reader.execute("SELECT count(*) FROM activity").fetchone() == (150,)
+    assert len(reports) == 40
+    assert not [detail for _, status, detail in reports if status == "error"]
+
+
+@pytest.mark.parametrize("code", [sqlite3.SQLITE_BUSY_SNAPSHOT, sqlite3.SQLITE_LOCKED])
+def test_doctor_retries_sqlite_contention(tmp_path, monkeypatch, code):
+    from local_preview.store import database
+
+    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
+    Database(tmp_path / "data/runtime/mrl.sqlite3").migrate()
+    error = sqlite3.OperationalError("database is locked")
+    error.sqlite_errorcode = code
+    schema = Mock(side_effect=[error, (3, "current"), *([error] * 5)])
+    monkeypatch.setattr(database, "_schema", schema)
+    reports = []
+    for _ in range(2):
+        cli._check_store(lambda *row: reports.append(row))
+    assert [status for _, status, _ in reports] == ["ok", "warn"]
+    assert schema.call_count == 7
+
+
+@pytest.mark.parametrize("race", ["disappearing_sidecar", "starting_writer"])
+def test_doctor_handles_sidecar_turnover(tmp_path, monkeypatch, race):
+    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
+    db = Database(tmp_path / "data/runtime/mrl.sqlite3")
+    db.migrate()
+    shm = Path(f"{db.path}-shm")
+    reports = []
+    with closing(sqlite3.connect(db.path, isolation_level=None)) as writer:
+        writer.execute("CREATE TABLE activity (id INTEGER PRIMARY KEY)")
+        if race == "disappearing_sidecar":
+            access = os.access
+
+            def last_close(path, mode):
+                if path == shm:
+                    writer.close()
+                return access(path, mode)
+
+            monkeypatch.setattr(os, "access", last_close)
+        else:
+            exists = Path.exists
+            missing = True
+
+            def opening(path):
+                nonlocal missing
+                if path == shm and missing:
+                    missing = False
+                    return False
+                return exists(path)
+
+            monkeypatch.setattr(Path, "exists", opening)
+        cli._check_store(lambda *row: reports.append(row))
+    (_, status, detail), = reports
+    assert status == "ok", detail

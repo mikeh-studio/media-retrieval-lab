@@ -23,6 +23,8 @@ to run.
 | --- | --- |
 | `mrl serve [--host 127.0.0.1] [--port 8000] [--allow-remote]` | Start the UI and API. The defaults match `python local_preview/local_api.py`. The script still accepts a positional port. |
 | `mrl doctor [--offline] [--json]` | Check Python, runtime imports and versions, the Japanese dictionary, configured model files, ffmpeg, ffprobe, provider key presence and write access to `data/`. |
+| `mrl store export --out DIR` | Write imported search feedback and Ask history as JSON. |
+| `mrl store backup --out FILE` | Back up the entire SQLite database, including jobs. |
 | `mrl eval --list` | List `real_runner`, `experiments`, `summary.runner`, `stt.runner` and `digest.runner`. |
 | `mrl eval NAME [args...]` | Forward arguments and return the runner's exit code. For example, `mrl eval experiments compare --help` runs `python -m evals.experiments compare --help`. |
 
@@ -52,6 +54,88 @@ Doctor treats the placeholder keys in `.env.example` as missing.
 OCR and frame extraction need both command-line tools. Doctor doesn't test CLI
 provider logins. `--json` returns a `ready` boolean and a `checks` array with
 `name`, `status` and `detail` for each entry.
+
+## Search feedback and Ask history
+
+The server stores both in `data/runtime/mrl.sqlite3`. On first use of each
+domain, it looks for `search_feedback.json` or `ask_history.json` in
+`data/runtime/`. It checks `local_preview/data/` only if the runtime entry
+is absent. A dangling symlink or unreadable file blocks import at that
+path. If both entries are absent, the server records an empty import.
+
+Before copying the JSON, the server checks for SQLite rows without an
+import record. It saves the original bytes in
+`data/runtime/backups/<UTC-timestamp>-<domain>/` with mode `0600` and
+removes the new backup if the transaction rolls back. Ask retains the
+20 newest entries per video. The original files stay in place. After a
+successful import the server ignores them, even if they change.
+
+If reading, normalization or backup fails, the affected domain stays
+empty and rejects writes with HTTP 503 (`STORE_IMPORT_PENDING`). While
+Ask history is pending, video-scoped requests to `/v1/ask` and `/v1/answer`
+return 503 before retrieval or generation. Search still runs without
+feedback adjustments when feedback is unavailable.
+The other domain works independently. The server logs the count of invalid
+rows it skips, including records with non-finite numbers (NaN or infinity)
+or invalid UTF-8. If every row is invalid, the import stays pending.
+New feedback and Ask records that fail these checks return HTTP 400
+(`INVALID_INPUT`).
+
+Run `mrl doctor --offline` to check for pending imports. The read-only
+`store` check warns when a source file exists without an import record,
+including before the server first uses that domain. Check the server log,
+repair the named file or move it somewhere safe, then restart. The server
+retries on first use. Moving the file lets the server use a legacy file if
+present or complete an empty import if neither file exists. If backup
+creation failed, check that `data/runtime/backups/` is a writable directory.
+The importer tries up to five names if a backup directory already exists.
+
+Doctor opens a database without a WAL in immutable mode. With a WAL,
+it uses SQLite's normal read-only locking, which may create or update
+shared memory (`-shm`). A WAL that remains without `-shm` needs recovery.
+Doctor makes up to five attempts if the store is busy, locked or changing,
+then warns. Run it again when writes slow down. A persistent schema
+mismatch is an error. Doctor also reports an error if a domain has rows
+without an import record, even when the JSON source is absent. Preserve
+the JSON and back up the database before investigating.
+
+Deleting a video also deletes its Ask history and leaves search feedback
+intact. A missing video returns 404 without touching history. If the Ask
+import is pending, deletion returns HTTP 503 (`STORE_IMPORT_PENDING`).
+Repair the import and restart before retrying.
+
+The server deletes history in SQLite before saving the library. If the
+history transaction fails, both the video and history remain. If the
+library save fails or the server crashes between the two steps, the video
+remains without its history. Retry deletion to remove the video. An Ask
+request already in progress still returns its answer with the warning
+`history_not_saved: source was deleted`, even if the same video ID has
+since been added again.
+
+Run these commands from the server checkout while using its Python environment.
+
+```sh
+mrl store export --out ~/mrl-export
+mrl store backup --out ~/mrl-backup.sqlite3
+```
+
+Both commands use the server's data root, require an existing database
+and refuse to overwrite files. Export writes private JSON files from one
+snapshot. It skips domains awaiting import and reports that JSON is still
+their source. If SQLite contains rows for a domain without an import
+record, both import and export refuse to proceed. Backup includes committed
+SQLite changes even while the server is running.
+
+### Roll back to a JSON-based version
+
+1. Pause writes, export to a fresh directory and check which files were written.
+2. Stop the server.
+3. Move `data/runtime/mrl.sqlite3` and any matching `-wal` and `-shm`
+   sidecars together to a safe location outside `runtime/`.
+4. Copy the exported JSON files into `data/runtime/`, keeping mode `0600`.
+   Leave any skipped domain's original JSON in place.
+5. Run the older version. The JSON export covers feedback and Ask history.
+   Keep the database copy for other state such as jobs.
 
 ## Answer providers
 

@@ -2,7 +2,6 @@
 
 import importlib
 import sys
-import threading
 from pathlib import Path
 
 import pytest
@@ -112,18 +111,15 @@ def test_retrieve_with_empty_scope_returns_no_results():
     assert retrieval["details"]["fallback"] == "empty_video_scope"
 
 
-def _feedback_service():
-    svc = local_api.LocalRAGService.__new__(local_api.LocalRAGService)
-    svc.feedback = {}
-    svc.feedback_index = {}
-    svc.feedback_lock = threading.Lock()
+def _feedback_service(tmp_path):
+    svc = local_api.LocalRAGService(engine=object(), data_dir=tmp_path)
+    svc.paths = local_api.RuntimePaths.for_data_dir(tmp_path, legacy_dir=tmp_path / "legacy")
     svc.feedback_tuning_enabled = True
-    svc._persist_feedback = lambda: None
     return svc
 
 
-def test_list_search_feedback_filters_by_normalized_query():
-    svc = _feedback_service()
+def test_list_search_feedback_filters_by_normalized_query(tmp_path):
+    svc = _feedback_service(tmp_path)
     for query, video_id in [("Anime  Direction", "vidA"), ("anime direction", "vidB"), ("baseball", "vidC")]:
         svc.save_search_feedback(
             {
@@ -165,8 +161,8 @@ def test_search_rejects_non_boolean_feedback_tuning(service):
     assert service.calls == []
 
 
-def test_feedback_rerank_override_ignores_labels():
-    svc = _feedback_service()
+def test_feedback_rerank_override_ignores_labels(tmp_path):
+    svc = _feedback_service(tmp_path)
     svc._infer_query_language = lambda query: "en"
     svc._tokenize_for_lexical = lambda text, language=None: text.split()
     svc._chunk_identity = lambda row: f"{row['video_id']}:{row['chunk_index']}"

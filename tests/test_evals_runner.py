@@ -121,3 +121,17 @@ def test_agentic_runner_does_not_count_empty_or_skipped_attempt_as_failure(statu
         default_top_k=5,
     )
     assert result["metrics"]["failed_query_count"] == 0
+
+
+def test_fixture_eval_with_feedback_tuning():
+    from evals.runner import build_fixture_service
+
+    service = build_fixture_service(
+        ROOT_DIR / "evals/fixtures/jp_core_v1_corpus.json", feedback_tuning=True
+    )
+    query = json.loads((ROOT_DIR / "evals/datasets/jp_core_v1.example.jsonl").read_text().splitlines()[0])
+    run = run_one_config(service, [query], {"retrieval_mode": "dense"}, default_top_k=5)
+    result = run["per_query"][0]
+    assert run["metrics"]["failed_query_count"] == 0, result.get("error")
+    assert result["result_count"] > 0
+    assert result["retrieval_details"]["feedback_tuning"]["enabled"] is True

@@ -19,7 +19,9 @@ from local_preview.cli_llm import CLI_MODELS
 from local_preview.environment import load_app_environment
 from local_preview.evidence_selection import EvidenceSelection
 from local_preview.runtime_paths import RuntimePaths
-from local_preview.store import Database, StoreError
+from local_preview.store import Database, InspectionUnavailable, StoreError
+from local_preview.store.exports import export_json
+from local_preview.store.history import resolve_import_source
 from multilingual.embedding_config import EmbeddingConfig
 from multilingual.reranker import CrossEncoderReranker, default_reranker_mode
 
@@ -219,36 +221,61 @@ def _store_access_error(path: Path) -> str | None:
     for suffix in ("-wal", "-shm"):
         sidecar = Path(f"{target}{suffix}")
         try:
-            mode = sidecar.lstat().st_mode
+            entry = sidecar.lstat()
+            if not stat.S_ISREG(entry.st_mode):
+                return f"database {suffix} must be a regular file"
+            if not os.access(sidecar, os.R_OK | os.W_OK) and sidecar.lstat().st_ino == entry.st_ino:
+                return f"database {suffix} must be readable and writable"
         except FileNotFoundError:
+            # The last connection can close between lstat and access.
             continue
-        if not stat.S_ISREG(mode):
-            return f"database {suffix} must be a regular file"
-        if not os.access(sidecar, os.R_OK | os.W_OK):
-            return f"database {suffix} must be readable and writable"
     return None
 
 
 def _check_store(add):
     try:
-        paths = RuntimePaths.for_data_dir(ROOT_DIR / "data")
+        paths = RuntimePaths.for_data_dir(
+            ROOT_DIR / "data", legacy_dir=ROOT_DIR / "local_preview" / "data"
+        )
         error = _store_access_error(paths.database_file)
         if error:
             add("store", "error", error)
             return
-        report = Database(paths.database_file).schema_status()
+        report = Database(paths.database_file).schema_status(include_imports=True)
         state = report["state"]
-        if state == "missing":
-            add("store", "ok", "not created yet")
-        elif state == "current":
-            add("store", "ok", f"schema v{report['version']}")
-        elif state == "behind":
-            add("store", "warn", "will migrate on first use")
-        elif state == "newer":
+        if state == "newer":
             detail = f"schema v{report['version']} is newer than supported v{report['latest']}"
             add("store", "error", detail)
-        else:
+            return
+        if state == "mismatch":
             add("store", "error", "migration checksum or version history mismatch")
+            return
+
+        if report["untracked"]:
+            names = ", ".join(report["untracked"])
+            add("store", "error", f"{names}: SQLite holds rows without an import record. "
+                "Preserve the JSON and back up the database before investigating.")
+            return
+
+        detail = {
+            "missing": "not created yet",
+            "current": f"schema v{report['version']}",
+            "behind": "will migrate on first use",
+        }[state]
+        pending = []
+        for domain, primary, legacy in (
+            ("search_feedback", paths.feedback_file, paths.legacy_feedback_file),
+            ("ask_history", paths.ask_history_file, paths.legacy_ask_history_file),
+        ):
+            if domain in report["imports"]:
+                continue
+            source = resolve_import_source(primary, legacy)
+            if source is not None:
+                pending.append(f"{domain}: import pending ({source}, see the server log)")
+        status = "warn" if pending or state == "behind" else "ok"
+        add("store", status, ". ".join([detail, *pending]))
+    except InspectionUnavailable as exc:
+        add("store", "warn", str(exc))
     except (StoreError, sqlite3.Error) as exc:
         add("store", "error", f"cannot inspect schema ({type(exc).__name__}: {exc})")
     except Exception as exc:
@@ -321,6 +348,35 @@ def _doctor(offline, as_json):
     return 0 if ready else 1
 
 
+def _store(action: str, out: Path) -> int:
+    paths = RuntimePaths.for_data_dir(ROOT_DIR / "data", legacy_dir=ROOT_DIR / "local_preview" / "data")
+    store = Database(paths.database_file)
+    sources = {
+        "search_feedback": (paths.feedback_file, paths.legacy_feedback_file),
+        "ask_history": (paths.ask_history_file, paths.legacy_ask_history_file),
+    }
+    try:
+        if not store.path.is_file():
+            raise FileNotFoundError(f"Database missing: {store.path}")
+        if action == "backup":
+            store.backup(out)
+            print(f"Backed up database to {out}")
+        else:
+            for domain, path in export_json(store, out).items():
+                if path is None:
+                    source = resolve_import_source(*sources[domain])
+                    if source is None:
+                        print(f"Skipped {domain}: not imported yet and no JSON source exists.")
+                    else:
+                        print(f"Skipped {domain}: not imported yet. {source} is still its source.")
+                else:
+                    print(f"Exported {path}")
+    except (OSError, sqlite3.Error, StoreError, ValueError) as exc:
+        print(f"mrl store {action}: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv=None):
     """Run a CLI command and return its exit status."""
     parser = argparse.ArgumentParser(prog="mrl", description="Media Retrieval Lab")
@@ -334,6 +390,13 @@ def main(argv=None):
     doctor.add_argument("--offline", action="store_true", help="Set HF_HUB_OFFLINE=1")
     doctor.add_argument("--json", action="store_true", help="Print a JSON report")
 
+    store = commands.add_parser("store", help="Export or back up the local database")
+    actions = store.add_subparsers(dest="action", required=True)
+    export = actions.add_parser("export", help="Write search feedback and Ask history as JSON")
+    export.add_argument("--out", required=True, type=Path, metavar="DIR")
+    backup = actions.add_parser("backup", help="Copy the SQLite database")
+    backup.add_argument("--out", required=True, type=Path, metavar="FILE")
+
     evaluate = commands.add_parser("eval", help="Run an evaluation", allow_abbrev=False)
     evaluate.add_argument("--list", action="store_true", help="List available runners")
     evaluate.add_argument(
@@ -342,6 +405,8 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
 
+    if args.command == "store":
+        return _store(args.action, args.out)
     if args.command == "doctor":
         return _doctor(args.offline, args.json)
     if args.command == "eval":
