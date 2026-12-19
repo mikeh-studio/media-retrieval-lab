@@ -20,6 +20,14 @@ class StoreError(RuntimeError):
     """The store cannot safely perform the requested operation."""
 
 
+class InspectionUnavailable(StoreError):
+    """Doctor cannot safely inspect the store, but has no evidence of damage."""
+
+
+class _StoreChanged(InspectionUnavailable):
+    """The database or WAL changed during a lock-free inspection."""
+
+
 class MigrationError(StoreError):
     """The packaged migrations and database history are incompatible."""
 
@@ -328,29 +336,49 @@ class Database:
         """Inspect without creating sidecars or updating a live WAL's reader marks."""
         path = self.path.resolve()
         wal = Path(f"{path}-wal")
-        if wal.exists() and not Path(f"{path}-shm").exists():
-            raise StoreError("SQLite WAL needs recovery before schema inspection")
-        # A checkpointed database needs no WAL access. Opening an empty
-        # WAL with a private index can remove the sidecar on close.
-        if not wal.exists() or wal.stat().st_size == 0:
-            with self._connect(path, options="mode=ro&immutable=1") as conn:
+        shm = Path(f"{path}-shm")
+
+        def signature(file):
+            try:
+                st = file.stat()
+            except FileNotFoundError:
+                return None
+            return st.st_ino, st.st_size, st.st_mtime_ns
+
+        def snapshot():
+            return signature(path), signature(wal), shm.exists()
+
+        before = snapshot()
+        _, wal_state, has_shm = before
+        try:
+            if wal_state is not None and not has_shm:
+                # Opening and closing the last connection briefly leaves a
+                # WAL alone. Give the sidecars time to settle before rechecking.
+                time.sleep(0.005)
+                raise StoreError("SQLite WAL needs recovery before schema inspection")
+            # Opening an empty WAL with a private index can remove it on close.
+            if wal_state is None or wal_state[1] == 0:
+                with self._connect(path, options="mode=ro&immutable=1") as conn:
+                    yield conn
+                return
+
+            # Even mode=ro normally writes to -shm. Use a private WAL index.
+            uri = f"{path.as_uri()}?mode=ro&vfs=unix-none"
+            try:
+                connection = sqlite3.connect(uri, uri=True, isolation_level=None)
+            except sqlite3.OperationalError as exc:
+                if "no such vfs" in str(exc).lower():
+                    raise InspectionUnavailable(f"Cannot inspect live WAL ({exc})") from exc
+                raise
+            with closing(connection) as conn:
+                conn.execute("PRAGMA locking_mode = EXCLUSIVE")
+                conn.execute("PRAGMA query_only = ON")
                 yield conn
-            return
-
-        # Even mode=ro normally writes to -shm. On POSIX use a private,
-        # in-memory WAL index for inspection only. No locks protect this
-        # snapshot, so refuse a result if either file changed during the read.
-        def signature():
-            return [(st.st_ino, st.st_size, st.st_mtime_ns) for st in (path.stat(), wal.stat())]
-
-        before = signature()
-        uri = f"{path.as_uri()}?mode=ro&vfs=unix-none"
-        with closing(sqlite3.connect(uri, uri=True, isolation_level=None)) as conn:
-            conn.execute("PRAGMA locking_mode = EXCLUSIVE")
-            conn.execute("PRAGMA query_only = ON")
-            yield conn
-        if signature() != before:
-            raise StoreError("Store changed during inspection. Retry doctor.")
+        finally:
+            # Neither branch holds locks. Discard even an apparent schema
+            # error when a concurrent write invalidated the snapshot.
+            if before != snapshot():
+                raise _StoreChanged("Store busy; retry doctor")
 
     def schema_status(self, *, include_imports: bool = False) -> dict:
         """Report compatibility and optionally the ledger from one read-only snapshot."""
@@ -359,11 +387,20 @@ class Database:
         version, state = 0, "missing"
         domains = set()
         if exists:
-            with self._inspection() as conn:
-                conn.execute("BEGIN")
-                version, state = _schema(conn, migrations)
-                if include_imports and version and state in {"behind", "current"}:
-                    domains = {row[0] for row in conn.execute("SELECT domain FROM imports")}
+            attempts = 5
+            for attempt in range(attempts):
+                try:
+                    with self._inspection() as conn:
+                        conn.execute("BEGIN")
+                        version, state = _schema(conn, migrations)
+                        domains = set()
+                        if include_imports and version and state in {"behind", "current"}:
+                            domains = {row[0] for row in conn.execute("SELECT domain FROM imports")}
+                    break
+                except _StoreChanged:
+                    if attempt == attempts - 1:
+                        raise
+                    time.sleep(0.005)
         report = {"exists": exists, "version": version, "latest": len(migrations), "state": state}
         if include_imports:
             report["imports"] = sorted(domains)

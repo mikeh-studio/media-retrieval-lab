@@ -59,15 +59,22 @@ provider logins. `--json` returns a `ready` boolean and a `checks` array with
 
 The server stores both in `data/runtime/mrl.sqlite3`. On first use of each
 domain, it looks for `search_feedback.json` or `ask_history.json` in
-`data/runtime/`, falling back to `local_preview/data/`. It copies the original
-bytes to `data/runtime/backups/<UTC-timestamp>-<domain>/` with mode `0600`
-before importing the records. Ask retains the 20 newest entries per video.
-The original files stay in place. After a successful import the server
-ignores them, even if they change. A missing file counts as an empty import.
+`data/runtime/`. It checks `local_preview/data/` only if the runtime entry
+is absent. A dangling symlink or unreadable file blocks import at that
+path. If both entries are absent, the server records an empty import.
 
-If a file is unreadable or normalization fails, the affected domain stays
-empty and rejects writes with HTTP 503 (`STORE_IMPORT_PENDING`). Search
-still runs without feedback adjustments when feedback is unavailable.
+Before copying the JSON, the server checks for SQLite rows without an
+import record. It saves the original bytes in
+`data/runtime/backups/<UTC-timestamp>-<domain>/` with mode `0600` and
+removes the new backup if the transaction rolls back. Ask retains the
+20 newest entries per video. The original files stay in place. After a
+successful import the server ignores them, even if they change.
+
+If reading, normalization or backup fails, the affected domain stays
+empty and rejects writes with HTTP 503 (`STORE_IMPORT_PENDING`). While
+Ask history is pending, video-scoped requests to `/v1/ask` and `/v1/answer`
+return 503 before retrieval or generation. Search still runs without
+feedback adjustments when feedback is unavailable.
 The other domain works independently. The server logs the count of invalid
 rows it skips. If every row is invalid, the import stays pending.
 
@@ -76,12 +83,21 @@ Run `mrl doctor --offline` to check for pending imports. The read-only
 including before the server first uses that domain. Check the server log,
 repair the named file or move it somewhere safe, then restart. The server
 retries on first use. Moving the file lets the server use a legacy file if
-present or complete an empty import if neither file exists.
+present or complete an empty import if neither file exists. If backup
+creation failed, check that `data/runtime/backups/` is a writable directory.
+The importer tries up to five names if a backup directory already exists.
 
-Video deletion still works while Ask history is unavailable. On import,
-the server excludes history for marked videos that are gone from the
-library. It keeps history for videos whose deletion failed. Deleting a
-video leaves its search feedback intact.
+Doctor retries a changing SQLite snapshot up to five times in total.
+If the store stays busy, run doctor again when writes slow down. A busy
+store or an unavailable SQLite `unix-none` driver for reading a live WAL
+produces a warning. A persistent schema mismatch remains an error.
+
+Video deletion still works while Ask history is unavailable. After the
+library save succeeds, the server confirms the deletion in SQLite. Import
+discards the old questions even if the same video ID has since been
+re-ingested. For an unconfirmed deletion, recovery keeps the questions
+only if the saved library still contains the video. Deleting a video
+leaves its search feedback intact.
 
 Run these commands from the server checkout while using its Python environment.
 

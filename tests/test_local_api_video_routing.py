@@ -766,6 +766,9 @@ def test_ask_route_uses_video_first_only_for_all_videos(
             calls.append(("plain", kwargs))
             return {"retrieval_mode": "hybrid", "details": {}, "results": []}
 
+        def require_ask_history_writable(self):
+            pass
+
         def save_ask_history(self, row):
             nonlocal elapsed
             elapsed += 0.125

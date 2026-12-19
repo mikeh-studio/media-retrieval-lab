@@ -1877,6 +1877,9 @@ def test_answer_route_alias_returns_grounded_answer_payload(monkeypatch):
                 "model": "gpt-4o-mini",
             }
 
+        def require_ask_history_writable(self):
+            pass
+
         def save_ask_history(self, payload):
             saved_history.update(payload)
             return payload

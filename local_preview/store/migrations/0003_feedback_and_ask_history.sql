@@ -17,5 +17,6 @@ CREATE INDEX ask_history_video_recent ON ask_history(video_id, created_at DESC, 
 
 CREATE TABLE deleted_sources (
     video_id TEXT PRIMARY KEY NOT NULL,
-    deleted_at TEXT NOT NULL
+    deleted_at TEXT NOT NULL,
+    confirmed_at TEXT
 );

@@ -25,6 +25,7 @@ from local_preview.store.history import (
     import_json_once,
     read_feedback,
     require_imported,
+    resolve_import_source,
     upsert_feedback,
 )
 from multilingual.source_model import timestamp_url
@@ -49,7 +50,6 @@ class FeedbackServiceMixin:
         "_feedback_loaded",
         "_infer_query_language",
         "_library_source",
-        "_resolve_existing_path",
         "_tokenize_for_lexical",
         "engine",
         "feedback",
@@ -78,7 +78,7 @@ class FeedbackServiceMixin:
                 return
             self._feedback_import_error = import_json_once(
                 self.store, "search_feedback", self.paths.backups_dir,
-                source=lambda: self._resolve_existing_path(
+                source=lambda: resolve_import_source(
                     self.paths.feedback_file, self.paths.legacy_feedback_file
                 ),
                 normalize=self._normalize_feedback_file, insert=self._import_feedback,

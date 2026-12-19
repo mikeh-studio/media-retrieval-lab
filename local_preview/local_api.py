@@ -486,13 +486,6 @@ class LocalRAGService(
         return normalize_source(video_id, source)
 
     @staticmethod
-    def _resolve_existing_path(*paths: Optional[Path]) -> Optional[Path]:
-        for path in paths:
-            if path and path.exists():
-                return path
-        return None
-
-    @staticmethod
     def _read_jsonl_file(path: Path) -> List[dict]:
         if not path.exists():
             return []
@@ -1995,6 +1988,8 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                         return SERVICE.retrieve_agentic(question, video_id=video_id, **options)["retrieval"]
                     return SERVICE.retrieve(question, video_id=video_id, **options)
 
+                if video_id:
+                    SERVICE.require_ask_history_writable()
                 retrieval, result = answer_retrieval(
                     SERVICE, question, retrieve, provider=provider, model=model_override,
                 )

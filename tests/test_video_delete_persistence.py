@@ -1,12 +1,15 @@
 """Deleting through the service must survive a library reload."""
 
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+os.environ["YT_RAG_SKIP_GLOBAL_SERVICE"] = "1"
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "local_preview"))
 from local_api import LocalRAGService
+from local_preview.runtime_paths import RuntimePaths
 from multilingual.video_library import VideoLibrary
 
 
@@ -30,6 +33,7 @@ def test_delete_survives_restart(tmp_path):
         "ABCDEFGHIJK" in VideoLibrary(str(tmp_path), processor=EmptyProcessor()).videos
     )
     service = LocalRAGService(engine=SimpleNamespace(library=library), data_dir=tmp_path)
+    service.paths = RuntimePaths.for_data_dir(tmp_path, legacy_dir=tmp_path / "legacy")
     service._mark_video_router_stale = Mock()
     service._delete_ask_history = Mock()
     service.delete_video("ABCDEFGHIJK")
@@ -51,6 +55,7 @@ def test_delete_saves_while_holding_the_router_lock(tmp_path):
     }
     library.save()
     service = LocalRAGService(engine=SimpleNamespace(library=library), data_dir=tmp_path)
+    service.paths = RuntimePaths.for_data_dir(tmp_path, legacy_dir=tmp_path / "legacy")
     service._mark_video_router_stale = Mock()
     service._delete_ask_history = Mock()
     held = []

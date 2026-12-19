@@ -60,6 +60,33 @@ def check_skipped_rows(domain: str, skipped: int, normalized: dict) -> None:
             raise ValueError(f"No valid rows in {domain}")
 
 
+def resolve_import_source(primary: Path, legacy: Path) -> Path | None:
+    """Prefer the runtime entry even when it is a dangling symlink."""
+    for path in (primary, legacy):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            # Surface this path in doctor and let the importer report the read error.
+            pass
+        return path
+    return None
+
+
+def _new_backup_dir(parent: Path, domain: str) -> Path:
+    parent.mkdir(parents=True, exist_ok=True)
+    for _ in range(5):
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        directory = parent / f"{stamp}-{domain}"
+        try:
+            directory.mkdir(mode=0o700)
+        except FileExistsError:
+            continue
+        return directory
+    raise FileExistsError(f"Could not reserve a backup directory under {parent}")
+
+
 def import_json_once(
     store: Database, domain: str, backups_dir: Path, *,
     source: Callable[[], Path | None], normalize: Callable,
@@ -69,6 +96,7 @@ def import_json_once(
     with store.read() as conn:
         if imported(conn, domain):
             return None
+        require_empty_domain(conn, domain)
 
     records = {}
     backup = None
@@ -82,20 +110,24 @@ def import_json_once(
         logger.exception("Cannot import %s from %s. Will retry on next start.", domain, path)
         source_name = path or getattr(exc, "filename", None) or f"{domain}.json"
         return f"{domain}: import pending. Please repair or move {source_name}, then restart."
-    if path is not None:
-        while True:
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-            backup = backups_dir / f"{stamp}-{domain}"
+    # Keep filesystem I/O outside the write lock. Only retain the backup
+    # once this process has successfully committed its ledger entry.
+    committed = False
+    try:
+        if path is not None:
             try:
-                backup.mkdir(mode=0o700, parents=True)
-                break
-            except FileExistsError:
-                continue
-        write_private(backup / path.name, data)
+                backup = _new_backup_dir(backups_dir, domain)
+                write_private(backup / path.name, data)
+            except OSError:
+                logger.exception(
+                    "Cannot back up %s under %s. Will retry on next start.", path, backups_dir
+                )
+                return f"{domain}: import pending. Please repair {backups_dir}, then restart."
 
-    with store.transaction() as conn:
-        # Another process may have finished while we prepared the input.
-        if not imported(conn, domain):
+        with store.transaction() as conn:
+            # Another process may have finished while we prepared the input.
+            if imported(conn, domain):
+                return None
             require_empty_domain(conn, domain)
             # Claim the domain before reconciling deletions. The claim, rows
             # and final count roll back together on any failure.
@@ -106,11 +138,14 @@ def import_json_once(
                   json.dumps([str(path)] if path else [])))
             count = insert(conn, records)
             conn.execute("UPDATE imports SET row_count = ? WHERE domain = ?", (count, domain))
-            return None
-
-    if backup is not None:
-        (backup / path.name).unlink()
-        backup.rmdir()
+        committed = True
+    finally:
+        if backup is not None and not committed:
+            try:
+                (backup / path.name).unlink(missing_ok=True)
+                backup.rmdir()
+            except OSError:
+                logger.exception("Cannot remove unused backup %s", backup)
     return None
 
 

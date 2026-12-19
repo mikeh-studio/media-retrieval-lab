@@ -661,3 +661,109 @@ def test_export_skips_unimported_domains_without_upgrading_jobs_database(tmp_pat
     assert capsys.readouterr().out.count("Skipped") == 2
     assert not out.exists()
     assert Database(path).schema_status()["version"] == 2
+
+
+@pytest.mark.parametrize("empty_wal", [False, True])
+def test_doctor_during_commits(tmp_path, monkeypatch, empty_wal):
+    from local_preview.store import database
+
+    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
+    db = Database(tmp_path / "data/runtime/mrl.sqlite3")
+    db.migrate()
+    # Synchronize commits with schema reads instead of relying on scheduler timing.
+    requests, committed = Queue(), Queue()
+
+    def write():
+        with closing(sqlite3.connect(db.path, isolation_level=None)) as writer:
+            writer.execute("CREATE TABLE activity (id INTEGER PRIMARY KEY)")
+            if empty_wal:
+                writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            committed.put(True)
+            while requests.get(timeout=5):
+                writer.execute("INSERT INTO activity DEFAULT VALUES")
+                committed.put(True)
+
+    schema = database._schema
+    calls = 0
+
+    def during_read(conn, migrations):
+        nonlocal calls
+        calls += 1
+        if not empty_wal or calls == 1:
+            requests.put(True)
+            committed.get(timeout=5)
+            if empty_wal:
+                raise sqlite3.DatabaseError("database disk image is malformed")
+        return schema(conn, migrations)
+
+    monkeypatch.setattr(database, "_schema", during_read)
+    reports = []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        writer = pool.submit(write)
+        try:
+            committed.get(timeout=5)
+            cli._check_store(lambda *row: reports.append(row))
+        finally:
+            requests.put(False)
+            writer.result(timeout=5)
+    (_, status, detail), = reports
+    if empty_wal:
+        assert status == "ok", detail
+    else:
+        assert status == "warn" and "store busy" in detail.lower(), detail
+    assert 1 < calls <= 5
+
+
+def test_doctor_warns_when_unix_none_unavailable(tmp_path, monkeypatch):
+    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
+    db = Database(tmp_path / "data/runtime/mrl.sqlite3")
+    db.migrate()
+    connect = sqlite3.connect
+
+    def unavailable(database, **kwargs):
+        if "vfs=unix-none" in database:
+            raise sqlite3.OperationalError("no such vfs: unix-none")
+        return connect(database, **kwargs)
+
+    with closing(connect(db.path, isolation_level=None)) as writer:
+        writer.execute("CREATE TABLE activity (id INTEGER PRIMARY KEY)")
+        monkeypatch.setattr(sqlite3, "connect", unavailable)
+        reports = []
+        cli._check_store(lambda *row: reports.append(row))
+    (_, status, detail), = reports
+    assert status == "warn" and "unix-none" in detail
+
+
+@pytest.mark.parametrize("race", ["disappearing_sidecar", "starting_writer"])
+def test_doctor_handles_sidecar_turnover(tmp_path, monkeypatch, race):
+    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
+    db = Database(tmp_path / "data/runtime/mrl.sqlite3")
+    db.migrate()
+    shm = Path(f"{db.path}-shm")
+    reports = []
+    with closing(sqlite3.connect(db.path, isolation_level=None)) as writer:
+        writer.execute("CREATE TABLE activity (id INTEGER PRIMARY KEY)")
+        if race == "disappearing_sidecar":
+            access = os.access
+
+            def last_close(path, mode):
+                if path == shm:
+                    writer.close()
+                return access(path, mode)
+
+            monkeypatch.setattr(os, "access", last_close)
+        else:
+            exists = Path.exists
+            missing = True
+
+            def opening(path):
+                nonlocal missing
+                if path == shm and missing:
+                    missing = False
+                    return False
+                return exists(path)
+
+            monkeypatch.setattr(Path, "exists", opening)
+        cli._check_store(lambda *row: reports.append(row))
+    (_, status, detail), = reports
+    assert status == "ok", detail

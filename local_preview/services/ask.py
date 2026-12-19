@@ -39,6 +39,8 @@ from local_preview.store.history import (
     import_json_once,
     insert_history,
     read_ask_history,
+    require_imported,
+    resolve_import_source,
 )
 from multilingual.source_model import canonical_url, normalize_source, timestamp_url
 
@@ -105,7 +107,6 @@ class AskServiceMixin:
         "_infer_query_language",
         "_library_source",
         "_llm_text_response",
-        "_resolve_existing_path",
         "_resolve_llm_model",
         "_tokenize_for_lexical",
         "ask_history",
@@ -124,7 +125,7 @@ class AskServiceMixin:
                 return
             self._ask_history_import_error = import_json_once(
                 self.store, "ask_history", self.paths.backups_dir,
-                source=lambda: self._resolve_existing_path(
+                source=lambda: resolve_import_source(
                     self.paths.ask_history_file, self.paths.legacy_ask_history_file
                 ),
                 normalize=self._normalize_ask_history_file, insert=self._import_ask_history,
@@ -144,10 +145,12 @@ class AskServiceMixin:
 
     def _consume_history_deletions(self, conn) -> set[str]:
         """Resolve marks against the loaded library in the caller's transaction."""
-        # A marked video still present means its library deletion did not persist.
+        # Only an unconfirmed mark needs the saved library to resolve a crash.
         deleted = {
-            video_id for (video_id,) in conn.execute("SELECT video_id FROM deleted_sources")
-            if video_id not in self.engine.library.videos
+            video_id for video_id, confirmed in conn.execute(
+                "SELECT video_id, confirmed_at FROM deleted_sources"
+            )
+            if confirmed is not None or video_id not in self.engine.library.videos
         }
         conn.execute("DELETE FROM deleted_sources")
         return deleted
@@ -362,10 +365,19 @@ class AskServiceMixin:
                 written += len(rows)
         return written
 
-    def save_ask_history(self, payload: dict) -> dict:
+    def _require_ask_history_import(self) -> None:
         self._ensure_ask_history_loaded()
         if self._ask_history_import_error:
             raise StoreUnavailableError(self._ask_history_import_error)
+
+    def require_ask_history_writable(self) -> None:
+        """Check the current ledger before spending time or tokens on a scoped answer."""
+        self._require_ask_history_import()
+        with self.store.read() as conn:
+            require_imported(conn, "ask_history")
+
+    def save_ask_history(self, payload: dict) -> dict:
+        self._require_ask_history_import()
         record = self._normalize_ask_history_record(payload.get("video_id"), payload)
         if not record:
             raise ValueError("video_id and question are required")
