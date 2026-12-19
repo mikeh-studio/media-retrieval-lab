@@ -346,8 +346,8 @@ class LocalRAGService(
         self.ask_history_lock = threading.Lock()
         self.ask_history: Dict[str, List[dict]] = {}
         self.log_lock = threading.Lock()
-        self._load_feedback()
-        self._load_ask_history()
+        self._feedback_loaded = False
+        self._ask_history_loaded = False
         # Pre-warm the cross-encoder off the request path when reranking is
         # enabled globally, so the first reranked request doesn't stall on a
         # model download.

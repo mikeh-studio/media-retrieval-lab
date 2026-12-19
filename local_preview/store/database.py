@@ -305,12 +305,20 @@ class Database:
             _transaction.active = False
 
     @contextmanager
-    def read(self) -> Iterator[sqlite3.Connection]:
-        """Hold a query-only snapshot of the validated schema without a write lock."""
-        migrations = self._ensure_migrated()
+    def read(self, *, migrate: bool = True) -> Iterator[sqlite3.Connection]:
+        """Hold a query-only snapshot of the validated schema without a write lock.
+
+        Exporters can opt out of creation and migration when they also support
+        earlier schemas. Still verify the full history up to the version on disk.
+        """
+        migrations = self._ensure_migrated() if migrate else _load_migrations(self._migrations_dir)
         with self._connect(options="mode=ro") as conn, conn:
             conn.execute("PRAGMA query_only = ON")
             conn.execute("BEGIN")
+            if not migrate:
+                version = _user_version(conn)
+                if version > 0:
+                    migrations = migrations[:version]
             _check_current(conn, migrations)
             with _guard_transaction(conn):
                 yield conn

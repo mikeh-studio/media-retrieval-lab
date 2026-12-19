@@ -23,6 +23,8 @@ to run.
 | --- | --- |
 | `mrl serve [--host 127.0.0.1] [--port 8000] [--allow-remote]` | Start the UI and API. The defaults match `python local_preview/local_api.py`. The script still accepts a positional port. |
 | `mrl doctor [--offline] [--json]` | Check Python, runtime imports and versions, the Japanese dictionary, configured model files, ffmpeg, ffprobe, provider key presence and write access to `data/`. |
+| `mrl store export --out DIR` | Write imported search feedback and Ask history as JSON. |
+| `mrl store backup --out FILE` | Back up the entire SQLite database, including jobs. |
 | `mrl eval --list` | List `real_runner`, `experiments`, `summary.runner`, `stt.runner` and `digest.runner`. |
 | `mrl eval NAME [args...]` | Forward arguments and return the runner's exit code. For example, `mrl eval experiments compare --help` runs `python -m evals.experiments compare --help`. |
 
@@ -52,6 +54,46 @@ Doctor treats the placeholder keys in `.env.example` as missing.
 OCR and frame extraction need both command-line tools. Doctor doesn't test CLI
 provider logins. `--json` returns a `ready` boolean and a `checks` array with
 `name`, `status` and `detail` for each entry.
+
+## Search feedback and Ask history
+
+The server stores both in `data/runtime/mrl.sqlite3`. On first use of each
+domain, it looks for `search_feedback.json` or `ask_history.json` in
+`data/runtime/`, falling back to `local_preview/data/`. It copies the original
+bytes to `data/runtime/backups/<UTC-timestamp>-<domain>/` with mode `0600`
+before importing the records. Ask retains the 20 newest entries per video.
+The original files stay in place. After a successful import the server
+ignores them, even if they change. A missing file counts as an empty import.
+
+If a file cannot be parsed, the server logs the error and continues with
+the rows in SQLite. Repair the file and restart the server to retry on next
+use. The newer feedback timestamp wins for each key. Ask merges the entries
+and reapplies the limit.
+
+Run these commands from the server checkout while using its Python environment.
+
+```sh
+mrl store export --out ~/mrl-export
+mrl store backup --out ~/mrl-backup.sqlite3
+```
+
+Both commands use the server's data root, require an existing database
+and refuse to overwrite files. Export writes private JSON files from one
+snapshot. It skips domains awaiting import and reports that JSON is still
+their source. If an import failed, repair and retry it before rollback so
+the export includes subsequent writes. Backup includes committed SQLite
+changes even while the server is running.
+
+### Roll back to a JSON-based version
+
+1. Pause writes, export to a fresh directory and check which files were written.
+2. Stop the server.
+3. Move `data/runtime/mrl.sqlite3` and any matching `-wal` and `-shm`
+   sidecars together to a safe location outside `runtime/`.
+4. Copy the exported JSON files into `data/runtime/`, keeping mode `0600`.
+   Leave any skipped domain's original JSON in place.
+5. Run the older version. The JSON export covers feedback and Ask history.
+   Keep the database copy for other state such as jobs.
 
 ## Answer providers
 

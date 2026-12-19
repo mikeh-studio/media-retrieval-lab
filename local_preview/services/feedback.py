@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import math
 import uuid
 from datetime import datetime, timezone
@@ -14,12 +13,13 @@ from local_preview.feedback_keys import (
     feedback_record_key,
     normalize_feedback_query,
 )
-from local_preview.services._shared import _chmod_private, _jaccard_similarity, now_iso
+from local_preview.services._shared import _jaccard_similarity, now_iso
 from local_preview.services.search import (
     RETRIEVAL_MODES,
     lexical_token_version,
     normalize_language,
 )
+from local_preview.store.history import import_json_once, read_feedback, upsert_feedback
 from multilingual.source_model import timestamp_url
 
 
@@ -38,6 +38,7 @@ class FeedbackServiceMixin:
 
     REQUIRES_HOST = (
         "_chunk_identity",
+        "_feedback_loaded",
         "_infer_query_language",
         "_library_source",
         "_resolve_existing_path",
@@ -48,6 +49,7 @@ class FeedbackServiceMixin:
         "feedback_lock",
         "feedback_tuning_enabled",
         "paths",
+        "store",
     )
     OPTIONAL_HOST = ()
 
@@ -60,58 +62,60 @@ class FeedbackServiceMixin:
             "min_similarity": FEEDBACK_MIN_SIMILARITY,
         }
 
-    def _load_feedback(self) -> None:
-        self.paths.feedback_file.parent.mkdir(parents=True, exist_ok=True)
-        source_path = self._resolve_existing_path(
-            self.paths.feedback_file, self.paths.legacy_feedback_file
-        )
-        if source_path is None:
+    def _ensure_feedback_loaded(self) -> None:
+        if self._feedback_loaded:
             return
-        try:
-            raw = json.loads(source_path.read_text(encoding="utf-8"))
-            normalized: Dict[str, dict] = {}
+        with self.feedback_lock:
+            if self._feedback_loaded:
+                return
+            import_json_once(
+                self.store, "search_feedback", self.paths.backups_dir,
+                source=lambda: self._resolve_existing_path(
+                    self.paths.feedback_file, self.paths.legacy_feedback_file
+                ),
+                normalize=self._normalize_feedback_file, insert=self._import_feedback,
+            )
+            with self.store.read() as conn:
+                records = read_feedback(conn)
+            # The active lexical tokenizer can change between server starts.
+            for key, record in records.items():
+                if record.get("token_version") != lexical_token_version():
+                    records[key] = self._normalize_feedback_record(record)
+            self.feedback = records
+            self._rebuild_feedback_index()
+            self._feedback_loaded = True
 
-            if isinstance(raw, dict):
-                iterable = raw.values()
-            elif isinstance(raw, list):
-                iterable = raw
-            else:
-                iterable = []
-
-            for row in iterable:
-                record = self._normalize_feedback_record(row)
-                if not record:
+    def _normalize_feedback_file(self, raw) -> dict:
+        if not isinstance(raw, (dict, list)):
+            raise ValueError("Expected a feedback object or list")
+        normalized = {}
+        for row in raw.values() if isinstance(raw, dict) else raw:
+            record = self._normalize_feedback_record(row)
+            if not record:
+                continue
+            existing = normalized.get(record["key"])
+            # Query-less duplicates collapse to one key. Later file order
+            # wins unless both dates parse and the existing row is newer.
+            if existing:
+                previous = self._feedback_date(existing)
+                current = self._feedback_date(record)
+                if previous and current and previous > current:
                     continue
-                existing = normalized.get(record["key"])
-                if existing:
-                    # Query-less legacy rows for the same chunk/mode collapse to one
-                    # query-aware key. Keep the newest parseable timestamp; if both
-                    # timestamps are malformed, later file order intentionally wins.
-                    existing_dt = self._parse_iso_datetime(
-                        existing.get("updated_at")
-                    ) or self._parse_iso_datetime(existing.get("created_at"))
-                    record_dt = self._parse_iso_datetime(
-                        record.get("updated_at")
-                    ) or self._parse_iso_datetime(record.get("created_at"))
-                    if existing_dt and record_dt and existing_dt > record_dt:
-                        continue
-                normalized[record["key"]] = record
+            normalized[record["key"]] = record
+        return normalized
 
-            self.feedback = normalized
-        except Exception:
-            self.feedback = {}
-        self._rebuild_feedback_index()
-
-    def _persist_feedback(self) -> None:
-        self.paths.feedback_file.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = self.paths.feedback_file.with_suffix(".tmp")
-        temp_path.write_text(
-            json.dumps(self.feedback, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        _chmod_private(temp_path)
-        temp_path.replace(self.paths.feedback_file)
-        _chmod_private(self.paths.feedback_file)
+    def _import_feedback(self, conn, records: dict) -> int:
+        for key, record in records.items():
+            existing = conn.execute(
+                "SELECT updated_at FROM search_feedback WHERE key = ?", (key,)
+            ).fetchone()
+            if existing:
+                previous = self._parse_iso_datetime(existing[0])
+                current = self._parse_iso_datetime(record["updated_at"])
+                if not current or (previous and previous >= current):
+                    continue
+            upsert_feedback(conn, record)
+        return len(records)
 
     @staticmethod
     def _coerce_optional_float(value):
@@ -243,6 +247,11 @@ class FeedbackServiceMixin:
             return parsed.replace(tzinfo=timezone.utc)
         return parsed.astimezone(timezone.utc)
 
+    def _feedback_date(self, record: dict) -> Optional[datetime]:
+        return self._parse_iso_datetime(record.get("updated_at")) or self._parse_iso_datetime(
+            record.get("created_at")
+        )
+
     def _rebuild_feedback_index(self) -> None:
         index: Dict[str, dict] = {}
         for record in self.feedback.values():
@@ -297,9 +306,7 @@ class FeedbackServiceMixin:
             )
             if similarity < FEEDBACK_MIN_SIMILARITY:
                 continue
-            updated_dt = self._parse_iso_datetime(
-                record.get("updated_at")
-            ) or self._parse_iso_datetime(record.get("created_at"))
+            updated_dt = self._feedback_date(record)
             if updated_dt is None:
                 age_days = 0.0
             else:
@@ -341,6 +348,8 @@ class FeedbackServiceMixin:
         tuning_enabled = self.feedback_tuning_enabled if enabled is None else bool(enabled)
         if not rows:
             return {"results": [], "adjusted_count": 0}
+        if tuning_enabled:
+            self._ensure_feedback_loaded()
 
         query_language = self._infer_query_language(query)
         query_tokens = self._tokenize_for_lexical(query, language=query_language)
@@ -390,6 +399,7 @@ class FeedbackServiceMixin:
         }
 
     def save_search_feedback(self, payload: dict) -> dict:
+        self._ensure_feedback_loaded()
         query = str(payload.get("query") or "").strip()
         retrieval_mode = str(payload.get("retrieval_mode") or "").strip().lower()
         model = str(payload.get("model") or "").strip().lower()
@@ -464,8 +474,12 @@ class FeedbackServiceMixin:
                 else now,
                 "updated_at": now,
             }
+            # The live save response predates token_version. Store the full
+            # normalized shape that the JSON loader exposed after a restart.
+            stored = self._normalize_feedback_record(record)
+            with self.store.transaction() as conn:
+                upsert_feedback(conn, stored)
             self.feedback[identity] = record
-            self._persist_feedback()
             self._rebuild_feedback_index()
             return record
 
@@ -477,6 +491,7 @@ class FeedbackServiceMixin:
         query: Optional[str] = None,
         limit: int = 500,
     ) -> List[dict]:
+        self._ensure_feedback_loaded()
         scoped_video = str(video_id or "").strip()
         scoped_label = str(label or "").strip().lower()
         scoped_query = self._normalize_feedback_query(query or "")
@@ -512,6 +527,7 @@ class FeedbackServiceMixin:
         video_id: Optional[str] = None,
         label: Optional[str] = None,
     ) -> int:
+        self._ensure_feedback_loaded()
         scoped_video = str(video_id or "").strip()
         scoped_label = str(label or "").strip().lower()
 
@@ -532,13 +548,15 @@ class FeedbackServiceMixin:
             ]
             if not keys:
                 return 0
+            with self.store.transaction() as conn:
+                conn.executemany("DELETE FROM search_feedback WHERE key = ?", [(k,) for k in keys])
             for key in keys:
                 self.feedback.pop(key, None)
-            self._persist_feedback()
             self._rebuild_feedback_index()
             return len(keys)
 
     def list_feedback_videos(self) -> List[dict]:
+        self._ensure_feedback_loaded()
         with self.feedback_lock:
             rows = list(self.feedback.values())
 

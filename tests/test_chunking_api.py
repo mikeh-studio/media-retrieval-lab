@@ -156,12 +156,12 @@ def _make_service_with_video(video_id="testvid12345", language="en", segment_cou
     service.feedback_index = {}
     service.feedback_lock = threading.Lock()
     service.feedback_tuning_enabled = False
-    service._persist_feedback = lambda: None
     data_dir = Path(tempfile.mkdtemp())
     service.paths = RuntimePaths.for_data_dir(data_dir, legacy_dir=data_dir / "legacy")
     service.openai_model = "gpt-4o-mini"
     service.ask_history_lock = threading.Lock()
     service.ask_history = {}
+    service._ask_history_loaded = True
     service.log_lock = threading.Lock()
     service.title_cache = {}
     service.ingest_job_store = InMemoryJobStore()

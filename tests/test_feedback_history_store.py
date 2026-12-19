@@ -1,0 +1,355 @@
+"""SQLite persistence and legacy JSON compatibility for search feedback and Ask."""
+
+from contextlib import contextmanager
+from copy import deepcopy
+import json
+import multiprocessing
+from pathlib import Path
+import sqlite3
+import stat
+from types import SimpleNamespace
+from unittest.mock import Mock
+from uuid import UUID
+
+import pytest
+
+from local_preview import cli
+from local_preview.runtime_paths import RuntimePaths
+from local_preview.store import Database
+
+
+@pytest.fixture(autouse=True)
+def isolated_server(monkeypatch):
+    monkeypatch.setenv("YT_RAG_SKIP_GLOBAL_SERVICE", "1")
+
+
+def host(root, library=None):
+    from local_preview.local_api import LocalRAGService
+
+    engine = SimpleNamespace(library=library or SimpleNamespace(videos={}))
+    service = LocalRAGService(engine=engine, data_dir=root)
+    service.paths = RuntimePaths.for_data_dir(root, legacy_dir=root / "legacy")
+    return service
+
+
+def legacy_feedback():
+    old = {"video_id": "b", "chunk_index": "3", "label": "relevant",
+           "id": "old", "created_at": "2026-01-01"}
+    bad_date = dict(old, chunk_index=None, start="1.5", created_at="unknown")
+    return [
+        None, {}, {"video_id": "v"}, dict(old, start="bad"),
+        dict(old, id="new", label="NOT_RELEVANT", updated_at="2026-01-02Z"),
+        old, bad_date, dict(bad_date, id="last", label="not_relevant"),
+        dict(old, query=" Fresh  Query ", query_tokens=[" A ", "", "B"],
+             token_version="current", feedback_key="legacy", retrieval_mode="dense",
+             rank="1", score="0.4", lexical_score="", dense_score="bad", language="en"),
+        {"video_id": "a", "label": "relevant", "query": "Test", "query_tokens": ["stale"],
+         "token_version": "old", "retrieval_mode": "invalid", "chunk_key": "custom",
+         "query_hash": "kept", "chunk_index": "bad", "rank": "bad", "url": "link"},
+    ]
+
+
+def legacy_history():
+    return {
+        "b": [None, {}, {"question": " "}, *[
+            {"id": str(i), "created_at": f"2026-01-{i:02}", "question": f" Q{i} "}
+            for i in range(1, 23)
+        ]],
+        " a ": [
+            {"question": " 日本語 ", "created_at": "2026-01-22", "status": "invalid",
+             "confidence": "invalid", "answer": " OK ", "warnings": ["", " w "],
+             "k": -1, "sources": [None, {}, {"video_id": "a", "start": "1", "chunk_index": "2"}],
+             "citations": [False, {}, {"video_id": "a", "citation_id": "bad", "chunk_index": "bad"},
+                           {"video_id": "a", "citation_id": "5", "chunk_index": "3", "start": 2}],
+             "retrieval_details": {"x": True}, "retrieved_chunks": [{"text": "foo"}]},
+            {"question": "tie", "id": "t", "created_at": "2026-01-22", "url": "u",
+             "source_fingerprint": "known", "confidence": "high", "chunking_version": "v1"},
+        ],
+        "ignored": {}, "empty": [False], "": [{"question": "missing video"}],
+    }
+
+
+REVIEW = {"video_id": "v", "query": "boat", "label": "relevant", "retrieval_mode": "dense",
+          "chunk_index": 0}
+
+
+def test_import_matches_legacy_loaders_and_exports(tmp_path, monkeypatch):
+    from local_preview.services import feedback
+
+    # Captured from f552f37 with the same clock, UUID and tokenizer version.
+    # Expand the identical per-question defaults from a single frozen row.
+    fixture = Path(__file__).parent / "fixtures/feedback_history.frozen.json"
+    expected = json.loads(fixture.read_text(encoding="utf-8"))
+    template = expected["ask_history"]["b"][0]
+    expected["ask_history"]["b"] = [
+        dict(template, id=str(i), question=f"Q{i}", created_at=f"2026-01-{i:02}")
+        for i in range(22, 2, -1)
+    ]
+    monkeypatch.setattr(feedback, "lexical_token_version", lambda: "current")
+    monkeypatch.setattr(feedback, "now_iso", lambda: "2026-01-02Z")
+    monkeypatch.setattr("uuid.uuid4", lambda: UUID(int=1))
+    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
+    service = host(tmp_path / "data")
+    paths = service.paths
+    assert not paths.runtime_dir.exists()
+    paths.runtime_dir.mkdir(parents=True)
+    paths.legacy_dir.mkdir()
+    paths.legacy_feedback_file.write_text(json.dumps(legacy_feedback()))
+    paths.ask_history_file.write_bytes(json.dumps(legacy_history(), ensure_ascii=False).encode() + b"\r\n")
+    service.list_feedback_videos()
+    listed = service.list_ask_history(limit=100)
+    assert [r["question"] for r in listed[:3]] == ["Q22", "日本語", "tie"]
+    assert service.ask_history == expected["ask_history"]
+    assert service.feedback == expected["search_feedback"]
+    assert list(service.feedback) == list(expected["search_feedback"])
+
+    out = tmp_path / "out"
+    assert cli.main(["store", "export", "--out", str(out)]) == 0
+    with service.store.read() as conn:
+        for domain, source, count in [("search_feedback", paths.legacy_feedback_file, 4),
+                                      ("ask_history", paths.ask_history_file, 22)]:
+            stamp, directory, files, size = conn.execute(
+                "SELECT imported_at, backup_dir, source_files, row_count FROM imports WHERE domain=?",
+                (domain,),
+            ).fetchone()
+            assert stamp and json.loads(files) == [str(source)] and size == count
+            assert Path(directory).parent == paths.backups_dir
+            assert Path(directory).name.endswith("-" + domain)
+            backup = Path(directory) / source.name
+            exported = out / source.name
+            assert backup.read_bytes() == source.read_bytes()
+            assert stat.S_IMODE(backup.stat().st_mode) == 0o600
+            assert stat.S_IMODE(exported.stat().st_mode) == 0o600
+            assert exported.read_bytes() == json.dumps(
+                expected[domain], ensure_ascii=False, indent=2
+            ).encode()
+
+    paths.feedback_file.write_text("{}")
+    paths.ask_history_file.write_text("{}")
+    restarted = host(paths.data_dir)
+    restarted._resolve_existing_path = Mock(side_effect=AssertionError("JSON consulted again"))
+    assert restarted.list_search_feedback() == service.list_search_feedback()
+    assert restarted.list_ask_history(limit=100) == listed
+
+
+def test_missing_files_are_recorded_independently(tmp_path):
+    service = host(tmp_path)
+    assert service.list_ask_history() == []
+    with service.store.read() as conn:
+        assert conn.execute("SELECT domain, row_count, backup_dir, source_files FROM imports").fetchall() == [
+            ("ask_history", 0, None, "[]")
+        ]
+    assert service.list_search_feedback() == []
+    assert not service.paths.backups_dir.exists()
+    with service.store.read() as conn:
+        assert conn.execute("SELECT row_count, backup_dir, source_files FROM imports").fetchall() == [
+            (0, None, "[]"), (0, None, "[]")
+        ]
+
+
+def test_retry_bad_files_merges_writes_and_caps_history(tmp_path, caplog):
+    service = host(tmp_path)
+    paths = service.paths
+    paths.runtime_dir.mkdir()
+    paths.feedback_file.write_bytes(b"{")
+    paths.ask_history_file.write_bytes(b"\xff")
+    saved = service.save_search_feedback(REVIEW)
+    service.save_search_feedback(dict(REVIEW, chunk_index=1))
+    question = service.save_ask_history({"video_id": "v", "question": "recent", "created_at": "2099"})
+    assert "search_feedback" in caplog.text and "ask_history" in caplog.text
+    assert paths.feedback_file.read_bytes() == b"{"
+    assert paths.ask_history_file.read_bytes() == b"\xff"
+    assert not paths.backups_dir.exists()
+    with service.store.read() as conn:
+        assert conn.execute("SELECT * FROM imports").fetchall() == []
+    assert host(tmp_path).list_ask_history() == [question]
+    paths.feedback_file.write_text(json.dumps({
+        "older": dict(REVIEW, updated_at="2000-01-01", label="not_relevant"),
+        "newer": dict(REVIEW, updated_at="2099-01-01", chunk_index=1, label="not_relevant"),
+    }))
+    paths.ask_history_file.write_text(json.dumps({"v": legacy_history()["b"]}))
+    restarted = host(tmp_path)
+    new, old = restarted.list_search_feedback()
+    assert old["id"] == saved["id"] and old["label"] == "relevant"
+    assert new["label"] == "not_relevant"
+    rows = restarted.list_ask_history(limit=100)
+    assert len(rows) == 20 and rows[0] == question and rows[-1]["question"] == "Q4"
+    with restarted.store.read() as conn:
+        assert conn.execute("SELECT count(*) FROM imports").fetchone() == (2,)
+        assert conn.execute("SELECT count(*) FROM ask_history").fetchone() == (20,)
+
+
+def _race_import(root, barrier):
+    service = host(root)
+    resolve = service._resolve_existing_path
+
+    def both_saw_missing_ledger(*paths):
+        barrier.wait(timeout=45)
+        return resolve(*paths)
+
+    service._resolve_existing_path = both_saw_missing_ledger
+    assert len(service.list_search_feedback()) == 1
+    assert len(service.list_ask_history()) == 1
+
+
+def test_two_processes_import_each_domain_once(tmp_path):
+    paths = RuntimePaths.for_data_dir(tmp_path)
+    paths.runtime_dir.mkdir()
+    paths.feedback_file.write_text(json.dumps([REVIEW]))
+    paths.ask_history_file.write_text(json.dumps({"v": [{"question": "q"}]}))
+    ctx = multiprocessing.get_context("spawn")
+    barrier = ctx.Barrier(2)
+    children = [ctx.Process(target=_race_import, args=(tmp_path, barrier)) for _ in range(2)]
+    for child in children:
+        child.start()
+    for child in children:
+        child.join(timeout=90)
+        assert child.exitcode == 0
+    with Database(paths.database_file).read() as conn:
+        assert conn.execute("SELECT domain, row_count FROM imports ORDER BY domain").fetchall() == [
+            ("ask_history", 1), ("search_feedback", 1)
+        ]
+        assert conn.execute("SELECT count(*) FROM ask_history").fetchone() == (1,)
+        assert conn.execute("SELECT count(*) FROM search_feedback").fetchone() == (1,)
+    assert len(list(paths.backups_dir.iterdir())) == 2
+
+
+def test_feedback_persistence_rerank_and_lazy_snapshot(tmp_path, monkeypatch):
+    service = host(tmp_path)
+    assert not service.store.path.exists()
+    row = {"video_id": "v", "chunk_index": 0, "score": 0.5, "rank": 2}
+    other = dict(row, chunk_index=1, score=0.6, rank=1)
+
+    def search(app, tuning=True):
+        app._dense_search = lambda query, k, language: [other, row]
+        return app.retrieve("boat", k=2, retrieval_mode="dense", feedback_tuning=tuning)["results"]
+
+    search(service, tuning=False)
+    assert not service.store.path.exists()
+    first = service.save_search_feedback(dict(REVIEW, model="model-a"))
+    assert "token_version" not in first
+    tuned = search(service)
+    assert tuned[0]["chunk_index"] == 0 and tuned[0]["feedback_signal"]["applied"]
+    restarted = host(tmp_path)
+    assert search(restarted) == tuned
+    assert not restarted._ask_history_loaded
+    monkeypatch.setattr(restarted.store, "read", Mock(side_effect=AssertionError("second read")))
+    monkeypatch.setattr(restarted.store, "transaction", Mock(side_effect=AssertionError("write")))
+    assert search(restarted) == tuned
+
+    updated = service.save_search_feedback(dict(REVIEW, label="not_relevant"))
+    for field in ("id", "model", "created_at"):
+        assert updated[field] == first[field]
+    service.save_search_feedback(dict(REVIEW, chunk_index=1))
+    writer = host(tmp_path)
+    assert writer.list_search_feedback(label="not_relevant")[0]["id"] == first["id"]
+    assert writer.delete_search_feedback(video_id="v", label="not_relevant") == 1
+    assert [r["chunk_index"] for r in host(tmp_path).list_search_feedback()] == [1]
+    assert search(restarted) == tuned
+
+
+def test_ask_cap_and_ties_survive_restart(tmp_path):
+    service = host(tmp_path)
+    service.save_ask_history({"video_id": "v", "question": "first", "created_at": "same"})
+    service.save_ask_history({"video_id": "a", "question": "other", "created_at": "same"})
+    for i in range(23):
+        service.save_ask_history({"video_id": "v", "question": str(i), "created_at": "same"})
+    service.save_ask_history({"video_id": "v", "question": "older", "created_at": "earlier"})
+    rows = service.list_ask_history(limit=100)
+    assert [r["question"] for r in rows] == [*map(str, range(22, 2, -1)), "other"]
+    restarted = host(tmp_path)
+    assert restarted.ask_history_summary("v") == {"ask_history_count": 20, "last_ask_at": "same"}
+    assert restarted.list_ask_history(limit=100) == rows
+    restarted._delete_ask_history("v")
+    assert host(tmp_path).list_ask_history() == rows[-1:]
+
+
+def test_rollback_keeps_both_caches_and_index(tmp_path, monkeypatch):
+    service = host(tmp_path)
+    service.save_search_feedback(REVIEW)
+    service.save_ask_history({"video_id": "v", "question": "original"})
+    original = deepcopy((service.feedback, service.feedback_index, service.ask_history))
+    transaction = service.store.transaction
+
+    @contextmanager
+    def fail_at_commit():
+        with transaction() as conn:
+            yield conn
+            raise sqlite3.OperationalError("commit failed")
+
+    monkeypatch.setattr(service.store, "transaction", fail_at_commit)
+    for change in (
+        lambda: service.save_search_feedback(dict(REVIEW, label="not_relevant")),
+        lambda: service.delete_search_feedback(video_id="v"),
+        lambda: service.save_ask_history({"video_id": "v", "question": "changed"}),
+        lambda: service._delete_ask_history("v"),
+    ):
+        with pytest.raises(sqlite3.OperationalError, match="commit failed"):
+            change()
+        assert (service.feedback, service.feedback_index, service.ask_history) == original
+    restarted = host(tmp_path)
+    assert restarted.list_ask_history() == service.list_ask_history()
+    assert restarted.list_search_feedback()[0]["label"] == "relevant"
+
+
+def test_failed_import_rolls_back_records_and_retries(tmp_path):
+    service = host(tmp_path)
+    with service.store.transaction() as conn:
+        conn.execute("""
+            CREATE TRIGGER fail_ledger BEFORE INSERT ON imports
+            BEGIN SELECT RAISE(ABORT, 'ledger failure'); END
+        """)
+    service.paths.ask_history_file.write_text(json.dumps({"v": [{"question": "q"}]}))
+    with pytest.raises(sqlite3.IntegrityError, match="ledger failure"):
+        service.list_ask_history()
+    assert not service._ask_history_loaded
+    with service.store.transaction() as conn:
+        assert conn.execute("SELECT * FROM ask_history").fetchall() == []
+        conn.execute("DROP TRIGGER fail_ledger")
+    assert len(service.list_ask_history()) == 1
+
+
+@pytest.mark.parametrize("crash", [None, "library_save", "history_delete"])
+def test_delete_video_recovery_only_touches_marked_history(tmp_path, crash):
+    # The saved library is separate from the mutated in-memory dictionary.
+    persisted = {"v": {}}
+    library = SimpleNamespace(videos=persisted.copy())
+    library.remove_video = library.videos.pop
+    library.save = persisted.clear
+    initial = host(tmp_path, library)
+    initial.save_search_feedback(REVIEW)
+    for video_id in ("v", "unlisted"):
+        initial.save_ask_history({"video_id": video_id, "question": video_id})
+    service = host(tmp_path, library)
+    if crash:
+        failure = Mock(side_effect=RuntimeError("crash"))
+        if crash == "library_save":
+            library.save = failure
+        else:
+            service._delete_ask_history = failure
+        with pytest.raises(RuntimeError, match="crash"):
+            service.delete_video("v")
+    else:
+        service.delete_video("v")
+        assert service.list_ask_history(video_id="v") == []
+    assert not service._feedback_loaded
+    with service.store.read() as conn:
+        pending = conn.execute("SELECT video_id FROM deleted_sources").fetchall()
+        assert pending == ([("v",)] if crash else [])
+        assert conn.execute("SELECT count(*) FROM ask_history").fetchone() == (2 if crash else 1,)
+
+    restarted = host(tmp_path, SimpleNamespace(videos=persisted))
+    assert bool(restarted.list_ask_history(video_id="v")) == (crash == "library_save")
+    assert restarted.ask_history_summary("unlisted")["ask_history_count"] == 1
+    assert restarted.list_search_feedback()[0]["video_id"] == "v"
+    with restarted.store.read() as conn:
+        assert conn.execute("SELECT * FROM deleted_sources").fetchall() == []
+
+
+def test_empty_library_and_unknown_delete_preserve_history(tmp_path):
+    service = host(tmp_path)
+    row = service.save_ask_history({"video_id": "missing", "question": "why?"})
+    service.engine.library.remove_video = service.engine.library.videos.pop
+    with pytest.raises(KeyError):
+        service.delete_video("missing")
+    assert host(tmp_path).list_ask_history() == [row]

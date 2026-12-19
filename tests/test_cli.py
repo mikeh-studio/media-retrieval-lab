@@ -197,7 +197,7 @@ def test_doctor_json(tmp_path, monkeypatch, capsys, doctor):
 
 @pytest.mark.parametrize("state, status, detail", [
     ("missing", "ok", "not created yet"),
-    ("current", "ok", "schema v2"),
+    ("current", "ok", "schema v3"),
     ("behind", "warn", "will migrate on first use"),
     ("newer", "error", "newer than supported"),
     ("mismatch", "error", "checksum"),
@@ -216,7 +216,7 @@ def test_doctor_store(doctor, tmp_path, monkeypatch, state, status, detail):
     elif state != "missing":
         with db.transaction() as conn:
             if state == "newer":
-                conn.execute("UPDATE schema_migrations SET version = 9999 WHERE version = 2")
+                conn.execute("UPDATE schema_migrations SET version = 9999 WHERE version = 3")
                 conn.execute("PRAGMA user_version = 9999")
             elif state == "mismatch":
                 conn.execute("UPDATE schema_migrations SET checksum = 'changed'")
@@ -569,3 +569,50 @@ def test_eval_dispatch(name, monkeypatch, tmp_path):
     args = ["--", "compare", "--help", "--list", "a path"]
     assert cli.main(["eval", name, *args]) == 7
     runner.assert_called_once_with(args)
+
+
+@pytest.mark.parametrize("action", ["export", "backup"])
+def test_store_missing_database_is_an_error(tmp_path, monkeypatch, capsys, action):
+    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
+    assert cli.main(["store", action, "--out", str(tmp_path / "out")]) == 1
+    assert "Database missing" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())
+
+
+def test_store_commands_use_server_root_without_loading_engine(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
+    monkeypatch.setitem(sys.modules, "local_preview.local_api", None)
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    monkeypatch.chdir(elsewhere)
+    db = Database(tmp_path / "data" / "runtime" / "mrl.sqlite3")
+    with db.transaction() as conn:
+        conn.execute("INSERT INTO imports VALUES ('search_feedback', 'today', NULL, '[]', 0)")
+    assert cli.main(["store", "export", "--out", "out"]) == 0
+    assert "Skipped ask_history. JSON in runtime" in capsys.readouterr().out
+    assert not Path("out/ask_history.json").exists()
+    assert Path("out/search_feedback.json").read_text() == "{}"
+    Path("out/search_feedback.json").write_text("preserve me")
+    assert cli.main(["store", "export", "--out", "out"]) == 1
+    assert "overwrite" in capsys.readouterr().err
+    assert Path("out/search_feedback.json").read_text() == "preserve me"
+    assert cli.main(["store", "backup", "--out", "copy.sqlite3"]) == 0
+    assert Path("copy.sqlite3").stat().st_mode & 0o777 == 0o600
+    with Database("copy.sqlite3").read() as conn:
+        assert conn.execute("SELECT domain FROM imports").fetchall() == [("search_feedback",)]
+    assert cli.main(["store", "backup", "--out", "copy.sqlite3"]) == 1
+    assert not Path("data").exists()
+
+
+def test_export_skips_unimported_domains_without_upgrading_jobs_database(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "ROOT_DIR", tmp_path)
+    directory = Path(cli.__file__).parent / "store" / "migrations"
+    for name in ("0001_imports_ledger.sql", "0002_jobs.sql"):
+        (tmp_path / name).write_bytes((directory / name).read_bytes())
+    path = tmp_path / "data" / "runtime" / "mrl.sqlite3"
+    Database(path, migrations_dir=tmp_path).migrate()
+    out = tmp_path / "out"
+    assert cli.main(["store", "export", "--out", str(out)]) == 0
+    assert capsys.readouterr().out.count("Skipped") == 2
+    assert not out.exists()
+    assert Database(path).schema_status()["version"] == 2

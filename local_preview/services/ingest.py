@@ -108,6 +108,7 @@ class IngestServiceMixin:
     REQUIRES_HOST = (
         "_audio_ingest",
         "_delete_ask_history",
+        "_ensure_ask_history_loaded",
         "_library_source",
         "_mark_video_router_stale",
         "ask_history_summary",
@@ -117,6 +118,7 @@ class IngestServiceMixin:
         "lock",
         "log_lock",
         "paths",
+        "store",
         "title_cache",
         "video_router_lock",
     )
@@ -216,6 +218,15 @@ class IngestServiceMixin:
 
     def delete_video(self, video_id: str):
         with self.library_write_lock:
+            # Finish any recovery before creating our own tombstone. A
+            # missing video must still raise without marking unrelated history.
+            self._ensure_ask_history_loaded()
+            if video_id in self.engine.library.videos:
+                with self.store.transaction() as conn:
+                    conn.execute("""
+                        INSERT INTO deleted_sources (video_id, deleted_at) VALUES (?, ?)
+                        ON CONFLICT(video_id) DO UPDATE SET deleted_at = excluded.deleted_at
+                    """, (video_id, now_iso()))
             # Hold the router lock through the save so an in-flight router
             # build cannot write the deleted source's excerpts back.
             with self.video_router_lock:

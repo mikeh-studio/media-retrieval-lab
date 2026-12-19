@@ -1,0 +1,241 @@
+{
+  "search_feedback": {
+    "b:3:65f323a9e1d80d61": {
+      "id": "new",
+      "key": "b:3:65f323a9e1d80d61",
+      "chunk_key": "b:3",
+      "query_hash": "65f323a9e1d80d61",
+      "query": "",
+      "query_language": "en",
+      "query_tokens": [],
+      "token_version": "current",
+      "retrieval_mode": "hybrid",
+      "model": "hybrid",
+      "label": "not_relevant",
+      "video_id": "b",
+      "chunk_index": 3,
+      "start": 0.0,
+      "end": 0.0,
+      "url": "https://www.youtube.com/watch?v=b&t=0s",
+      "video_title": "Video b",
+      "language": "ja",
+      "score": null,
+      "dense_score": null,
+      "lexical_score": null,
+      "hybrid_score": null,
+      "rank": null,
+      "created_at": "2026-01-01",
+      "updated_at": "2026-01-02Z"
+    },
+    "b:1500:1500:65f323a9e1d80d61": {
+      "id": "last",
+      "key": "b:1500:1500:65f323a9e1d80d61",
+      "chunk_key": "b:1500:1500",
+      "query_hash": "65f323a9e1d80d61",
+      "query": "",
+      "query_language": "en",
+      "query_tokens": [],
+      "token_version": "current",
+      "retrieval_mode": "hybrid",
+      "model": "hybrid",
+      "label": "not_relevant",
+      "video_id": "b",
+      "chunk_index": null,
+      "start": 1.5,
+      "end": 1.5,
+      "url": "https://www.youtube.com/watch?v=b&t=1s",
+      "video_title": "Video b",
+      "language": "ja",
+      "score": null,
+      "dense_score": null,
+      "lexical_score": null,
+      "hybrid_score": null,
+      "rank": null,
+      "created_at": "unknown",
+      "updated_at": "unknown"
+    },
+    "legacy:bb341939555dd5cb": {
+      "id": "old",
+      "key": "legacy:bb341939555dd5cb",
+      "chunk_key": "legacy",
+      "query_hash": "bb341939555dd5cb",
+      "query": " Fresh  Query ",
+      "query_language": "en",
+      "query_tokens": [
+        "a",
+        "b"
+      ],
+      "token_version": "current",
+      "retrieval_mode": "dense",
+      "model": "dense",
+      "label": "relevant",
+      "video_id": "b",
+      "chunk_index": 3,
+      "start": 0.0,
+      "end": 0.0,
+      "url": "https://www.youtube.com/watch?v=b&t=0s",
+      "video_title": "Video b",
+      "language": "en",
+      "score": 0.4,
+      "dense_score": null,
+      "lexical_score": null,
+      "hybrid_score": null,
+      "rank": 1,
+      "created_at": "2026-01-01",
+      "updated_at": "2026-01-01"
+    },
+    "custom:kept": {
+      "id": "fb_000000000000",
+      "key": "custom:kept",
+      "chunk_key": "custom",
+      "query_hash": "kept",
+      "query": "Test",
+      "query_language": "en",
+      "query_tokens": [
+        "test"
+      ],
+      "token_version": "current",
+      "retrieval_mode": "hybrid",
+      "model": "invalid",
+      "label": "relevant",
+      "video_id": "a",
+      "chunk_index": null,
+      "start": 0.0,
+      "end": 0.0,
+      "url": "link",
+      "video_title": "Video a",
+      "language": "ja",
+      "score": null,
+      "dense_score": null,
+      "lexical_score": null,
+      "hybrid_score": null,
+      "rank": null,
+      "created_at": "2026-01-02Z",
+      "updated_at": "2026-01-02Z"
+    }
+  },
+  "ask_history": {
+    "b": [
+      {
+        "id": "22",
+        "video_id": "b",
+        "video_title": "Video b",
+        "url": "https://www.youtube.com/watch?v=b",
+        "language": "ja",
+        "question": "Q22",
+        "k": 5,
+        "retrieval_mode": "hybrid",
+        "provider": "chatgpt",
+        "model": "",
+        "status": "answered",
+        "confidence": "low",
+        "answer": "",
+        "sources": [],
+        "citations": [],
+        "warnings": [],
+        "retrieved_chunks": [],
+        "retrieval_details": {},
+        "created_at": "2026-01-22",
+        "chunking_version": "unknown",
+        "source_fingerprint": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+      }
+    ],
+    "a": [
+      {
+        "id": "ask_00000000-0000-0000-0000-000000000001",
+        "video_id": "a",
+        "video_title": "Video a",
+        "url": "https://www.youtube.com/watch?v=a",
+        "language": "ja",
+        "question": "日本語",
+        "k": 1,
+        "retrieval_mode": "hybrid",
+        "provider": "chatgpt",
+        "model": "",
+        "status": "answered",
+        "confidence": "low",
+        "answer": "OK",
+        "sources": [
+          {
+            "video_id": "a",
+            "video_title": "a",
+            "video_url": "https://www.youtube.com/watch?v=a",
+            "language": "ja",
+            "chunk_index": 2,
+            "text": "",
+            "start": 1.0,
+            "end": 1.0,
+            "url": "https://www.youtube.com/watch?v=a&t=1s"
+          }
+        ],
+        "citations": [
+          {
+            "citation_id": 1,
+            "video_id": "a",
+            "video_title": "a",
+            "chunk_id": "a:0:0",
+            "chunk_index": null,
+            "start_seconds": 0.0,
+            "end_seconds": 0.0,
+            "timestamp_label": "",
+            "timestamp_range_label": "",
+            "snippet": "",
+            "reason": "",
+            "url": ""
+          },
+          {
+            "citation_id": 5,
+            "video_id": "a",
+            "video_title": "a",
+            "chunk_id": "a:2000:2000",
+            "chunk_index": 3,
+            "start_seconds": 2.0,
+            "end_seconds": 2.0,
+            "timestamp_label": "",
+            "timestamp_range_label": "",
+            "snippet": "",
+            "reason": "",
+            "url": ""
+          }
+        ],
+        "warnings": [
+          "w"
+        ],
+        "retrieved_chunks": [
+          {
+            "text": "foo"
+          }
+        ],
+        "retrieval_details": {
+          "x": true
+        },
+        "created_at": "2026-01-22",
+        "chunking_version": "unknown",
+        "source_fingerprint": "e0d49ce10573174cfbfeb3611c4377a2e1b8cc449e44d5b22212f7e3368163cb"
+      },
+      {
+        "id": "t",
+        "video_id": "a",
+        "video_title": "Video a",
+        "url": "u",
+        "language": "ja",
+        "question": "tie",
+        "k": 5,
+        "retrieval_mode": "hybrid",
+        "provider": "chatgpt",
+        "model": "",
+        "status": "answered",
+        "confidence": "high",
+        "answer": "",
+        "sources": [],
+        "citations": [],
+        "warnings": [],
+        "retrieved_chunks": [],
+        "retrieval_details": {},
+        "created_at": "2026-01-22",
+        "chunking_version": "v1",
+        "source_fingerprint": "known"
+      }
+    ]
+  }
+}

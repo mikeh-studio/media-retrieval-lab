@@ -8,7 +8,7 @@ import re
 import time
 import uuid
 from copy import deepcopy
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 from local_preview import grounded_answer
 from local_preview.ask_telemetry import AskTelemetry, time_stage
@@ -27,12 +27,12 @@ from local_preview.grounded_answer import (
 from local_preview.services._shared import (
     ASK_PROVIDERS,
     DEFAULT_ASK_PROVIDER,
-    _chmod_private,
     _extract_json_payload,
     _provider_error_message,
     now_iso,
 )
 from local_preview.services.search import normalize_language, strongest_evidence
+from local_preview.store.history import import_json_once, insert_history, read_ask_history
 from multilingual.source_model import canonical_url, normalize_source, timestamp_url
 
 
@@ -91,6 +91,7 @@ class AskServiceMixin:
     """Grounded answers and per-video Ask history."""
 
     REQUIRES_HOST = (
+        "_ask_history_loaded",
         "_chunk_identity",
         "_evidence_fingerprint",
         "_infer_query_language",
@@ -102,17 +103,43 @@ class AskServiceMixin:
         "ask_history",
         "ask_history_lock",
         "engine",
+        "library_write_lock",
         "paths",
+        "store",
     )
     OPTIONAL_HOST = ()
 
-    def _ensure_ask_history_state(self) -> None:
-        if not hasattr(self, "ask_history") or not isinstance(self.ask_history, dict):
-            self.ask_history = {}
+    def _ensure_ask_history_loaded(self) -> None:
+        if self._ask_history_loaded:
+            return
+        with self.library_write_lock, self.ask_history_lock:
+            if self._ask_history_loaded:
+                return
+            import_json_once(
+                self.store, "ask_history", self.paths.backups_dir,
+                source=lambda: self._resolve_existing_path(
+                    self.paths.ask_history_file, self.paths.legacy_ask_history_file
+                ),
+                normalize=self._normalize_ask_history_file, insert=self._import_ask_history,
+            )
+            # Only an explicit deletion can remove history. A missing or
+            # empty library alone says nothing about the history on disk.
+            with self.store.read() as conn:
+                pending = conn.execute("SELECT video_id FROM deleted_sources").fetchall()
+            if pending:
+                videos = self.engine.library.videos
+                with self.store.transaction() as conn:
+                    for (video_id,) in pending:
+                        if video_id not in videos:
+                            conn.execute("DELETE FROM ask_history WHERE video_id = ?", (video_id,))
+                        conn.execute("DELETE FROM deleted_sources WHERE video_id = ?", (video_id,))
+            with self.store.read() as conn:
+                self.ask_history = read_ask_history(conn)
+            self._ask_history_loaded = True
 
     def ask_history_summary(self, video_id: str) -> dict:
         """Return the history fields for one video in the library listing."""
-        self._ensure_ask_history_state()
+        self._ensure_ask_history_loaded()
         with self.ask_history_lock:
             rows = self.ask_history.get(video_id, [])
             return {
@@ -286,27 +313,11 @@ class AskServiceMixin:
             ).strip(),
         }
 
-    def _load_ask_history(self) -> None:
-        self._ensure_ask_history_state()
-        self.paths.ask_history_file.parent.mkdir(parents=True, exist_ok=True)
-        source_path = self._resolve_existing_path(
-            self.paths.ask_history_file, self.paths.legacy_ask_history_file
-        )
-        if source_path is None:
-            return
-        try:
-            raw = json.loads(source_path.read_text(encoding="utf-8"))
-        except Exception:
-            self.ask_history = {}
-            return
-
-        normalized: Dict[str, List[dict]] = {}
-        if isinstance(raw, dict):
-            iterable = raw.items()
-        else:
-            iterable = []
-
-        for video_id, rows in iterable:
+    def _normalize_ask_history_file(self, raw) -> dict:
+        if not isinstance(raw, dict):
+            raise ValueError("Expected an Ask history object")
+        normalized = {}
+        for video_id, rows in raw.items():
             if not isinstance(rows, list):
                 continue
             items = []
@@ -318,22 +329,16 @@ class AskServiceMixin:
             if items:
                 normalized[str(video_id).strip()] = items[:ASK_HISTORY_LIMIT_PER_VIDEO]
 
-        self.ask_history = normalized
+        return normalized
 
-    def _persist_ask_history(self) -> None:
-        self._ensure_ask_history_state()
-        self.paths.ask_history_file.parent.mkdir(parents=True, exist_ok=True)
-        temp_path = self.paths.ask_history_file.with_suffix(".tmp")
-        temp_path.write_text(
-            json.dumps(self.ask_history, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        _chmod_private(temp_path)
-        temp_path.replace(self.paths.ask_history_file)
-        _chmod_private(self.paths.ask_history_file)
+    @staticmethod
+    def _import_ask_history(conn, history: dict) -> int:
+        for video_id, rows in history.items():
+            insert_history(conn, video_id, rows, ASK_HISTORY_LIMIT_PER_VIDEO)
+        return sum(map(len, history.values()))
 
     def save_ask_history(self, payload: dict) -> dict:
-        self._ensure_ask_history_state()
+        self._ensure_ask_history_loaded()
         record = self._normalize_ask_history_record(payload.get("video_id"), payload)
         if not record:
             raise ValueError("video_id and question are required")
@@ -342,8 +347,9 @@ class AskServiceMixin:
             rows = list(self.ask_history.get(video_id, []))
             rows.insert(0, record)
             rows.sort(key=lambda row: row.get("created_at", ""), reverse=True)
+            with self.store.transaction() as conn:
+                insert_history(conn, video_id, [record], ASK_HISTORY_LIMIT_PER_VIDEO)
             self.ask_history[video_id] = rows[:ASK_HISTORY_LIMIT_PER_VIDEO]
-            self._persist_ask_history()
         return deepcopy(record)
 
     def list_ask_history(
@@ -352,29 +358,30 @@ class AskServiceMixin:
         video_id: Optional[str] = None,
         limit: int = ASK_HISTORY_LIMIT_PER_VIDEO,
     ) -> List[dict]:
-        self._ensure_ask_history_state()
+        self._ensure_ask_history_loaded()
         safe_limit = max(
             1,
             min(int(limit or ASK_HISTORY_LIMIT_PER_VIDEO), ASK_HISTORY_LIST_LIMIT_MAX),
         )
         scoped_video_id = str(video_id or "").strip()
-        if scoped_video_id:
-            rows = list(self.ask_history.get(scoped_video_id, []))
-        else:
-            rows = [row for items in self.ask_history.values() for row in items]
+        with self.ask_history_lock:
+            if scoped_video_id:
+                rows = list(self.ask_history.get(scoped_video_id, []))
+            else:
+                rows = [row for items in self.ask_history.values() for row in items]
         rows.sort(key=lambda row: row.get("created_at", ""), reverse=True)
         return deepcopy(rows[:safe_limit])
 
     def _delete_ask_history(self, video_id: str) -> None:
-        self._ensure_ask_history_state()
+        self._ensure_ask_history_loaded()
         scoped_video_id = str(video_id or "").strip()
         if not scoped_video_id:
             return
         with self.ask_history_lock:
-            if scoped_video_id not in self.ask_history:
-                return
-            del self.ask_history[scoped_video_id]
-            self._persist_ask_history()
+            with self.store.transaction() as conn:
+                conn.execute("DELETE FROM ask_history WHERE video_id = ?", (scoped_video_id,))
+                conn.execute("DELETE FROM deleted_sources WHERE video_id = ?", (scoped_video_id,))
+            self.ask_history.pop(scoped_video_id, None)
 
     def ask_with_sources(
         self,
