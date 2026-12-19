@@ -132,11 +132,10 @@ class AskServiceMixin:
                 ),
                 normalize=self._normalize_ask_history_file, insert=self._import_ask_history,
             )
-            if self._ask_history_import_error:
-                self.ask_history = {}
-            else:
-                with self.store.read() as conn:
-                    self.ask_history = read_ask_history(conn)
+            # A domain that was never imported has no rows, so this is empty
+            # unless the error only blocks writes to committed data.
+            with self.store.read() as conn:
+                self.ask_history = read_ask_history(conn)
             self._ask_history_loaded = True
 
     def ask_history_summary(self, video_id: str) -> dict:

@@ -118,7 +118,7 @@ def import_json_once(
     source: Callable[[], Path | None], normalize: Callable,
     insert: Callable[[sqlite3.Connection, dict], int],
 ) -> str | None:
-    """Return a write-blocking message on source failure, otherwise None."""
+    """Return a write-blocking message on source or permission failure, otherwise None."""
     with store.read() as conn:
         done = imported(conn, domain)
         if not done:
@@ -128,9 +128,10 @@ def import_json_once(
     try:
         store.make_private()
     except OSError:
+        # Never store new private records in a database others can read.
+        # Committed rows stay readable; the message blocks writes only.
         logger.exception("Cannot restrict permissions on %s.", store.path)
-        if not done:
-            return f"{domain}: import pending. Please make {store.path} private (chmod 600), then restart."
+        return f"{domain}: writes blocked. Please make {store.path} private (chmod 600), then restart."
     if done:
         return None
 

@@ -968,3 +968,42 @@ def test_stale_cache_update_keeps_committed_identity(tmp_path):
     assert (saved["id"], saved["created_at"], saved["model"], saved["label"]) == (
         original["id"], original["created_at"], "model-a", "not_relevant"
     )
+
+
+def test_permission_failure_blocks_writes_but_keeps_reads(tmp_path, monkeypatch):
+    service = host(tmp_path)
+    saved = service.save_ask_history({"video_id": "v", "question": "kept"})
+    review = service.save_search_feedback(REVIEW)
+    restarted = host(tmp_path)
+    monkeypatch.setattr(
+        restarted.store, "make_private", Mock(side_effect=PermissionError("not owner"))
+    )
+    assert restarted.list_ask_history() == [saved]
+    assert [r["id"] for r in restarted.list_search_feedback()] == [review["id"]]
+    with pytest.raises(StoreUnavailableError, match="chmod 600"):
+        restarted.save_ask_history({"video_id": "v", "question": "leak?"})
+    with pytest.raises(StoreUnavailableError, match="chmod 600"):
+        restarted.save_search_feedback(dict(REVIEW, label="not_relevant"))
+    assert host(tmp_path).list_ask_history() == [saved]
+
+
+def test_review_deleted_elsewhere_gets_a_new_identity(tmp_path):
+    first, second = host(tmp_path), host(tmp_path)
+    original = first.save_search_feedback(dict(REVIEW, model="model-a"))
+    assert [r["id"] for r in second.list_search_feedback()] == [original["id"]]
+    assert first.delete_search_feedback(video_id="v") == 1
+    recreated = second.save_search_feedback(REVIEW)
+    assert recreated["id"] != original["id"]
+    assert recreated["model"] == "dense"
+    (saved,) = host(tmp_path).list_search_feedback()
+    assert saved["id"] == recreated["id"]
+
+
+def test_store_exports_and_backups_are_git_ignored():
+    root = Path(__file__).resolve().parents[1]
+    names = ["export/search_feedback.json", "export/ask_history.json", "mrl-backup.sqlite3",
+             "mrl-backup.sqlite3-wal"]
+    result = subprocess.run(
+        ["git", "check-ignore", "--no-index", *names], cwd=root, capture_output=True, text=True,
+    )
+    assert sorted(result.stdout.split()) == sorted(names)

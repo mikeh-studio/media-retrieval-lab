@@ -89,10 +89,10 @@ class FeedbackServiceMixin:
                 ),
                 normalize=self._normalize_feedback_file, insert=self._import_feedback,
             )
-            records = {}
-            if not self._feedback_import_error:
-                with self.store.read() as conn:
-                    records = read_feedback(conn)
+            # A domain that was never imported has no rows, so this is empty
+            # unless the error only blocks writes to committed data.
+            with self.store.read() as conn:
+                records = read_feedback(conn)
             # The active lexical tokenizer can change between server starts.
             for key, record in records.items():
                 if record.get("token_version") != lexical_token_version():
@@ -509,6 +509,11 @@ class FeedbackServiceMixin:
                         record["model"] = (
                             str(committed.get("model") or "").strip().lower() or retrieval_mode
                         )
+                else:
+                    # Deleted elsewhere since our cache loaded: a new review.
+                    record["id"] = f"fb_{uuid.uuid4().hex[:12]}"
+                    record["created_at"] = now
+                    record["model"] = model or retrieval_mode
                 # The live save response predates token_version. Store the full
                 # normalized shape that the JSON loader exposed after a restart.
                 upsert_feedback(conn, self._normalize_feedback_record(record))
