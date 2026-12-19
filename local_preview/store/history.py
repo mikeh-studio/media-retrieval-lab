@@ -120,9 +120,19 @@ def import_json_once(
 ) -> str | None:
     """Return a write-blocking message on source failure, otherwise None."""
     with store.read() as conn:
-        if imported(conn, domain):
-            return None
-        require_empty_domain(conn, domain)
+        done = imported(conn, domain)
+        if not done:
+            require_empty_domain(conn, domain)
+    # Check on every first load, not only the first import: a restored or
+    # copied database may have lost its private mode.
+    try:
+        store.make_private()
+    except OSError:
+        logger.exception("Cannot restrict permissions on %s.", store.path)
+        if not done:
+            return f"{domain}: import pending. Please make {store.path} private (chmod 600), then restart."
+    if done:
+        return None
 
     records = {}
     backup = None
@@ -149,12 +159,6 @@ def import_json_once(
                     "Cannot back up %s under %s. Will retry on next start.", path, backups_dir
                 )
                 return f"{domain}: import pending. Please repair {backups_dir}, then restart."
-
-        try:
-            store.make_private()
-        except OSError:
-            logger.exception("Cannot restrict permissions on %s.", store.path)
-            return f"{domain}: import pending. Please make {store.path} private (chmod 600), then restart."
 
         with store.transaction() as conn:
             # Another process may have finished while we prepared the input.

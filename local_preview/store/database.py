@@ -420,8 +420,10 @@ class Database:
         New databases are created 0600, but one created elsewhere may not be.
         SQLite creates new sidecars with the database file's mode.
         """
+        # SQLite keeps sidecars beside the resolved file, not a symlink.
+        target = self.path.resolve()
         for suffix in ("", "-wal", "-shm", "-journal"):
-            path = Path(f"{self.path}{suffix}")
+            path = Path(f"{target}{suffix}")
             try:
                 if path.stat().st_mode & 0o077:
                     os.chmod(path, 0o600)

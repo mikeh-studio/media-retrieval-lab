@@ -933,3 +933,38 @@ def test_import_makes_existing_database_private(tmp_path):
         path = Path(f"{service.store.path}{suffix}")
         if path.exists():
             assert stat.S_IMODE(path.stat().st_mode) == 0o600, path
+
+
+def test_already_imported_database_is_made_private_through_symlink(tmp_path):
+    service = host(tmp_path)
+    assert service.list_search_feedback() == []
+    assert service.list_ask_history() == []
+    real = tmp_path / "elsewhere" / "mrl.sqlite3"
+    real.parent.mkdir()
+    service.store.path.rename(real)
+    for suffix in ("-wal", "-shm"):
+        sidecar = Path(f"{service.store.path}{suffix}")
+        if sidecar.exists():
+            sidecar.rename(Path(f"{real}{suffix}"))
+    service.store.path.symlink_to(real)
+    os.chmod(real, 0o644)
+    restarted = host(tmp_path)
+    restarted.save_ask_history({"video_id": "v", "question": "private?"})
+    for suffix in ("", "-wal", "-shm"):
+        path = Path(f"{real}{suffix}")
+        if path.exists():
+            assert stat.S_IMODE(path.stat().st_mode) == 0o600, path
+
+
+def test_stale_cache_update_keeps_committed_identity(tmp_path):
+    first, second = host(tmp_path), host(tmp_path)
+    assert first.list_search_feedback() == second.list_search_feedback() == []
+    original = first.save_search_feedback(dict(REVIEW, model="model-a"))
+    updated = second.save_search_feedback(dict(REVIEW, label="not_relevant"))
+    assert (updated["id"], updated["created_at"], updated["model"]) == (
+        original["id"], original["created_at"], "model-a"
+    )
+    (saved,) = host(tmp_path).list_search_feedback()
+    assert (saved["id"], saved["created_at"], saved["model"], saved["label"]) == (
+        original["id"], original["created_at"], "model-a", "not_relevant"
+    )

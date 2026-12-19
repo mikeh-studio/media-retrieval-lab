@@ -495,11 +495,23 @@ class FeedbackServiceMixin:
                 else now,
                 "updated_at": now,
             }
-            # The live save response predates token_version. Store the full
-            # normalized shape that the JSON loader exposed after a restart.
-            stored = self._normalize_feedback_record(record)
             with self.store.transaction() as conn:
-                upsert_feedback(conn, stored)
+                # Another process may have saved this review since our cache
+                # loaded. Keep its identity, and its model unless one was given.
+                row = conn.execute(
+                    "SELECT record FROM search_feedback WHERE key = ?", (identity,)
+                ).fetchone()
+                if row:
+                    committed = json.loads(row[0])
+                    record["id"] = committed.get("id") or record["id"]
+                    record["created_at"] = committed.get("created_at") or record["created_at"]
+                    if not model:
+                        record["model"] = (
+                            str(committed.get("model") or "").strip().lower() or retrieval_mode
+                        )
+                # The live save response predates token_version. Store the full
+                # normalized shape that the JSON loader exposed after a restart.
+                upsert_feedback(conn, self._normalize_feedback_record(record))
             self.feedback[identity] = record
             self._rebuild_feedback_index()
             return record
