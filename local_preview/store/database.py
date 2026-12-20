@@ -20,6 +20,14 @@ class StoreError(RuntimeError):
     """The store cannot safely perform the requested operation."""
 
 
+class InspectionUnavailable(StoreError):
+    """Doctor cannot safely inspect the store, but has no evidence of damage."""
+
+
+class _StoreChanged(InspectionUnavailable):
+    """The database or WAL changed during inspection."""
+
+
 class MigrationError(StoreError):
     """The packaged migrations and database history are incompatible."""
 
@@ -54,6 +62,17 @@ def _load_migrations(directory: Path | None) -> list[_Migration]:
 
 def _user_version(conn: sqlite3.Connection) -> int:
     return conn.execute("PRAGMA user_version").fetchone()[0]
+
+
+def _inspect_imports(conn: sqlite3.Connection, version: int) -> tuple[list[str], list[str]]:
+    """Read the ledger and check for untracked history in the same snapshot."""
+    domains = [row[0] for row in conn.execute("SELECT domain FROM imports ORDER BY domain")]
+    untracked = []
+    if version >= 3:
+        for domain in ("search_feedback", "ask_history"):
+            if domain not in domains and conn.execute(f"SELECT 1 FROM {domain} LIMIT 1").fetchone():
+                untracked.append(domain)
+    return domains, untracked
 
 
 def _schema(conn: sqlite3.Connection, migrations: list[_Migration]) -> tuple[int, str]:
@@ -305,41 +324,111 @@ class Database:
             _transaction.active = False
 
     @contextmanager
-    def read(self) -> Iterator[sqlite3.Connection]:
-        """Hold a query-only snapshot of the validated schema without a write lock."""
-        migrations = self._ensure_migrated()
+    def read(self, *, migrate: bool = True) -> Iterator[sqlite3.Connection]:
+        """Hold a query-only snapshot of the validated schema without a write lock.
+
+        Exporters can opt out of creation and migration when they also support
+        earlier schemas. Still verify the full history up to the version on disk.
+        """
+        migrations = self._ensure_migrated() if migrate else _load_migrations(self._migrations_dir)
         with self._connect(options="mode=ro") as conn, conn:
             conn.execute("PRAGMA query_only = ON")
             conn.execute("BEGIN")
+            if not migrate:
+                version = _user_version(conn)
+                if version > 0:
+                    migrations = migrations[:version]
             _check_current(conn, migrations)
             with _guard_transaction(conn):
                 yield conn
 
-    def schema_status(self) -> dict:
-        """Report schema compatibility.
+    @contextmanager
+    def _inspection(self) -> Iterator[sqlite3.Connection]:
+        """Inspect using SQLite's normal locking for a live WAL.
 
-        This never creates the database or modifies the database or WAL contents.
-        A read-only open after an unclean shutdown may rebuild shared memory (-shm).
+        A read-only open may create or update shared memory (-shm).
+        Without a WAL, immutable mode avoids creating sidecars.
         """
+        path = self.path.resolve()
+        wal = Path(f"{path}-wal")
+        shm = Path(f"{path}-shm")
+
+        def signature(file):
+            try:
+                st = file.stat()
+            except FileNotFoundError:
+                return None
+            return st.st_ino, st.st_size, st.st_mtime_ns
+
+        def snapshot():
+            return signature(path), signature(wal), shm.exists()
+
+        before = snapshot()
+        _, wal_state, has_shm = before
+        try:
+            if wal_state is not None and not has_shm:
+                # Opening and closing the last connection briefly leaves a
+                # WAL alone. Give the sidecars time to settle before rechecking.
+                time.sleep(0.005)
+                raise StoreError("SQLite WAL needs recovery before schema inspection")
+            options = "mode=ro" if wal_state is not None else "mode=ro&immutable=1"
+            with self._connect(path, options=options) as conn:
+                yield conn
+        except sqlite3.OperationalError as exc:
+            code = getattr(exc, "sqlite_errorcode", 0) & 0xFF
+            if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED) or (
+                not code and ("locked" in str(exc).lower() or "busy" in str(exc).lower())
+            ):
+                raise _StoreChanged("Store busy; retry doctor") from exc
+            raise
+        finally:
+            # A writer can start or close between the sidecar check and
+            # opening the snapshot. Retry even an apparent schema error.
+            if before != snapshot():
+                raise _StoreChanged("Store busy; retry doctor")
+
+    def schema_status(self, *, include_imports: bool = False) -> dict:
+        """Report compatibility and optionally the ledger from one read-only snapshot."""
         migrations = _load_migrations(self._migrations_dir)
         exists = self.path.exists()
         version, state = 0, "missing"
+        domains, untracked = [], []
         if exists:
-            # Even mode=ro can create WAL sidecars. A checkpointed database
-            # needs none, but immutable would hide commits in a live WAL.
-            path = self.path.resolve()
-            if Path(f"{path}-wal").exists():
-                if not Path(f"{path}-shm").exists():
-                    raise StoreError("SQLite WAL needs recovery before schema inspection")
-                options = "mode=ro"
-            else:
-                # A writer starting between the WAL check and this immutable read
-                # can briefly make only this report stale or unreadable.
-                options = "mode=ro&immutable=1"
-            with self._connect(path, options=options) as conn:
-                conn.execute("BEGIN")
-                version, state = _schema(conn, migrations)
-        return {"exists": exists, "version": version, "latest": len(migrations), "state": state}
+            attempts = 5
+            for attempt in range(attempts):
+                try:
+                    with self._inspection() as conn:
+                        conn.execute("BEGIN")
+                        version, state = _schema(conn, migrations)
+                        domains, untracked = [], []
+                        if include_imports and version and state in {"behind", "current"}:
+                            domains, untracked = _inspect_imports(conn, version)
+                    break
+                except _StoreChanged:
+                    if attempt == attempts - 1:
+                        raise
+                    time.sleep(0.005)
+        report = {"exists": exists, "version": version, "latest": len(migrations), "state": state}
+        if include_imports:
+            report["imports"] = domains
+            report["untracked"] = untracked
+        return report
+
+    def make_private(self) -> None:
+        """Restrict an existing database and its sidecars to the owner.
+
+        New databases are created 0600, but one created elsewhere may not be.
+        SQLite creates new sidecars with the database file's mode.
+        """
+        # SQLite keeps sidecars beside the resolved file, not a symlink.
+        target = self.path.resolve()
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            path = Path(f"{target}{suffix}")
+            try:
+                if path.stat().st_mode & 0o077:
+                    os.chmod(path, 0o600)
+            except FileNotFoundError:
+                continue
 
     def backup(self, dest_path: Path | str) -> None:
         """Copy the existing database as-is without overwriting a previous backup."""

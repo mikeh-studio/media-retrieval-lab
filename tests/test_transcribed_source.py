@@ -120,6 +120,9 @@ def test_ingest_rechunks_stale_audio_from_canonical_segments(library, monkeypatc
 
     engine = SimpleNamespace(library=library)
     service = local_api.LocalRAGService(engine=engine, data_dir=library.data_dir)
+    service.paths = local_api.RuntimePaths.for_data_dir(
+        library.data_dir, legacy_dir=library.data_dir / "legacy"
+    )
     service.video_router = object()
     monkeypatch.setattr(local_api, "SERVICE", service)
     status, _, payload = _request(
@@ -133,6 +136,7 @@ def test_ingest_rechunks_stale_audio_from_canonical_segments(library, monkeypatc
     assert job["language"] == "en"
     completed = asdict(service.get_job(job["job_id"]))
     restarted = local_api.LocalRAGService(engine=engine, data_dir=library.data_dir)
+    restarted.paths = service.paths
     assert [asdict(row) for row in restarted.list_jobs()] == [completed]
     monkeypatch.setattr(local_api, "SERVICE", restarted)
     status, _, payload = _request("GET", "/v1/ingest/jobs")

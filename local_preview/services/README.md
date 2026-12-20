@@ -55,6 +55,33 @@ Read runtime, cache, and legacy locations from `self.paths`, the immutable
 `RuntimePaths` instance built by the host. Add new locations as properties in
 `../runtime_paths.py`.
 
+Search feedback and Ask history live in `self.store`. Each process loads each
+cache on first use under its domain lock, importing runtime or legacy JSON
+once if needed. The import ledger entry and rows commit together. An
+unreadable source or failed normalization leaves the domain unclaimed.
+The loader logs skipped rows and treats an entirely invalid file as a
+failure. That process caches an empty result and rejects domain writes
+with `StoreUnavailableError` (HTTP 503, `STORE_IMPORT_PENDING`). Repair or
+move the file and restart to retry on first use.
+
+After import, the server updates its cache only after each write commits.
+Other processes see a snapshot from their first load. Reranking uses the
+in-memory feedback index, so pending feedback contributes no adjustment.
+See [configuration](../../docs/configuration.md) for recovery and export.
+
+Video deletion holds `library_write_lock` and requires a completed Ask
+import. Under `ask_history_lock` it commits the history deletion, updates
+the cache, then removes and saves the video under `video_router_lock`.
+The SQLite transaction ends before the library save. If the history write
+fails, both remain. If the library save fails, retry deletion to remove
+the video. Its history is already gone. Search feedback stays intact.
+
+Scoped Ask requests capture a per-video deletion count before retrieval.
+The save checks it under `ask_history_lock`, without taking
+`library_write_lock`. A change skips the save and adds a warning to the
+answer, even after re-ingest. Counts live only in the serving process.
+Standalone history writes can still refer to unlisted videos.
+
 Ingest (including audio), OCR and eval generator jobs live in `self.store`.
 Treat snapshots as read-only and fetch again after updates. Each process holds
 a UUID lock file in `runtime/job-owners/` from its first write until exit.
@@ -88,6 +115,6 @@ transactions short and innermost. Job callbacks must never touch the store.
 | `video_router_lock` | router build and invalidation | yes |
 | `ask_history_lock` | Ask history reads and writes | yes |
 | `log_lock` | ingest log files | yes |
-| `feedback_lock` | search feedback store | no |
+| `feedback_lock` | search feedback writes, cache and index replacement | no |
 | `lock` | lazy creation of the eval generator, label drafts, digests, evidence workspace and audio queue | no |
 | `search._LEXICAL_INDEX_LOCK` | lexical index build | no |

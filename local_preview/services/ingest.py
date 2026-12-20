@@ -102,6 +102,17 @@ def fetch_video_title(video_id: str) -> Optional[str]:
     return None
 
 
+def _remove_and_save_video(library, video_id: str) -> None:
+    """Remove and save. Do not reload on failure.
+
+    A reload skips any record it cannot read, and a later save would then
+    drop those unrelated videos for good. A failed save leaves the in-memory
+    library ahead of disk, as before; a restart reads the saved manifest.
+    """
+    library.remove_video(video_id)
+    library.save()
+
+
 class IngestServiceMixin:
     """Ingest jobs, audio queue, video library operations, and ingest logs."""
 
@@ -110,6 +121,7 @@ class IngestServiceMixin:
         "_delete_ask_history",
         "_library_source",
         "_mark_video_router_stale",
+        "ask_history_lock",
         "ask_history_summary",
         "engine",
         "ingest_job_store",
@@ -117,6 +129,7 @@ class IngestServiceMixin:
         "lock",
         "log_lock",
         "paths",
+        "require_ask_history_writable",
         "title_cache",
         "video_router_lock",
     )
@@ -215,14 +228,24 @@ class IngestServiceMixin:
         return results
 
     def delete_video(self, video_id: str):
+        """Delete the video's Ask history first, leaving search feedback intact."""
         with self.library_write_lock:
-            # Hold the router lock through the save so an in-flight router
-            # build cannot write the deleted source's excerpts back.
-            with self.video_router_lock:
-                self.engine.library.remove_video(video_id)
-                self.engine.library.save()
-            self._mark_video_router_stale()
-            self._delete_ask_history(video_id)
+            library = self.engine.library
+            if video_id not in library.videos:
+                raise KeyError(f"Video {video_id} not found in library.")
+            self.require_ask_history_writable()
+            # A history failure changes neither store. After commit, a crash
+            # or failed library save leaves the video without history. Retry
+            # the delete to finish. Keep scoped Asks out of the gap.
+            with self.ask_history_lock:
+                self._delete_ask_history(video_id)
+                try:
+                    # A concurrent router build must not republish removed excerpts.
+                    with self.video_router_lock:
+                        _remove_and_save_video(library, video_id)
+                finally:
+                    self._mark_video_router_stale()
+                    self.title_cache.pop(video_id, None)
 
     def append_ingest_log(
         self, *, level: str, event: str, message: str, **context

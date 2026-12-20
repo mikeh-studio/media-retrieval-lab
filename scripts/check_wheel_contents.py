@@ -23,6 +23,7 @@ RUNTIME_ANCHORS = frozenset({
     "local_preview/local_api.py",
     "local_preview/store/migrations/0001_imports_ledger.sql",
     "local_preview/store/migrations/0002_jobs.sql",
+    "local_preview/store/migrations/0003_feedback_and_ask_history.sql",
     "local_preview/web/index.html",
     "local_preview/web/lab-nav.js",
     "local_preview/schemas/label_multi_source_qa.schema.json",

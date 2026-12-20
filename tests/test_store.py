@@ -286,7 +286,7 @@ def test_instance_rejects_older_user_version(db, operation):
             pytest.fail("older store was opened")
 
 
-@pytest.mark.parametrize("version", [0, 3])
+@pytest.mark.parametrize("version", [0, 4])
 def test_user_version_must_match_history(db, version):
     with db.transaction() as conn:
         conn.execute(f"PRAGMA user_version = {version}")
@@ -584,13 +584,13 @@ def test_backup_copies_committed_rows_and_refuses_overwrite(db, tmp_path):
 
 
 def test_schema_status_missing_does_not_create_parent(db):
-    assert db.schema_status() == {"exists": False, "version": 0, "latest": 2, "state": "missing"}
+    assert db.schema_status() == {"exists": False, "version": 0, "latest": 3, "state": "missing"}
     assert not db.path.exists()
     assert not db.path.parent.exists()
 
 
 @pytest.mark.parametrize("state, version", [
-    ("behind", 0), ("current", 2), ("newer", 9999), ("mismatch", 2),
+    ("behind", 0), ("current", 3), ("newer", 9999), ("mismatch", 3),
 ])
 def test_schema_status_does_not_change_files(tmp_path, state, version):
     db = Database(tmp_path / "a space & #?.sqlite3")
@@ -599,12 +599,12 @@ def test_schema_status_does_not_change_files(tmp_path, state, version):
     else:
         with db.transaction() as conn:
             if state == "newer":
-                conn.execute("UPDATE schema_migrations SET version = 9999 WHERE version = 2")
+                conn.execute("UPDATE schema_migrations SET version = 9999 WHERE version = 3")
                 conn.execute("PRAGMA user_version = 9999")
             elif state == "mismatch":
                 conn.execute("UPDATE schema_migrations SET checksum = 'tampered'")
     before = db.path.read_bytes()
-    assert db.schema_status() == {"exists": True, "version": version, "latest": 2, "state": state}
+    assert db.schema_status() == {"exists": True, "version": version, "latest": 3, "state": state}
     assert list(tmp_path.iterdir()) == [db.path]
     assert db.path.read_bytes() == before
 
@@ -622,3 +622,15 @@ def test_schema_status_does_not_rebuild_missing_shared_memory(db):
     with pytest.raises(StoreError, match="recovery"):
         db.schema_status()
     assert not Path(f"{db.path}-shm").exists()
+
+
+def test_read_without_migration_requires_existing_valid_schema(db):
+    with pytest.raises(sqlite3.OperationalError):
+        with db.read(migrate=False):
+            pytest.fail("opened missing database")
+    assert not db.path.parent.exists()
+    with db.transaction() as conn:
+        conn.execute("UPDATE schema_migrations SET checksum = 'tampered' WHERE version = 1")
+    with pytest.raises(MigrationError, match="checksum"):
+        with db.read(migrate=False):
+            pytest.fail("opened tampered database")

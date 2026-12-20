@@ -23,6 +23,13 @@ playwright-report/
 node_modules/
 .gstack/
 evals/reports/
+# Private store exports and backups (mrl store export / backup)
+search_feedback.json
+ask_history.json
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
 
 /reports/
 

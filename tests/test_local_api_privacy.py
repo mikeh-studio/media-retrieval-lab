@@ -31,6 +31,7 @@ def handler_type():
         "parse_qs": parse_qs,
         "json": json,
         "EvalGeneratorError": type("EvalGeneratorError", (Exception,), {}),
+        "StoreUnavailableError": type("StoreUnavailableError", (Exception,), {}),
         "SummaryGenerationError": type("SummaryGenerationError", (Exception,), {}),
         "traceback": SimpleNamespace(print_exc=lambda: None),
         "SERVICE": SimpleNamespace(delete_search_feedback=fail),

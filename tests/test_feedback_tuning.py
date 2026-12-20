@@ -4,7 +4,6 @@ import importlib
 import json
 import os
 import sys
-import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -21,18 +20,15 @@ local_api = importlib.import_module("local_api")
 LocalRAGService = local_api.LocalRAGService
 
 
-def _make_service(enabled=True):
-    service = LocalRAGService.__new__(LocalRAGService)
-    service.feedback = {}
-    service.feedback_index = {}
-    service.feedback_lock = threading.Lock()
-    service.feedback_tuning_enabled = bool(enabled)
-    service._persist_feedback = lambda: None
+def _make_service(tmp_path):
+    service = LocalRAGService(engine=object(), data_dir=tmp_path)
+    service.paths = RuntimePaths.for_data_dir(tmp_path, legacy_dir=tmp_path / "legacy")
+    service.feedback_tuning_enabled = True
     return service
 
 
-def test_apply_feedback_rerank_no_feedback_keeps_order():
-    service = _make_service(enabled=True)
+def test_apply_feedback_rerank_no_feedback_keeps_order(tmp_path):
+    service = _make_service(tmp_path)
     rows = [
         {
             "video_id": "vid1",
@@ -62,8 +58,8 @@ def test_apply_feedback_rerank_no_feedback_keeps_order():
     assert ranked[0]["feedback_signal"]["applied"] is False
 
 
-def test_global_feedback_prior_can_flip_ranking():
-    service = _make_service(enabled=True)
+def test_global_feedback_prior_can_flip_ranking(tmp_path):
+    service = _make_service(tmp_path)
     service.save_search_feedback(
         {
             "query": "python list",
@@ -113,8 +109,8 @@ def test_global_feedback_prior_can_flip_ranking():
     assert ranked[1]["feedback_adjustment"] < 0
 
 
-def test_feedback_is_stored_per_query_chunk_pair():
-    service = _make_service(enabled=True)
+def test_feedback_is_stored_per_query_chunk_pair(tmp_path):
+    service = _make_service(tmp_path)
 
     first = service.save_search_feedback(
         {
@@ -149,8 +145,8 @@ def test_feedback_is_stored_per_query_chunk_pair():
     assert len(service.feedback_index["vid1:0"]["entries"]) == 2
 
 
-def test_feedback_update_preserves_single_normalized_query_pair():
-    service = _make_service(enabled=True)
+def test_feedback_update_preserves_single_normalized_query_pair(tmp_path):
+    service = _make_service(tmp_path)
 
     first = service.save_search_feedback(
         {
@@ -184,8 +180,8 @@ def test_feedback_update_preserves_single_normalized_query_pair():
     assert service.feedback_index["vid1:0"]["not_relevant_count"] == 1
 
 
-def test_query_similarity_gate_blocks_unrelated_query_boost():
-    service = _make_service(enabled=True)
+def test_query_similarity_gate_blocks_unrelated_query_boost(tmp_path):
+    service = _make_service(tmp_path)
     service.save_search_feedback(
         {
             "query": "soccer world cup",
@@ -217,12 +213,13 @@ def test_query_similarity_gate_blocks_unrelated_query_boost():
     assert row["feedback_adjustment"] < 0
 
 
-def test_recent_feedback_outweighs_old_feedback():
-    service = _make_service(enabled=True)
+def test_recent_feedback_outweighs_old_feedback(tmp_path):
+    service = _make_service(tmp_path)
     now = datetime.now(timezone.utc)
     old = (now - timedelta(days=120)).isoformat()
     recent = (now - timedelta(days=1)).isoformat()
 
+    service._ensure_feedback_loaded()
     service.feedback = {
         "vid1:0:old": {
             "id": "f1",
@@ -273,8 +270,8 @@ def test_recent_feedback_outweighs_old_feedback():
     assert row["feedback_signal"]["query_matches"] == 2
 
 
-def test_normalize_feedback_backfills_query_tokens():
-    service = _make_service(enabled=True)
+def test_normalize_feedback_backfills_query_tokens(tmp_path):
+    service = _make_service(tmp_path)
     row = service._normalize_feedback_record(
         {
             "video_id": "vid1",
@@ -294,8 +291,7 @@ def test_normalize_feedback_backfills_query_tokens():
 
 
 def test_load_feedback_migrates_legacy_rows_to_query_aware_keys(tmp_path):
-    service = _make_service(enabled=True)
-    service.paths = RuntimePaths.for_data_dir(tmp_path, legacy_dir=tmp_path / "legacy")
+    service = _make_service(tmp_path)
     service.paths.runtime_dir.mkdir()
     service.paths.feedback_file.write_text(
         json.dumps(
@@ -318,7 +314,7 @@ def test_load_feedback_migrates_legacy_rows_to_query_aware_keys(tmp_path):
         encoding="utf-8",
     )
 
-    LocalRAGService._load_feedback(service)
+    service._ensure_feedback_loaded()
 
     assert len(service.feedback) == 1
     record = next(iter(service.feedback.values()))
@@ -330,8 +326,7 @@ def test_load_feedback_migrates_legacy_rows_to_query_aware_keys(tmp_path):
 
 
 def test_load_feedback_collapses_queryless_legacy_duplicates_to_latest(tmp_path):
-    service = _make_service(enabled=True)
-    service.paths = RuntimePaths.for_data_dir(tmp_path, legacy_dir=tmp_path / "legacy")
+    service = _make_service(tmp_path)
     service.paths.runtime_dir.mkdir()
     service.paths.feedback_file.write_text(
         json.dumps(
@@ -365,7 +360,7 @@ def test_load_feedback_collapses_queryless_legacy_duplicates_to_latest(tmp_path)
         encoding="utf-8",
     )
 
-    LocalRAGService._load_feedback(service)
+    service._ensure_feedback_loaded()
 
     assert len(service.feedback) == 1
     record = next(iter(service.feedback.values()))
@@ -375,8 +370,8 @@ def test_load_feedback_collapses_queryless_legacy_duplicates_to_latest(tmp_path)
     assert record["label"] == "not_relevant"
 
 
-def test_retrieve_adds_feedback_metadata():
-    service = _make_service(enabled=True)
+def test_retrieve_adds_feedback_metadata(tmp_path):
+    service = _make_service(tmp_path)
     service._dense_search = lambda query, k, language: [
         {
             "video_id": "vid1",
@@ -399,8 +394,8 @@ def test_retrieve_adds_feedback_metadata():
     assert "feedback_signal" in response["results"][0]
 
 
-def test_normalize_feedback_recomputes_tokens_on_stale_version():
-    service = _make_service(enabled=True)
+def test_normalize_feedback_recomputes_tokens_on_stale_version(tmp_path):
+    service = _make_service(tmp_path)
     row = service._normalize_feedback_record(
         {
             "video_id": "vid1",
@@ -419,8 +414,8 @@ def test_normalize_feedback_recomputes_tokens_on_stale_version():
     )
 
 
-def test_normalize_feedback_keeps_tokens_with_current_version():
-    service = _make_service(enabled=True)
+def test_normalize_feedback_keeps_tokens_with_current_version(tmp_path):
+    service = _make_service(tmp_path)
     stored_tokens = ["custom", "tokens"]
     row = service._normalize_feedback_record(
         {

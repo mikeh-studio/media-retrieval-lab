@@ -286,9 +286,9 @@ def build_fixture_service(corpus_path: Path, *, feedback_tuning: bool = False):
     service.engine = FixtureEngine(_read_json(corpus_path))
     service.feedback = {}
     service.feedback_index = {}
+    service._feedback_loaded = True
     service.feedback_lock = threading.Lock()
     service.feedback_tuning_enabled = bool(feedback_tuning)
-    service._persist_feedback = lambda: None
     return service
 
 

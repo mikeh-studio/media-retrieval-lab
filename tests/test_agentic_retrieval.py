@@ -461,7 +461,6 @@ def _make_service():
     service.feedback_index = {}
     service.feedback_lock = threading.Lock()
     service.feedback_tuning_enabled = False
-    service._persist_feedback = lambda: None
     return service
 
 

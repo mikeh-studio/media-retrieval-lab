@@ -63,6 +63,7 @@ from local_preview.evidence_workspace import (  # noqa: E402
 from local_preview.novelty import NoveltyError  # noqa: E402
 from local_preview.runtime_paths import RuntimePaths  # noqa: E402
 from local_preview.store import Database  # noqa: E402
+from local_preview.store.history import StoreUnavailableError  # noqa: E402
 from local_preview.store.owners import JobOwner  # noqa: E402
 from local_preview.stt.base import capabilities as stt_capabilities  # noqa: E402
 from local_preview.subscription_ingest import (  # noqa: E402
@@ -344,10 +345,13 @@ class LocalRAGService(
             os.environ.get("YT_RAG_FEEDBACK_TUNING", "1")
         ).strip().lower() not in {"0", "false", "off", "no"}
         self.ask_history_lock = threading.Lock()
+        self._ask_history_deletions: Dict[str, int] = {}
         self.ask_history: Dict[str, List[dict]] = {}
         self.log_lock = threading.Lock()
-        self._load_feedback()
-        self._load_ask_history()
+        self._feedback_import_error = None
+        self._ask_history_import_error = None
+        self._feedback_loaded = False
+        self._ask_history_loaded = False
         # Pre-warm the cross-encoder off the request path when reranking is
         # enabled globally, so the first reranked request doesn't stall on a
         # model download.
@@ -481,13 +485,6 @@ class LocalRAGService(
             library = getattr(getattr(self, "engine", None), "library", None)
             source = getattr(library, "videos", {}).get(video_id, {}).get("source")
         return normalize_source(video_id, source)
-
-    @staticmethod
-    def _resolve_existing_path(*paths: Optional[Path]) -> Optional[Path]:
-        for path in paths:
-            if path and path.exists():
-                return path
-        return None
 
     @staticmethod
     def _read_jsonl_file(path: Path) -> List[dict]:
@@ -1287,6 +1284,11 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                 },
                 502,
             )
+        except StoreUnavailableError as exc:
+            self._json(
+                {"ok": False, "error": {"code": "STORE_IMPORT_PENDING", "message": str(exc)}},
+                503,
+            )
         except ValueError as exc:
             self._json(
                 {"ok": False, "error": {"code": "INVALID_INPUT", "message": str(exc)}},
@@ -1987,11 +1989,13 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                         return SERVICE.retrieve_agentic(question, video_id=video_id, **options)["retrieval"]
                     return SERVICE.retrieve(question, video_id=video_id, **options)
 
+                if video_id:
+                    deletion_count = SERVICE.require_ask_history_writable(video_id)
                 retrieval, result = answer_retrieval(
                     SERVICE, question, retrieve, provider=provider, model=model_override,
                 )
                 if video_id:
-                    SERVICE.save_ask_history(
+                    saved = SERVICE.save_ask_history(
                         {
                             "video_id": video_id,
                             "question": question,
@@ -2008,8 +2012,11 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                             "retrieved_chunks": result["retrieved_chunks"],
                             "sources": result["sources"],
                             "retrieval_details": retrieval["details"],
-                        }
+                        },
+                        deletion_count=deletion_count,
                     )
+                    if saved is None:
+                        result["warnings"].append("history_not_saved: source was deleted")
                 response = {
                     "ok": True,
                     "question": question,
@@ -2039,7 +2046,12 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                 },
                 exc.status,
             )
-        except ValueError as exc:
+        except StoreUnavailableError as exc:
+            self._json(
+                {"ok": False, "error": {"code": "STORE_IMPORT_PENDING", "message": str(exc)}},
+                503,
+            )
+        except (ValueError, OverflowError) as exc:
             self._json(
                 {"ok": False, "error": {"code": "INVALID_INPUT", "message": str(exc)}},
                 400,

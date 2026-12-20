@@ -100,3 +100,15 @@ def test_label_workspace_override(tmp_path, monkeypatch):
     assert labels.draft_dir == workspace / "runtime" / "label_drafts" / "drafts"
     assert labels.labels_dir == workspace / "evaluation" / "labels"
     assert service.paths.runtime_dir == tmp_path / "runtime"
+
+
+@pytest.mark.parametrize("name", [
+    "feedback_file", "legacy_feedback_file", "ask_history_file", "legacy_ask_history_file",
+])
+def test_history_guard_rejects_paths_outside_tmp_path(tmp_path, name):
+    outside = tmp_path.parent / "outside"
+    paths = RuntimePaths.for_data_dir(
+        outside if not name.startswith("legacy") else tmp_path, legacy_dir=outside,
+    )
+    with pytest.raises(pytest.fail.Exception, match="History source outside tmp_path"):
+        getattr(paths, name)

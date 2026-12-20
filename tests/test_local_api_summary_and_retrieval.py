@@ -27,25 +27,16 @@ LocalRAGService = local_api.LocalRAGService
 
 
 def _make_service(enabled=True, *, data_dir=None):
-    service = LocalRAGService.__new__(LocalRAGService)
-    service.ingest_job_store = InMemoryJobStore()
-    service.library_write_lock = threading.RLock()
-    service.video_router_lock = threading.Lock()
-    service.feedback = {}
-    service.feedback_index = {}
-    service.feedback_lock = threading.Lock()
-    service.feedback_tuning_enabled = bool(enabled)
-    service._persist_feedback = lambda: None
     if data_dir is None:
         data_dir = Path(tempfile.mkdtemp())
+    service = LocalRAGService(engine=object(), data_dir=data_dir)
+    service.ingest_job_store = InMemoryJobStore()
+    service.feedback_tuning_enabled = bool(enabled)
     service.paths = RuntimePaths.for_data_dir(data_dir, legacy_dir=data_dir / "legacy")
     service.openai_model = "gpt-5.4-mini"
     service.sakana_model = "fugu"
     service.sakana_base_url = local_api.SAKANA_DEFAULT_BASE_URL
     service._sakana_client = None
-    service.ask_history_lock = threading.Lock()
-    service.ask_history = {}
-    service.log_lock = threading.Lock()
     return service
 
 
@@ -122,28 +113,25 @@ def test_allowed_local_origin_accepts_only_loopback_hosts():
     assert local_api._allowed_local_origin("file:///tmp/index.html") is None
 
 
-def test_persist_ask_history_writes_private_file_mode():
+def test_ask_history_writes_private_database():
+    service = _make_study_service()
+    service.save_ask_history({"video_id": "vidStudy001", "question": "q1"})
+    assert (service.paths.database_file.stat().st_mode & 0o777) == 0o600
+    assert not service.paths.ask_history_file.exists()
+
+
+def test_feedback_writes_private_database():
     service = _make_service(enabled=False)
-    service.ask_history = {"vid1": [{"question": "q1"}]}
-
-    LocalRAGService._persist_ask_history(service)
-
-    assert service.paths.ask_history_file.exists()
-    assert (service.paths.ask_history_file.stat().st_mode & 0o777) == 0o600
-
-
-def test_persist_feedback_writes_private_file_mode():
-    service = _make_service(enabled=False)
-    service.feedback = {"vid1:0": {"video_id": "vid1", "label": "relevant"}}
-
-    LocalRAGService._persist_feedback(service)
-
-    assert service.paths.feedback_file.exists()
-    assert (service.paths.feedback_file.stat().st_mode & 0o777) == 0o600
+    service.save_search_feedback({
+        "video_id": "vid1", "label": "relevant", "query": "q", "retrieval_mode": "dense",
+    })
+    assert (service.paths.database_file.stat().st_mode & 0o777) == 0o600
+    assert not service.paths.feedback_file.exists()
 
 
 def test_ask_history_summary_is_scoped_to_video():
     service = _make_service()
+    service._ensure_ask_history_loaded()
     service.ask_history["vid1"] = [
         {"created_at": "2026-01-02", "question": "latest"},
         {"created_at": "2026-01-01", "question": "older"},
@@ -161,28 +149,28 @@ def test_ask_history_initialization_preserves_paths_and_lock():
     del service.ask_history
     paths = service.paths
     lock = service.ask_history_lock
-    service._ensure_ask_history_state()
+    service._ensure_ask_history_loaded()
     assert service.paths is paths
     assert service.ask_history == {}
     assert service.ask_history_lock is lock
 
 
-def test_ask_history_reads_legacy_file_only_when_runtime_file_is_missing():
+@pytest.mark.parametrize("runtime", [False, True])
+def test_ask_history_reads_legacy_file_only_when_runtime_file_is_missing(runtime):
     service = _make_study_service()
     paths = service.paths
     paths.legacy_dir.mkdir()
     paths.legacy_ask_history_file.write_text(
         json.dumps({"vidStudy001": [{"question": "legacy"}]}), encoding="utf-8"
     )
-    service._load_ask_history()
-    assert service.ask_history["vidStudy001"][0]["question"] == "legacy"
-    assert not paths.ask_history_file.exists()
-
-    paths.ask_history_file.write_text(
-        json.dumps({"vidStudy001": [{"question": "current"}]}), encoding="utf-8"
-    )
-    service._load_ask_history()
-    assert service.ask_history["vidStudy001"][0]["question"] == "current"
+    if runtime:
+        paths.runtime_dir.mkdir()
+        paths.ask_history_file.write_text(
+            json.dumps({"vidStudy001": [{"question": "current"}]}), encoding="utf-8"
+        )
+    service._ensure_ask_history_loaded()
+    assert service.ask_history["vidStudy001"][0]["question"] == ("current" if runtime else "legacy")
+    assert paths.ask_history_file.exists() == runtime
 
 
 def test_ingest_job_operations_never_take_host_or_library_locks(tmp_path):
@@ -1889,7 +1877,10 @@ def test_answer_route_alias_returns_grounded_answer_payload(monkeypatch):
                 "model": "gpt-4o-mini",
             }
 
-        def save_ask_history(self, payload):
+        def require_ask_history_writable(self, video_id):
+            return 0
+
+        def save_ask_history(self, payload, *, deletion_count):
             saved_history.update(payload)
             return payload
 
