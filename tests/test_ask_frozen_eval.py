@@ -1022,6 +1022,7 @@ def test_unjudged_report_and_run_keep_legacy_abstention_and_answerable_routing(t
     assert metrics["premise_correction_rate"] is None and metrics["premise_correction_n"] == 0
     summary = (report_dir / "summary.md").read_text()
     assert "`correct_abstention_rate` 0.5000 (n=2)" in summary
+    assert "`abstention_status_rate` 0.6667 (n=3)" in summary
     assert "`premise_correction_rate` unavailable (n=0)" in summary
 
     run_dir = tmp_path / "run"
@@ -1043,9 +1044,10 @@ def test_answer_metrics_keep_empty_group_shape():
     empty = aggregate([])
     assert empty.pop("cases") == 0
     assert empty.pop("correct_abstention_n") == empty.pop("premise_correction_n") == 0
+    assert empty.pop("abstention_status_n") == 0
     assert empty == dict.fromkeys((
         "answered_rate", "false_abstention_rate", "correct_abstention_rate",
-        "required_fact_recall", "claim_support_rate", "claim_partial_rate",
+        "abstention_status_rate", "required_fact_recall", "claim_support_rate", "claim_partial_rate",
         "claim_unsupported_rate", "claim_uncited_rate", "citation_precision",
         "marker_resolution_rate", "cited_claim_rate", "routing_precision",
         "non_gold_sources_routed", "non_gold_sources_routed_abstain",

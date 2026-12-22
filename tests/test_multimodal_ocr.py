@@ -674,3 +674,34 @@ def test_grounded_prompt_prefers_cited_partial_answers_over_abstaining():
     assert "which parts the excerpts do not cover" in system_prompt
     assert "only when the excerpts answer no part of the question" in system_prompt
     assert "End every sentence that states a fact from the evidence with its own markers" in system_prompt
+    # Related facts alone must not be labeled as an answer.
+    assert "Related background does not count" in system_prompt
+    # A mistake in the question is corrected in the answer, not hidden in a warning or an abstention.
+    assert "contradict its central premise" not in system_prompt
+    assert '"verdict": "supported" | "contradicted" | "not_covered"' in system_prompt
+    assert "Silence never contradicts a premise" in system_prompt
+    assert "different season, year, episode, event or segment" in system_prompt
+    assert "open the answer by saying plainly which part of the question is wrong" in system_prompt
+
+
+@pytest.mark.parametrize("extra, status", [
+    ({}, "answered"),
+    ({"parts_answered": ["the opponent"]}, "answered"),
+    ({"parts_answered": []}, "insufficient_evidence"),
+    ({"parts_answered": ["", None]}, "insufficient_evidence"),
+])
+def test_answer_that_covers_no_part_is_not_labeled_answered(extra, status):
+    from grounded_answer import normalize_grounded_answer_payload
+
+    result = normalize_grounded_answer_payload(
+        raw_payload={
+            "status": "answered", "confidence": "high",
+            "answer": "The price is not stated. They did buy the domain [1].",
+            "citations": [{"citation_id": 1}], **extra,
+        },
+        citations=[{"citation_id": 1}], answer_language="en",
+    )
+    assert result["status"] == status
+    assert result["answer"] == "The price is not stated. They did buy the domain [1]."
+    assert result["warnings"] == []
+    assert result["confidence"] == ("high" if status == "answered" else "low")

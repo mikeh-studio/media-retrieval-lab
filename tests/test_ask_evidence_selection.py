@@ -122,14 +122,14 @@ def _ask(**options):
 ])
 def test_merge_ask_matches_origin_main(service, monkeypatch, chunk_merge, origin_digest):
     # Full synthetic API payload captured from origin/main at 1546c57, whose
-    # default pool gap was 0.02.
+    # default pool gap was 0.02, with its default k of 10.
     monkeypatch.setenv("YT_RAG_MULTILINGUAL_CHUNK_MERGE", chunk_merge)
     monkeypatch.setenv("YT_RAG_MULTILINGUAL_POOL_GAP", "0.02")
     monkeypatch.setattr(service, "_get_evidence_reranker", lambda *args: pytest.fail("scorer loaded"))
-    _ask()  # Compare both modes with a warm translation cache.
-    status, default = _ask()
+    _ask(k=10)  # Compare both modes with a warm translation cache.
+    status, default = _ask(k=10)
     assert status == 200
-    assert _ask(evidence_selection="merge") == (status, default)
+    assert _ask(k=10, evidence_selection="merge") == (status, default)
     timings = default.pop("timings")
     assert timings["route_ms"] == 1 and timings["rerank_ms"] is None
     assert default.pop("usage")["usage_source"] == "none"
@@ -158,7 +158,7 @@ def test_cross_encoder_api_scores_one_pool_in_the_chunk_language(service, monkey
     assert all(query == (TRANSLATION if excerpt.startswith("ja") else QUESTION)
                for query, excerpt in batches[0])
     rows = result["retrieved_chunks"]
-    assert len(rows) == 10
+    assert len(rows) == 20
     assert [(row["video_id"], row["chunk_index"]) for row in rows[:3]] == [
         ("en2", 0), ("ja1", 3), ("en1", 18),
     ]
@@ -395,7 +395,7 @@ def test_reranker_failure_has_visible_merge_fallback(service, monkeypatch):
     assert trace["scored_count"] == 0
     assert result["timings"]["rerank_ms"] == 40
     assert "non-finite" in trace["error"]
-    assert len(trace["selected"]) == 10
+    assert len(trace["selected"]) == 20
 
 
 @pytest.mark.parametrize("query_mode", ["raw", "strip_names"])
@@ -670,3 +670,78 @@ def test_concurrent_ask_telemetry_is_request_local():
         assert result["usage"]["input_tokens"] == tokens
         assert result["usage"]["translation_calls"] == calls
         assert result["usage"]["translation_cache_hits"] == hits
+
+
+@pytest.fixture
+def answering(monkeypatch):
+    """A service whose model writes one cited answer in small deltas."""
+    monkeypatch.setattr(
+        grounded_answer, "assess_grounded_answer_evidence",
+        lambda **kwargs: {"sufficient": True, "warnings": [], "confidence_cap": "high"},
+    )
+    svc = local_api.LocalRAGService.__new__(local_api.LocalRAGService)
+    svc.openai_model = "test-model"
+    raw = json.dumps({
+        "status": "answered", "confidence": "high", "answer": "朝に\n始める [1]",
+        "citations": [{"citation_id": 1}], "warnings": [], "has_conflict": False,
+    })
+
+    def respond(*, on_text=None, **kwargs):
+        for index in range(0, len(raw) if on_text else 0, 5):
+            on_text(raw[index:index + 5])
+        return {"text": raw, "model": "test-model"}
+
+    svc._llm_text_response = respond
+    return svc
+
+
+SOURCES = [{"video_id": "v1", "chunk_index": 0, "text": "朝に始める", "start": 0, "end": 5}]
+
+
+def test_ask_streams_readable_text_and_returns_the_same_answer(answering):
+    pieces = []
+    streamed = answering.ask_with_sources("いつ始める?", SOURCES, on_text=pieces.append)
+    assert "".join(pieces) == "朝に\n始める [1]" and len(pieces) > 1
+    assert streamed["status"] == "answered"
+    assert streamed == answering.ask_with_sources("いつ始める?", SOURCES)
+
+
+def test_ask_passes_no_stream_option_without_a_callback(answering):
+    respond = answering._llm_text_response
+    seen = []
+    answering._llm_text_response = lambda **kwargs: seen.append(kwargs) or respond(**kwargs)
+    answering.ask_with_sources("When?", SOURCES)
+    assert "on_text" not in seen[0]
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_ask_propagates_a_stream_callback_error(answering, wrapped):
+    """A closed connection is not a failed answer, even if the provider client wraps it."""
+    respond = answering._llm_text_response
+
+    def wrapping(**kwargs):
+        try:
+            return respond(**kwargs)
+        except BrokenPipeError as exc:
+            raise RuntimeError("stream failed") from exc
+
+    if wrapped:
+        answering._llm_text_response = wrapping
+
+    def disconnected(text):
+        raise BrokenPipeError("client left")
+
+    with pytest.raises(BrokenPipeError, match="client left"):
+        answering.ask_with_sources("When?", SOURCES, on_text=disconnected)
+
+
+def test_ask_still_reports_a_provider_error_while_streaming(answering):
+    def fail(*, on_text, **kwargs):
+        on_text('{"answer": "Part')
+        raise RuntimeError("provider stopped")
+
+    answering._llm_text_response = fail
+    pieces = []
+    answer = answering.ask_with_sources("When?", SOURCES, on_text=pieces.append)
+    assert pieces == ["Part"]
+    assert answer["status"] == "error" and answer["warnings"] == ["provider stopped"]

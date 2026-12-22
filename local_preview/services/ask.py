@@ -8,9 +8,10 @@ import re
 import time
 import uuid
 from copy import deepcopy
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 from local_preview import grounded_answer
+from local_preview.answer_stream import AnswerTextStream
 from local_preview.ask_telemetry import AskTelemetry, time_stage
 from local_preview.grounded_answer import (
     ANSWER_CONFIDENCE_LEVELS,
@@ -46,7 +47,7 @@ from local_preview.store.history import (
 from multilingual.source_model import canonical_url, normalize_source, timestamp_url
 
 
-DEFAULT_MULTI_VECTOR_ASK_K = 10
+DEFAULT_MULTI_VECTOR_ASK_K = 20
 ASK_MAX_TOKENS = 2000
 # Grounded Q&A must return strict JSON with faithful, citation-backed claims.
 # Keep sampling low so JSON stays parseable and answers stay grounded; higher
@@ -411,6 +412,7 @@ class AskServiceMixin:
         output_language: Optional[str] = None,
         evidence_scopes: Optional[List[dict]] = None,
         evidence_assessment: Optional[dict] = None,
+        on_text: Optional[Callable[[str], None]] = None,
     ) -> dict:
         """Answer from ``sources`` after the grounded-evidence check.
 
@@ -428,6 +430,10 @@ class AskServiceMixin:
         ``sources`` are exactly those chunks with the same text and times
         (``fingerprint``), so both checks always agree. Its ``question`` must
         match ``question``; otherwise all the grounding arguments are ignored.
+
+        ``on_text`` receives readable pieces of the draft answer as the model
+        writes it. The returned answer is validated and replaces them. An error
+        ``on_text`` raises stops generation and propagates.
         """
         scoped_provider = str(provider or DEFAULT_ASK_PROVIDER).strip().lower()
         if scoped_provider not in ASK_PROVIDERS:
@@ -567,6 +573,23 @@ class AskServiceMixin:
         if strict_evidence:
             system_prompt += "\nUse only the selected excerpts. Return insufficient_evidence if they do not answer the question. Do not infer a speaker from the video title. If speaker attribution is not explicit in the selected evidence, state that it is unknown."
 
+        stream_options = {}
+        callback_error = None
+        if on_text is not None:
+            draft = AnswerTextStream()
+
+            def forward(delta):
+                nonlocal callback_error
+                text = draft.feed(delta)
+                if text:
+                    try:
+                        on_text(text)
+                    except Exception as exc:
+                        callback_error = exc
+                        raise
+
+            stream_options["on_text"] = forward
+
         try:
             with time_stage("generate_ms"):
                 llm = self._llm_text_response(
@@ -576,6 +599,7 @@ class AskServiceMixin:
                     max_tokens=max_output_tokens,
                     temperature=ASK_TEMPERATURE,
                     model=selected_model,
+                    **stream_options,
                 )
             parsed = _extract_json_payload(llm["text"])
             if not isinstance(parsed, dict):
@@ -595,6 +619,8 @@ class AskServiceMixin:
             )
             model_name = llm["model"]
         except Exception as exc:
+            if callback_error is not None:
+                raise callback_error
             return {
                 "status": "error",
                 "answer": default_error_answer(answer_language),

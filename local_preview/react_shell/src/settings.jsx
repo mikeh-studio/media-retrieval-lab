@@ -20,6 +20,31 @@ export function readPreferences() {
   }
 }
 
+const PROVIDER_LABELS = {
+  chatgpt: "OpenAI",
+  claude: "Anthropic",
+  sakana: "Sakana",
+  codex_cli: "Codex CLI",
+  claude_cli: "Claude CLI",
+};
+function loadWorkspaceSettings() {
+  return apiRequest("/v1/workspace/settings").catch(() => null);
+}
+// "" means the configured default; a model the server dropped falls back to it.
+function offeredModel({ provider, model }, server) {
+  const entry = server?.providers?.find((p) => p.id === provider);
+  if (!model || !entry) return model;
+  return entry.default_model === model ||
+    entry.models?.some((option) => option.id === model)
+    ? model
+    : "";
+}
+export async function usablePreferences() {
+  const server = await loadWorkspaceSettings();
+  const preferences = readPreferences();
+  return { ...preferences, model: offeredModel(preferences, server) };
+}
+
 export function SettingsPage() {
   const [saved, setSaved] = useState(readPreferences);
   const [draft, setDraft] = useState(saved);
@@ -27,18 +52,29 @@ export function SettingsPage() {
   const [status, setStatus] = useState("");
   const [server, setServer] = useState(null);
   useEffect(() => {
-    apiRequest("/v1/workspace/settings")
-      .then(setServer)
-      .catch(() => setServer(null));
+    loadWorkspaceSettings().then(setServer);
   }, []);
+  const providerIds = server?.providers?.length
+    ? server.providers.map((p) => p.id)
+    : ["chatgpt", "claude", "sakana"];
+  if (!providerIds.includes(draft.provider)) providerIds.push(draft.provider);
+  const entry = server?.providers?.find((p) => p.id === draft.provider);
+  const model = offeredModel(draft, server);
+  const models = [...(entry?.models || [])];
+  for (const id of [entry?.default_model, model]) {
+    if (id && !models.some((option) => option.id === id))
+      models.push({ id, label: id });
+  }
   const update = (key, value) => {
     setDraft((prev) => ({ ...prev, [key]: value }));
     setStatus("");
   };
   function save() {
     try {
-      localStorage.setItem(PREFERENCES_KEY, JSON.stringify(draft));
-      setSaved(draft);
+      const next = { ...draft, model };
+      localStorage.setItem(PREFERENCES_KEY, JSON.stringify(next));
+      setDraft(next);
+      setSaved(next);
       setStatus("Defaults saved on this browser.");
     } catch (_) {
       setStatus("Could not save defaults in this browser.");
@@ -71,20 +107,31 @@ export function SettingsPage() {
               Default provider
               <select
                 value={draft.provider}
-                onChange={(e) => update("provider", e.target.value)}
+                onChange={(e) => {
+                  update("provider", e.target.value);
+                  update("model", "");
+                }}
               >
-                <option value="chatgpt">OpenAI</option>
-                <option value="claude">Anthropic</option>
-                <option value="sakana">Sakana</option>
+                {providerIds.map((id) => (
+                  <option key={id} value={id}>
+                    {PROVIDER_LABELS[id] || id}
+                  </option>
+                ))}
               </select>
             </label>
             <label>
               Model
-              <input
-                value={draft.model}
+              <select
+                value={model}
                 onChange={(e) => update("model", e.target.value)}
-                placeholder="Use configured default"
-              />
+              >
+                <option value="">Use configured default</option>
+                {models.map((option) => (
+                  <option key={option.id} value={option.id}>
+                    {option.label || option.id}
+                  </option>
+                ))}
+              </select>
             </label>
             <p>
               Credential state:{" "}
@@ -109,8 +156,9 @@ export function SettingsPage() {
             <h2>Before spending</h2>
             <p>
               Review an estimate before generation. If cost is unavailable,
-              acknowledgement is required. Generation never starts
-              automatically.
+              acknowledgement is required. Answers always wait for your review.
+              Searching across languages sends your query to the chosen provider
+              for translation.
             </p>
             <h2>Answer defaults</h2>
             <label>
@@ -141,7 +189,8 @@ export function SettingsPage() {
               </select>
             </label>
             <p>
-              Local transcript search does not require an answer-provider call.
+              The first search results are local. To skip translation, turn off
+              Search across languages under Advanced in Search.
             </p>
           </>
         ) : section === "Retrieval" ? (

@@ -84,3 +84,7 @@
 .summary-stance {
   margin-top: 0.75rem;
 }
+
+.summary-progress progress {
+  width: 100%;
+}

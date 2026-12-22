@@ -2,7 +2,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from local_preview.evidence_workspace import EvidenceWorkspace
+from local_preview import cli_llm
+from local_preview.evidence_workspace import EvidenceWorkspace, settings
+from local_preview.llm_models import CLAUDE_DEFAULT_MODEL, estimate_cost
 
 
 class FakeService:
@@ -36,7 +38,7 @@ class FakeService:
         ]
 
     def _resolve_llm_model(self, provider, model):
-        if provider not in ("openai", "claude"):
+        if provider not in ("openai", "chatgpt", "claude", "sakana", "codex_cli"):
             raise ValueError("invalid provider")
         return model or "model"
 
@@ -250,3 +252,85 @@ def test_snapshot_store_is_bounded():
     assert len(workspace.snapshots) == 50
     with pytest.raises(ValueError, match="not found"):
         workspace.get(first["snapshot_id"])
+
+
+def _request(workspace, **options):
+    snap = selection(workspace)
+    return {
+        "snapshot_id": snap["snapshot_id"],
+        "passage_ids": [snap["passages"][0]["id"]],
+        **options,
+    }
+
+
+@pytest.mark.parametrize("provider, model", [
+    ("claude", CLAUDE_DEFAULT_MODEL), ("codex_cli", "gpt-6-luna"),
+])
+def test_known_cost_needs_a_reviewed_estimate_but_no_acknowledgement(provider, model):
+    service = FakeService()
+    workspace = EvidenceWorkspace(service)
+    body = _request(workspace, provider=provider, model=model, max_output_tokens=300)
+    with pytest.raises(ValueError, match="Review the current estimate"):
+        workspace.answer(body)
+    estimate = workspace.estimate(body)
+    assert {key: estimate[key] for key in ("estimated_cost", "price_basis")} == estimate_cost(
+        provider, model,
+        input_tokens=estimate["input_tokens_estimate"], max_output_tokens=300,
+    )
+    assert (estimate["estimated_cost"] == 0) == (provider == "codex_cli")
+    workspace.answer({**body, "estimate_id": estimate["estimate_id"]})
+    with pytest.raises(ValueError, match="Review the current estimate"):
+        workspace.answer({**body, "estimate_id": estimate["estimate_id"], "max_output_tokens": 301})
+    assert len(service.calls) == 1
+
+
+def test_unknown_price_still_needs_acknowledgement():
+    service = FakeService()
+    workspace = EvidenceWorkspace(service)
+    body = _request(workspace, provider="claude", model="claude-unpriced")
+    estimate = workspace.estimate(body)
+    body["estimate_id"] = estimate["estimate_id"]
+    assert estimate["estimated_cost"] is None and estimate["price_basis"] is None
+    with pytest.raises(ValueError, match="cost is unavailable, acknowledge"):
+        workspace.answer(body)
+    workspace.answer({**body, "cost_acknowledged": True})
+    assert len(service.calls) == 1
+
+
+def test_input_estimate_counts_japanese_by_size():
+    service = FakeService()
+    service.engine.library.videos["vid"]["chunks"][0]["raw_text"] = "あ" * 1000
+    workspace = EvidenceWorkspace(service)
+    snap = workspace.create({
+        "query": "Who?", "video_ids": ["vid"],
+        "passages": [{"video_id": "vid", "chunk_index": 0}],
+    })
+    estimate = workspace.estimate({
+        "snapshot_id": snap["snapshot_id"], "passage_ids": [snap["passages"][0]["id"]],
+        "provider": "claude",
+    })
+    assert estimate["input_tokens_estimate"] == 1502 + 600
+
+
+def test_answer_forwards_a_stream_callback_only_when_given():
+    service = FakeService()
+    workspace = EvidenceWorkspace(service)
+    body = _request(workspace, provider="codex_cli")
+    body["estimate_id"] = workspace.estimate(body)["estimate_id"]
+    workspace.answer(body)
+    pieces = []
+    workspace.answer(body, on_text=pieces.append)
+    assert "on_text" not in service.calls[0][2]
+    service.calls[1][2]["on_text"]("text")
+    assert pieces == ["text"]
+
+
+def test_settings_list_installed_cli_providers(monkeypatch):
+    service = FakeService()
+    service._study_provider_available = lambda provider: False
+    monkeypatch.setattr(cli_llm, "CLI_LLM", SimpleNamespace(installed=lambda: ["codex_cli"]))
+    providers = settings(service, {"claude": [{"id": "m"}]})["providers"]
+    assert [row["id"] for row in providers] == ["chatgpt", "claude", "sakana", "codex_cli"]
+    assert providers[-1] == {
+        "id": "codex_cli", "configured": True, "default_model": "model", "models": [],
+    }

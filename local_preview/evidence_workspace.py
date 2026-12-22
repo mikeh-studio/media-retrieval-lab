@@ -5,6 +5,9 @@ import json
 import math
 from copy import deepcopy
 
+from local_preview import cli_llm
+from local_preview.llm_models import estimate_cost
+
 
 def _digest(value):
     encoded = json.dumps(
@@ -177,11 +180,11 @@ class EvidenceWorkspace:
             or not 1 <= limit <= 4096
         ):
             raise ValueError("max_output_tokens must be an integer between 1 and 4096.")
-        # Character heuristic, deliberately conservative for multilingual text; not a tokenizer.
-        input_tokens = (
-            math.ceil((len(snapshot["query"]) + sum(len(r["text"]) for r in rows)) / 2)
-            + 500
-        )
+        # Half the UTF-8 bytes: conservative for English and for Japanese, where
+        # one character can take more than one token. The allowance covers the
+        # instructions and each passage's title, source and link.
+        text_bytes = len("".join([snapshot["query"], *(r["text"] for r in rows)]).encode())
+        input_tokens = math.ceil(text_bytes / 2) + 500 + 100 * len(rows)
         estimate = {
             "snapshot_id": snapshot["snapshot_id"],
             "passage_ids": body["passage_ids"][:],
@@ -191,9 +194,10 @@ class EvidenceWorkspace:
             "input_tokens_estimate": input_tokens,
             "max_output_tokens": limit,
             "total_tokens_estimate": input_tokens + limit,
-            "estimated_cost": None,
-            "price_basis": None,
-            "estimate_basis": "Approximate character heuristic plus prompt allowance; not a tokenizer.",
+            **estimate_cost(
+                provider, model, input_tokens=input_tokens, max_output_tokens=limit
+            ),
+            "estimate_basis": "Approximate text-size heuristic plus prompt allowance; not a tokenizer.",
         }
         estimate["estimate_id"] = _digest(estimate)
         return snapshot, rows, estimate
@@ -205,17 +209,23 @@ class EvidenceWorkspace:
         self.estimates[estimate["estimate_id"]] = deepcopy(estimate)
         return estimate
 
-    def answer(self, body):
+    def answer(self, body, on_text=None):
+        """Answer from the selected passages; ``on_text`` receives draft text."""
         snapshot, rows, estimate = self.budget(body)
         estimate_id = body.get("estimate_id")
         if (
-            body.get("cost_acknowledged") is not True
-            or not isinstance(estimate_id, str)
+            not isinstance(estimate_id, str)
             or self.estimates.get(estimate_id) != estimate
+            or (
+                estimate["estimated_cost"] is None
+                and body.get("cost_acknowledged") is not True
+            )
         ):
             raise ValueError(
-                "Review the current estimate and acknowledge that cost is unavailable before generating an answer."
+                "Review the current estimate before generating an answer. "
+                "If its cost is unavailable, acknowledge that too."
             )
+        stream_options = {} if on_text is None else {"on_text": on_text}
         result = self.service.ask_with_sources(
             snapshot["query"],
             rows,
@@ -224,6 +234,7 @@ class EvidenceWorkspace:
             max_output_tokens=estimate["max_output_tokens"],
             strict_evidence=True,
             output_language=estimate["answer_language"],
+            **stream_options,
         )
         return {
             "snapshot_id": snapshot["snapshot_id"],
@@ -245,6 +256,15 @@ def settings(service, model_options):
                 "configured": service._study_provider_available(provider),
                 "default_model": service._resolve_llm_model(provider, None),
                 "models": model_options.get(provider, []),
+            }
+        )
+    for provider in cli_llm.CLI_LLM.installed():
+        providers.append(
+            {
+                "id": provider,
+                "configured": True,
+                "default_model": service._resolve_llm_model(provider, None),
+                "models": [],
             }
         )
     return {

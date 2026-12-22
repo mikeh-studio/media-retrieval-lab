@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 from local_preview.ask_telemetry import begin_provider_call, combined_usage, provider_usage
+from local_preview.llm_models import REASONING_EFFORT
 
 
 CODEX_TIMEOUT_SECONDS = 300
@@ -246,7 +247,11 @@ class CodexRunner:
             command = self._codex_command(codex_path, temp_dir, schema_path, model)
             usage = begin_provider_call() if text_only else None
             if text_only:
-                options = ["--ignore-rules", "--config", 'web_search="disabled"']
+                options = [
+                    "--ignore-rules",
+                    "--config", 'web_search="disabled"',
+                    "--config", f'model_reasoning_effort="{REASONING_EFFORT}"',
+                ]
                 if usage is not None:
                     # --json puts events on stdout. Read the final answer verbatim
                     # from the separate file to preserve the plain-text response.

@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional
 
 from local_preview import cli_llm
 from local_preview.cli_llm import CLI_MODELS
+from local_preview.llm_models import CLAUDE_DEFAULT_MODEL, OPENAI_DEFAULT_MODEL
 from local_preview.services import _shared
 from local_preview.services._shared import (
     ASK_PROVIDERS,
@@ -95,8 +96,8 @@ STUDY_MODEL_PROFILES = {
         "max_evidence_rows": 8,
         "max_tokens": 1600,
         "models": {
-            "chatgpt": "gpt-5.4-nano",
-            "claude": "claude-haiku-4-5",
+            "chatgpt": OPENAI_DEFAULT_MODEL,
+            "claude": CLAUDE_DEFAULT_MODEL,
             "sakana": "fugu",
         },
     },
@@ -105,8 +106,8 @@ STUDY_MODEL_PROFILES = {
         "max_evidence_rows": 12,
         "max_tokens": 2200,
         "models": {
-            "chatgpt": "gpt-5.4-mini",
-            "claude": "claude-sonnet-4-6",
+            "chatgpt": OPENAI_DEFAULT_MODEL,
+            "claude": CLAUDE_DEFAULT_MODEL,
             "sakana": "fugu",
         },
     },
@@ -115,8 +116,8 @@ STUDY_MODEL_PROFILES = {
         "max_evidence_rows": 16,
         "max_tokens": 3000,
         "models": {
-            "chatgpt": "gpt-5.5",
-            "claude": "claude-opus-4-8",
+            "chatgpt": OPENAI_DEFAULT_MODEL,
+            "claude": CLAUDE_DEFAULT_MODEL,
             "sakana": "fugu-ultra",
         },
     },

@@ -1,6 +1,7 @@
 """Tests for the RAGEngine class."""
 
 import os
+from types import SimpleNamespace
 import pytest
 from unittest.mock import patch, MagicMock
 
@@ -112,6 +113,48 @@ class TestRAGEngineAsk:
         assert len(messages) == 1
         assert messages[0]["role"] == "user"
         assert "質問" in messages[0]["content"]
+
+    @pytest.mark.parametrize(
+        "model, extra",
+        [
+            (None, {"max_tokens": 9216, "output_config": {"effort": "medium"}}),
+            ("claude-sonnet-4-5-20250929", {"max_tokens": 1024}),
+        ],
+    )
+    @patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key", "ANTHROPIC_MODEL": ""})
+    @patch("multilingual.rag_engine.anthropic.Anthropic")
+    def test_ask_request_fits_the_model(self, mock_anthropic_cls, model, extra):
+        from multilingual.rag_engine import RAGEngine
+
+        create = mock_anthropic_cls.return_value.messages.create
+        create.return_value = SimpleNamespace(
+            content=[SimpleNamespace(type="text", text="answer")]
+        )
+
+        RAGEngine(library=_fake_library_with_data(), model=model).ask("What?")
+
+        kwargs = dict(create.call_args.kwargs)
+        del kwargs["system"], kwargs["messages"]
+        assert kwargs == {
+            "model": model or "claude-haiku-5-5",
+            **extra,
+        }
+
+    @patch.dict(os.environ, {"ANTHROPIC_API_KEY": "test-key"})
+    @patch("multilingual.rag_engine.anthropic.Anthropic")
+    def test_ask_skips_leading_thinking_block(self, mock_anthropic_cls):
+        from multilingual.rag_engine import RAGEngine
+
+        mock_anthropic_cls.return_value.messages.create.return_value = SimpleNamespace(
+            content=[
+                SimpleNamespace(type="thinking", thinking=""),
+                SimpleNamespace(type="text", text="answer"),
+            ]
+        )
+
+        result = RAGEngine(library=_fake_library_with_data()).ask("What?")
+
+        assert result["answer"] == "answer"
 
     def test_ask_empty_library(self):
         from multilingual.rag_engine import RAGEngine

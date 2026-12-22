@@ -42,6 +42,8 @@ class BrowserBoundaryTests(unittest.TestCase):
                 urlparse=urlparse,
                 parse_qs=parse_qs,
                 RETRIEVAL_MODES={"hybrid", "dense", "lexical"},
+                VIDEO_ROUTING_MODES={"none", "multi_vector"},
+                MAX_ASK_K=20,
                 AGENTIC_RETRIEVAL_ENV="unused",
                 _env_flag=lambda _: False,
                 _coerce_request_flag=lambda value, default: bool(value or default),

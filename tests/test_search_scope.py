@@ -201,3 +201,27 @@ def test_retrieval_tools_forward_feedback_tuning():
 
     assert calls[0]["feedback_tuning"] is False
     assert "feedback_tuning" not in calls[1]
+
+
+@pytest.mark.parametrize("routed", [False, True])
+@pytest.mark.parametrize("requested, returned", [(12, 12), (20, 20), (50, 20)])
+def test_retrieve_returns_at_most_twenty_chunks(monkeypatch, routed, requested, returned):
+    real = local_api.LocalRAGService.__new__(local_api.LocalRAGService)
+    videos = {
+        f"v{video}": {
+            "language": "en",
+            "chunks": [{"raw_text": f"part {index}", "start": index * 60} for index in range(30)],
+        }
+        for video in range(3)
+    }
+    real.engine = type("Engine", (), {"library": type("Library", (), {"videos": videos})()})()
+    real.feedback_tuning_enabled = False
+    real._tokenize_for_lexical = lambda text, language=None: text.split()
+    real._dense_search = lambda query, k, language, video_ids: [
+        dict(row, score=0.9, dense_score=0.9) for row in real._all_chunks(video_ids=video_ids)
+    ][:k]
+    search = real.retrieve
+    if routed:
+        search = lambda *args, **kwargs: real.retrieve_video_first(*args, **kwargs)["retrieval"]  # noqa: E731
+    results = search("part", k=requested, retrieval_mode="dense", video_ids=list(videos))["results"]
+    assert [row["rank"] for row in results] == list(range(1, returned + 1))

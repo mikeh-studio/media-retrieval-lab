@@ -280,11 +280,30 @@ def build_grounded_answer_messages(
         "End every sentence that states a fact from the evidence with its own markers, even when consecutive sentences share a source.\n"
         "If the evidence answers some parts of the question, return status='answered': answer those parts with citations, "
         "say plainly in the answer which parts the excerpts do not cover, add a warning naming them, and keep confidence at most medium.\n"
-        "If the evidence supports the substance but the question's wording differs slightly, answer and note the difference in a warning instead of abstaining.\n"
-        "Return status='insufficient_evidence' only when the excerpts answer no part of the question, or when they contradict its central premise.\n"
+        "Before answering, fill premises with the details the question states as fact rather than asks about: who did what, names and roles, "
+        "numbers, dates, order, direction, whether something happened, and words like 'all', 'only' or 'first'. "
+        "Use an empty list if it states none. Compare each one with the excerpts, word by word, and choose a verdict:\n"
+        "- contradicted: an excerpt gives a different person, number, date, order, direction or outcome, or an exception to 'all' or 'only'. "
+        "Put what the excerpt says instead in excerpts_say.\n"
+        "- supported: an excerpt agrees, even with a different spelling or looser wording.\n"
+        "- not_covered: the excerpts do not settle it. Silence never contradicts a premise.\n"
+        "An excerpt about a different season, year, episode, event or segment than the one asked about neither contradicts a premise nor answers the question. "
+        "If you cannot tell which one an excerpt is about, say so instead of assuming it is the one asked about.\n"
+        "If a premise is contradicted, open the answer by saying plainly which part of the question is wrong and what is true instead, with markers. "
+        "Do not soften this to 'the excerpts do not establish it', and do not just give the right fact without saying that the question had it wrong. "
+        "Then answer whatever still makes sense to answer, and return status='answered'. "
+        "Never call the question wrong over a premise that is supported or not_covered.\n"
+        "Return status='insufficient_evidence' only when the excerpts answer no part of the question and correct nothing in it.\n"
+        "In parts_answered, list each thing the question asks for that your answer actually gives. "
+        "Related background does not count, and neither does saying that something is missing. "
+        "Correcting a mistake in the question counts. "
+        "If the list is empty, return status='insufficient_evidence' and say what is missing.\n"
         "If the evidence conflicts, say so in the answer, keep confidence low, and add a warning.\n"
         "Return strict JSON only with this schema:\n"
         "{\n"
+        '  "premises": [{"question_says": "detail the question takes for granted", "excerpts_say": "what the excerpts say about it", '
+        '"verdict": "supported" | "contradicted" | "not_covered"}],\n'
+        '  "parts_answered": ["what the question asked for and the answer gives"],\n'
         '  "status": "answered" | "insufficient_evidence",\n'
         '  "confidence": "high" | "medium" | "low",\n'
         '  "answer": "concise answer text with inline citations like [1]",\n'
@@ -697,6 +716,11 @@ def normalize_grounded_answer_payload(
         if conflict_warning not in warnings:
             warnings.append(conflict_warning)
         confidence = "low"
+
+    # Models often call an answer "answered" when it only offers related facts.
+    parts = raw_payload.get("parts_answered")
+    if isinstance(parts, list) and not any(str(part or "").strip() for part in parts):
+        status = "insufficient_evidence"
 
     if status == "answered" and not normalized_citations:
         status = "insufficient_evidence"

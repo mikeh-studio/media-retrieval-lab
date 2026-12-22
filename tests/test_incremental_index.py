@@ -159,13 +159,106 @@ def test_rechunk_falls_back_to_full_rebuild(make_library):
     assert library.embedded == [library.total_chunks]
 
 
-def test_delete_falls_back_to_full_rebuild(make_library):
+@pytest.mark.parametrize("position", [0, 1, 2], ids=["first", "middle", "last"])
+def test_delete_reuses_stored_vectors(make_library, position):
     library = make_library("delete")
     for n in range(3):
+        _add(library, n, count=3 + n)
+    index, chunk_map = library.index, library.chunk_map
+    before = _vectors(index).copy()
+    library.embedded.clear()
+    library.remove_video(_source_id(position))
+    assert library.embedded == []
+    assert library.index is not index and library.chunk_map is not chunk_map
+    np.testing.assert_array_equal(before, _vectors(index))
+    _assert_same_as_rebuild(library)
+
+
+def test_delete_of_source_without_chunks_keeps_every_vector(make_library):
+    library = make_library("delete-empty-source")
+    _add(library, 0)
+    library.videos["empty"] = {"title": "Empty", "language": "en", "chunks": []}
+    _add(library, 1)
+    before = _vectors(library.index).copy()
+    library.embedded.clear()
+    library.remove_video("empty")
+    assert library.embedded == []
+    np.testing.assert_array_equal(before, _vectors(library.index))
+    _assert_same_as_rebuild(library)
+
+
+@pytest.mark.parametrize("leftover", [False, True])
+def test_delete_of_last_chunks_leaves_no_index(make_library, leftover):
+    library = make_library("delete-all")
+    _add(library, 0)
+    if leftover:
+        library.videos["empty"] = {"title": "Empty", "language": "en", "chunks": []}
+    library.save()
+    library.embedded.clear()
+    library.remove_video(_source_id(0))
+    library.save()
+    assert library.embedded == []
+    assert library.index is None and library.chunk_map == []
+    reloaded = VideoLibrary(data_dir=library.data_dir, processor=library.processor)
+    assert reloaded.index is None and reloaded.chunk_map == []
+
+
+def test_delete_saves_the_reduced_index(make_library):
+    library = make_library("delete-persist")
+    for n in range(3):
         _add(library, n)
+    library.save()
+    library.embedded.clear()
+    library.remove_video(_source_id(1))
+    library.save()
+    reloaded = VideoLibrary(data_dir=library.data_dir, processor=library.processor)
+    assert library.embedded == []
+    assert reloaded.chunk_map == library.chunk_map
+    np.testing.assert_array_equal(_vectors(reloaded.index), _vectors(library.index))
+
+
+def _drop_chunk_map_entry(library):
+    library.chunk_map = library.chunk_map[:-1]
+
+
+def _reorder_chunk_map(library):
+    library.chunk_map = library.chunk_map[::-1]
+
+
+def _change_revision(library):
+    current = library.processor.embedding_metadata()
+    library.processor.embedding_metadata = lambda: {**current, "revision": "next"}
+
+
+def _preserve_saved_index(library):
+    library._preserve_saved_index = True
+
+
+def _other_index_type(library):
+    index = faiss.IndexFlatL2(library.index.d)
+    index.add(_vectors(library.index))
+    library.index = index
+
+
+@pytest.mark.parametrize(
+    "break_index",
+    [
+        _drop_chunk_map_entry,
+        _reorder_chunk_map,
+        _change_revision,
+        _preserve_saved_index,
+        _other_index_type,
+    ],
+)
+def test_delete_rebuilds_when_vectors_cannot_be_reused(make_library, break_index):
+    library = make_library("delete-fallback")
+    for n in range(3):
+        _add(library, n)
+    break_index(library)
     library.embedded.clear()
     library.remove_video(_source_id(0))
     assert library.embedded == [library.total_chunks]
+    assert library._preserve_saved_index is False
     _assert_same_as_rebuild(library)
 
 

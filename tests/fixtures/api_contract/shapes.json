@@ -2872,6 +2872,110 @@
       "status": 200
     }
   },
+  "GET /v1/summaries/key-areas/jobs/<id>": {
+    "bad_host": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "unknown_id": {
+      "keys": {
+        "error": {
+          "code": "string",
+          "message": "string"
+        },
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "job": {
+          "created_at": "string",
+          "error": [
+            "null",
+            "string"
+          ],
+          "job_id": "string",
+          "language": "string",
+          "model": "string",
+          "provider": "string",
+          "result": {
+            "cached": "boolean",
+            "generation_details": {
+              "cache_hit": "boolean",
+              "retries": "number",
+              "windows": "number"
+            },
+            "language": "string",
+            "model": "string",
+            "overview": {
+              "tldr": "string"
+            },
+            "provider": "string",
+            "quality": {
+              "anchor_mode": "string",
+              "citation_validity": "number",
+              "dropped_key_points": "number",
+              "repaired_boundaries": "number",
+              "section_coverage": "number"
+            },
+            "sections": {
+              "[]": [
+                {
+                  "end": "number",
+                  "end_line": "number",
+                  "key_points": {
+                    "[]": [
+                      {
+                        "end": "number",
+                        "evidence": {
+                          "[]": [
+                            {
+                              "end": "number",
+                              "start": "number"
+                            }
+                          ]
+                        },
+                        "evidence_lines": {
+                          "[]": [
+                            "number"
+                          ]
+                        },
+                        "speakers": {
+                          "[]": []
+                        },
+                        "start": "number",
+                        "text": "string",
+                        "url": "string"
+                      }
+                    ]
+                  },
+                  "start": "number",
+                  "start_line": "number",
+                  "summary": "string",
+                  "title": "string"
+                }
+              ]
+            },
+            "source_fingerprint": "string",
+            "source_id": "string",
+            "version": "number",
+            "video_id": "string"
+          },
+          "source_id": "string",
+          "stage": "null",
+          "status": "string",
+          "updated_at": "string",
+          "windows_done": "number",
+          "windows_total": "number"
+        },
+        "ok": "boolean"
+      },
+      "status": 200
+    }
+  },
   "GET /v1/videos": {
     "bad_host": {
       "keys": {
@@ -9276,6 +9380,320 @@
       },
       "status": 400
     },
+    "multi_vector": {
+      "keys": {
+        "agentic": "boolean",
+        "k": "number",
+        "ok": "boolean",
+        "query": "string",
+        "result_count": "number",
+        "results": {
+          "[]": [
+            {
+              "base_score": "number",
+              "chunk_index": "number",
+              "dense_rank": "number",
+              "dense_score": "number",
+              "end": "number",
+              "feedback_adjustment": "number",
+              "feedback_signal": {
+                "applied": "boolean",
+                "not_relevant_count": "number",
+                "query_matches": "number",
+                "relevant_count": "number"
+              },
+              "hybrid_score": "number",
+              "language": "string",
+              "lexical_rank": "number",
+              "lexical_score": "number",
+              "rank": "number",
+              "score": "number",
+              "source": {
+                "episode": {
+                  "duration_seconds": [
+                    "null",
+                    "number"
+                  ],
+                  "guid": [
+                    "null",
+                    "string"
+                  ],
+                  "published_at": "string"
+                },
+                "fetched_at": [
+                  "null",
+                  "string"
+                ],
+                "local_media_path": "string",
+                "media_url": [
+                  "null",
+                  "string"
+                ],
+                "metadata_provider": [
+                  "null",
+                  "string"
+                ],
+                "platform": "string",
+                "show": {
+                  "id": [
+                    "null",
+                    "string"
+                  ],
+                  "name": [
+                    "null",
+                    "string"
+                  ],
+                  "url": [
+                    "null",
+                    "string"
+                  ]
+                },
+                "stt": {
+                  "audio_sha256": [
+                    "null",
+                    "string"
+                  ],
+                  "created_at": [
+                    "null",
+                    "string"
+                  ],
+                  "engine": [
+                    "null",
+                    "string"
+                  ],
+                  "language": [
+                    "null",
+                    "string"
+                  ],
+                  "model": [
+                    "null",
+                    "string"
+                  ],
+                  "word_timestamps": "boolean"
+                },
+                "transcript_provider": [
+                  "null",
+                  "string"
+                ],
+                "url": [
+                  "null",
+                  "string"
+                ],
+                "video_id": "string"
+              },
+              "start": "number",
+              "text": "string",
+              "url": "string",
+              "video_id": "string",
+              "video_title": "string",
+              "video_url": "string"
+            }
+          ]
+        },
+        "retrieval_details": {
+          "answer_grounding": {
+            "answer_language": "string",
+            "evidence": {
+              "assessment": {
+                "confidence_cap": "string",
+                "reason_code": "string",
+                "sufficient": "boolean",
+                "warnings": {
+                  "[]": [
+                    "string"
+                  ]
+                }
+              },
+              "chunk_ids": {
+                "[]": [
+                  "string"
+                ]
+              },
+              "fingerprint": "string",
+              "question": "string"
+            },
+            "query_language": "string",
+            "question": "string"
+          },
+          "candidate_k": "number",
+          "dense_candidates": "number",
+          "diversity_applied": "boolean",
+          "duration_ms": "number",
+          "fallback": [
+            "null",
+            "string"
+          ],
+          "feedback_tuning": {
+            "adjusted_results": "number",
+            "alpha_query": "number",
+            "beta_global": "number",
+            "enabled": "boolean",
+            "max_adjust": "number",
+            "min_similarity": "number"
+          },
+          "fusion": "string",
+          "fusion_profile": "string",
+          "fusion_weights": [
+            "null",
+            "object"
+          ],
+          "lexical_candidates": "number",
+          "post_feedback_candidate_count": "number",
+          "pre_rerank_candidate_count": "number",
+          "reranker": {
+            "applied": "boolean",
+            "error": [
+              "null",
+              "string"
+            ],
+            "model": [
+              "null",
+              "string"
+            ],
+            "requested": "string",
+            "scored_count": "number"
+          },
+          "selected_per_video_cap": "number",
+          "stages": {
+            "dense": {
+              "duration_ms": "number",
+              "error_type": [
+                "null",
+                "string"
+              ],
+              "status": "string"
+            },
+            "lexical": {
+              "duration_ms": "number",
+              "error_type": [
+                "null",
+                "string"
+              ],
+              "status": "string"
+            }
+          },
+          "status": "string",
+          "video_id_filter": [
+            "null",
+            "string"
+          ],
+          "video_ids_filter": {
+            "[]": [
+              "string"
+            ]
+          },
+          "video_routing": {
+            "background_languages": {
+              "[]": []
+            },
+            "candidates": {
+              "[]": []
+            },
+            "dense_available": "boolean",
+            "enabled": "boolean",
+            "fallback_reason": [
+              "null",
+              "string"
+            ],
+            "fusion": "null",
+            "latency_ms": "null",
+            "lexical_available": "boolean",
+            "mode": "string",
+            "query_expansion": {
+              "error": [
+                "null",
+                "string"
+              ],
+              "query_language": "string",
+              "translation_applied": "boolean",
+              "variants": {
+                "[]": [
+                  {
+                    "kind": "string",
+                    "language": "string",
+                    "query": "string",
+                    "query_language": "string",
+                    "video_count": "number"
+                  }
+                ]
+              }
+            },
+            "requested_video_top_k": "number",
+            "route_attempts": {
+              "[]": []
+            },
+            "selected_video_ids": {
+              "[]": [
+                "string"
+              ]
+            },
+            "stages": {
+              "[]": [
+                {
+                  "evidence": {
+                    "confidence_cap": "string",
+                    "reason_code": "string",
+                    "sufficient": "boolean",
+                    "warnings": {
+                      "[]": [
+                        "string"
+                      ]
+                    }
+                  },
+                  "evidence_chunk_ids": {
+                    "[]": [
+                      "string"
+                    ]
+                  },
+                  "evidence_fingerprint": "string",
+                  "language_stages": {
+                    "[]": [
+                      {
+                        "assessment_language": "string",
+                        "language": "string",
+                        "pool_strength": [
+                          "null",
+                          "number"
+                        ],
+                        "query_language": "string",
+                        "reason_code": "string",
+                        "result_count": "number",
+                        "retrieval_mode": "string",
+                        "sufficient": "boolean",
+                        "video_ids": {
+                          "[]": [
+                            "string"
+                          ]
+                        }
+                      }
+                    ]
+                  },
+                  "pool_gap_lifted": "boolean",
+                  "result_count": "number",
+                  "scope": "string",
+                  "sufficient": "boolean",
+                  "sufficient_before_merge": "boolean",
+                  "sufficient_by_pooling": "boolean",
+                  "video_ids": {
+                    "[]": [
+                      "string"
+                    ]
+                  }
+                }
+              ]
+            },
+            "used_fallback": "boolean"
+          }
+        },
+        "retrieval_mode": "string",
+        "video_ids": {
+          "[]": [
+            "string"
+          ]
+        }
+      },
+      "status": 200
+    },
     "no_cookie": {
       "keys": {
         "error": "string"
@@ -10694,6 +11112,166 @@
         "source_id": "string",
         "version": "number",
         "video_id": "string"
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/summaries/key-areas/jobs": {
+    "bad_host": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "bad_origin": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "cross_site": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "invalid_body": {
+      "keys": {
+        "error": {
+          "code": "string",
+          "message": "string"
+        },
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "keys": {
+        "error": {
+          "code": "string",
+          "message": "string"
+        },
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_origin": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "text_plain": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 415
+    },
+    "unknown_id": {
+      "keys": {
+        "error": {
+          "code": "string",
+          "message": "string"
+        },
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "job": {
+          "created_at": "string",
+          "error": [
+            "null",
+            "string"
+          ],
+          "job_id": "string",
+          "language": "string",
+          "model": "string",
+          "provider": "string",
+          "result": {
+            "cached": "boolean",
+            "generation_details": {
+              "cache_hit": "boolean",
+              "retries": "number",
+              "windows": "number"
+            },
+            "language": "string",
+            "model": "string",
+            "overview": {
+              "tldr": "string"
+            },
+            "provider": "string",
+            "quality": {
+              "anchor_mode": "string",
+              "citation_validity": "number",
+              "dropped_key_points": "number",
+              "repaired_boundaries": "number",
+              "section_coverage": "number"
+            },
+            "sections": {
+              "[]": [
+                {
+                  "end": "number",
+                  "end_line": "number",
+                  "key_points": {
+                    "[]": [
+                      {
+                        "end": "number",
+                        "evidence": {
+                          "[]": [
+                            {
+                              "end": "number",
+                              "start": "number"
+                            }
+                          ]
+                        },
+                        "evidence_lines": {
+                          "[]": [
+                            "number"
+                          ]
+                        },
+                        "speakers": {
+                          "[]": []
+                        },
+                        "start": "number",
+                        "text": "string",
+                        "url": "string"
+                      }
+                    ]
+                  },
+                  "start": "number",
+                  "start_line": "number",
+                  "summary": "string",
+                  "title": "string"
+                }
+              ]
+            },
+            "source_fingerprint": "string",
+            "source_id": "string",
+            "version": "number",
+            "video_id": "string"
+          },
+          "source_id": "string",
+          "stage": "null",
+          "status": "string",
+          "updated_at": "string",
+          "windows_done": "number",
+          "windows_total": "number"
+        },
+        "ok": "boolean"
       },
       "status": 200
     }

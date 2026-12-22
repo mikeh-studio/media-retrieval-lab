@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from local_preview.job_store import InMemoryJobStore
+from local_preview.llm_models import CLAUDE_DEFAULT_MODEL, OPENAI_DEFAULT_MODEL, supports_temperature
 from local_preview.runtime_paths import RuntimePaths
 
 
@@ -33,7 +34,7 @@ def _make_service(enabled=True, *, data_dir=None):
     service.ingest_job_store = InMemoryJobStore()
     service.feedback_tuning_enabled = bool(enabled)
     service.paths = RuntimePaths.for_data_dir(data_dir, legacy_dir=data_dir / "legacy")
-    service.openai_model = "gpt-5.4-mini"
+    service.openai_model = "gpt-6-luna"
     service.sakana_model = "fugu"
     service.sakana_base_url = local_api.SAKANA_DEFAULT_BASE_URL
     service._sakana_client = None
@@ -92,7 +93,7 @@ def _make_study_service():
     class DummyEngine:
         def __init__(self):
             self.library = DummyLibrary()
-            self.model = "claude-sonnet-4-5-20250929"
+            self.model = "claude-haiku-5-5"
 
     service = _make_service(enabled=False)
     service.engine = DummyEngine()
@@ -535,13 +536,13 @@ def test_study_flashcards_reuse_summary_sections_and_show_supported_speaker(
             language="en",
             provider="chatgpt",
             max_points=5,
-            model="gpt-5.4-mini",
+            model="gpt-6-luna",
         ),
         source_fingerprint=context["source_fingerprint"],
         language="en",
         provider="chatgpt",
         max_points=5,
-        model="gpt-5.4-mini",
+        model="gpt-6-luna",
         response_payload={"summary": summary_items},
     )
 
@@ -746,16 +747,16 @@ def test_generate_study_flashcards_uses_chatgpt_when_key_is_configured(monkeypat
         video_id="vidStudy001",
         language="en",
         provider="chatgpt",
-        model="gpt-5.4-nano",
+        model="gpt-6-luna",
         card_count=4,
         difficulty="balanced",
         model_profile="economy",
     )
 
     assert captured["provider"] == "chatgpt"
-    assert captured["model"] == "gpt-5.4-nano"
+    assert captured["model"] == "gpt-6-luna"
     assert flashcards["provider"] == "chatgpt"
-    assert flashcards["model"] == "gpt-5.4-nano"
+    assert flashcards["model"] == "gpt-6-luna"
     assert flashcards["generation_mode"] == "llm"
 
 
@@ -1003,7 +1004,7 @@ def test_generate_study_topics_explain_uses_llm_when_key_is_configured(monkeypat
         video_id="vidStudy001",
         language="en",
         provider="chatgpt",
-        model="gpt-5.4-mini",
+        model="gpt-6-luna",
         card_count=4,
         difficulty="balanced",
         topic_detail_level="explain",
@@ -1012,11 +1013,11 @@ def test_generate_study_topics_explain_uses_llm_when_key_is_configured(monkeypat
     )
 
     assert captured["provider"] == "chatgpt"
-    assert captured["model"] == "gpt-5.4-mini"
+    assert captured["model"] == "gpt-6-luna"
     assert captured["topic_rank"] == 3
     assert len(captured["selected_sections"]) == 5
     assert topics["provider"] == "chatgpt"
-    assert topics["model"] == "gpt-5.4-mini"
+    assert topics["model"] == "gpt-6-luna"
     assert topics["generation_mode"] == "llm_topic_explain"
     assert topics["topic_detail_level"] == "explain"
     assert topics["topic_rank"] == 3
@@ -1271,7 +1272,7 @@ def test_save_ask_history_persists_and_lists_records():
             "language": "en",
             "retrieval_mode": "hybrid",
             "provider": "chatgpt",
-            "model": "gpt-4o-mini",
+            "model": "gpt-6-luna",
             "answer": "It explains Python basics.",
             "sources": [
                 {
@@ -1327,7 +1328,7 @@ def test_save_ask_history_trims_to_recent_limit():
                 "language": "en",
                 "retrieval_mode": "hybrid",
                 "provider": "chatgpt",
-                "model": "gpt-4o-mini",
+                "model": "gpt-6-luna",
                 "answer": f"Answer {idx}",
                 "sources": [],
                 "created_at": f"2026-01-{idx + 1:02d}T00:00:00+00:00",
@@ -1380,7 +1381,7 @@ def test_ask_with_sources_returns_stable_grounded_answer_payload():
     service = _make_service(enabled=False)
     service._llm_text_response = lambda **kwargs: {
         "provider": "chatgpt",
-        "model": "gpt-4o-mini",
+        "model": "gpt-6-luna",
         "text": json.dumps(
             {
                 "status": "answered",
@@ -1411,7 +1412,7 @@ def test_ask_with_sources_returns_stable_grounded_answer_payload():
     assert result["status"] == "answered"
     assert result["confidence"] == "medium"
     assert result["provider"] == "chatgpt"
-    assert result["model"] == "gpt-4o-mini"
+    assert result["model"] == "gpt-6-luna"
     assert result["sources"][0]["video_id"] == "vid1"
     assert result["retrieved_chunks"][0]["timestamp_range_label"] == "1:05-1:28"
     assert result["retrieved_chunks"][0]["url"].endswith("&t=65s")
@@ -1429,7 +1430,7 @@ def test_ask_with_sources_assesses_translated_query_but_answers_in_english():
     service = _make_service(enabled=False)
     service._llm_text_response = lambda **kwargs: {
         "provider": "chatgpt",
-        "model": "gpt-4o-mini",
+        "model": "gpt-6-luna",
         "text": json.dumps(
             {
                 "status": "answered",
@@ -1557,7 +1558,7 @@ def test_ask_with_sources_allows_strong_single_chunk_but_caps_confidence():
     service = _make_service(enabled=False)
     service._llm_text_response = lambda **kwargs: {
         "provider": "chatgpt",
-        "model": "gpt-4o-mini",
+        "model": "gpt-6-luna",
         "text": json.dumps(
             {
                 "status": "answered",
@@ -1600,7 +1601,7 @@ def test_ask_with_sources_allows_cross_lingual_dense_evidence():
         llm_calls["count"] += 1
         return {
             "provider": "chatgpt",
-            "model": "gpt-4o-mini",
+            "model": "gpt-6-luna",
             "text": json.dumps(
                 {
                     "status": "answered",
@@ -1748,7 +1749,7 @@ def test_ask_with_sources_surfaces_conflicting_evidence_warning():
     service = _make_service(enabled=False)
     service._llm_text_response = lambda **kwargs: {
         "provider": "chatgpt",
-        "model": "gpt-4o-mini",
+        "model": "gpt-6-luna",
         "text": json.dumps(
             {
                 "status": "answered",
@@ -1874,7 +1875,7 @@ def test_answer_route_alias_returns_grounded_answer_payload(monkeypatch):
                 "warnings": [],
                 "sources": sources,
                 "provider": "chatgpt",
-                "model": "gpt-4o-mini",
+                "model": "gpt-6-luna",
             }
 
         def require_ask_history_writable(self, video_id):
@@ -2020,13 +2021,13 @@ def test_summarize_video_transcript_returns_five_ranked_items():
     class DummyEngine:
         def __init__(self):
             self.library = DummyLibrary()
-            self.model = "claude-sonnet-4-5-20250929"
+            self.model = "claude-haiku-5-5"
 
     service = _make_service(enabled=False)
     service.engine = DummyEngine()
     service._summarize_transcript_single_pass = lambda **kwargs: {
         "provider": "chatgpt",
-        "model": "gpt-4o-mini",
+        "model": "gpt-6-luna",
         "items": [
             {
                 "title": "Point 1",
@@ -2077,7 +2078,7 @@ def test_summarize_video_transcript_returns_five_ranked_items():
     assert response["video_id"] == "vid1"
     assert response["language"] == "en"
     assert response["provider"] == "chatgpt"
-    assert response["model"] == "gpt-4o-mini"
+    assert response["model"] == "gpt-6-luna"
     assert len(response["summary"]) == 5
     assert response["summary"][0]["rank"] == 1
     assert response["summary"][4]["rank"] == 5
@@ -2108,7 +2109,7 @@ def test_summarize_video_transcript_rejects_ten_points():
     class DummyEngine:
         def __init__(self):
             self.library = DummyLibrary()
-            self.model = "claude-sonnet-4-5-20250929"
+            self.model = "claude-haiku-5-5"
 
     service = _make_service(enabled=False)
     service.engine = DummyEngine()
@@ -2142,7 +2143,7 @@ def test_summarize_video_transcript_rejects_invalid_max_points():
     class DummyEngine:
         def __init__(self):
             self.library = DummyLibrary()
-            self.model = "claude-sonnet-4-5-20250929"
+            self.model = "claude-haiku-5-5"
 
     service = _make_service(enabled=False)
     service.engine = DummyEngine()
@@ -2177,7 +2178,7 @@ def test_summarize_video_transcript_rejects_invalid_language():
     class DummyEngine:
         def __init__(self):
             self.library = DummyLibrary()
-            self.model = "claude-sonnet-4-5-20250929"
+            self.model = "claude-haiku-5-5"
 
     service = _make_service(enabled=False)
     service.engine = DummyEngine()
@@ -2224,7 +2225,7 @@ def test_summarize_long_transcript_uses_compact_single_pass():
     class DummyEngine:
         def __init__(self):
             self.library = DummyLibrary()
-            self.model = "claude-sonnet-4-5-20250929"
+            self.model = "claude-haiku-5-5"
 
     service = _make_service(enabled=False)
     service.engine = DummyEngine()
@@ -2235,7 +2236,7 @@ def test_summarize_long_transcript_uses_compact_single_pass():
         called["compact"] = True
         return {
             "provider": "chatgpt",
-            "model": "gpt-4o-mini",
+            "model": "gpt-6-luna",
             "items": [
                 {
                     "title": "Theme 1",
@@ -2326,7 +2327,7 @@ def test_summarize_long_transcript_relaxes_after_compact_and_reduce_failures():
     class DummyEngine:
         def __init__(self):
             self.library = DummyLibrary()
-            self.model = "claude-sonnet-4-5-20250929"
+            self.model = "claude-haiku-5-5"
 
     service = _make_service(enabled=False)
     service.engine = DummyEngine()
@@ -2354,7 +2355,7 @@ def test_summarize_long_transcript_relaxes_after_compact_and_reduce_failures():
 
         return {
             "provider": "chatgpt",
-            "model": "gpt-4o-mini",
+            "model": "gpt-6-luna",
             "items": [
                 {
                     "title": f"Theme {idx}",
@@ -2401,7 +2402,7 @@ def test_summarize_single_pass_retries_then_fails():
     class DummyEngine:
         def __init__(self):
             self.library = DummyLibrary()
-            self.model = "claude-sonnet-4-5-20250929"
+            self.model = "claude-haiku-5-5"
 
     service = _make_service(enabled=False)
     service.engine = DummyEngine()
@@ -2412,7 +2413,7 @@ def test_summarize_single_pass_retries_then_fails():
         attempt_counter["count"] += 1
         return {
             "provider": "chatgpt",
-            "model": "gpt-4o-mini",
+            "model": "gpt-6-luna",
             "text": "not-json-output",
         }
 
@@ -2687,7 +2688,7 @@ def test_summary_reduce_can_copy_timestamp_string_from_map_candidate(monkeypatch
             item = candidates[1]
         return {
             "provider": "chatgpt",
-            "model": "gpt-5.4-mini",
+            "model": "gpt-6-luna",
             "text": json.dumps({"items": [item]}),
         }
 
@@ -2737,13 +2738,13 @@ def test_summarize_video_transcript_backfills_full_transcript_once():
     class DummyEngine:
         def __init__(self):
             self.library = DummyLibrary()
-            self.model = "claude-sonnet-4-5-20250929"
+            self.model = "claude-haiku-5-5"
 
     service = _make_service(enabled=False)
     service.engine = DummyEngine()
     service._summarize_transcript_single_pass = lambda **kwargs: {
         "provider": "chatgpt",
-        "model": "gpt-4o-mini",
+        "model": "gpt-6-luna",
         "items": [
             {
                 "title": "Theme 1",
@@ -2831,7 +2832,7 @@ def test_summarize_video_transcript_uses_summary_cache_for_repeat_request():
     class DummyEngine:
         def __init__(self):
             self.library = DummyLibrary()
-            self.model = "claude-sonnet-4-5-20250929"
+            self.model = "claude-haiku-5-5"
 
     service = _make_service(enabled=False)
     service.engine = DummyEngine()
@@ -2841,7 +2842,7 @@ def test_summarize_video_transcript_uses_summary_cache_for_repeat_request():
         counter["count"] += 1
         return {
             "provider": "chatgpt",
-            "model": "gpt-4o-mini",
+            "model": "gpt-6-luna",
             "items": [
                 {
                     "title": "Theme 1",
@@ -2919,7 +2920,7 @@ def test_summarize_video_transcript_invalidates_cache_when_transcript_changes():
     class DummyEngine:
         def __init__(self):
             self.library = DummyLibrary()
-            self.model = "claude-sonnet-4-5-20250929"
+            self.model = "claude-haiku-5-5"
 
     service = _make_service(enabled=False)
     service.engine = DummyEngine()
@@ -2929,7 +2930,7 @@ def test_summarize_video_transcript_invalidates_cache_when_transcript_changes():
         counter["count"] += 1
         return {
             "provider": "chatgpt",
-            "model": "gpt-4o-mini",
+            "model": "gpt-6-luna",
             "items": [
                 {
                     "title": "Theme 1",
@@ -3007,7 +3008,7 @@ def test_summarize_video_transcript_cache_key_partitions_requests():
     class DummyEngine:
         def __init__(self):
             self.library = DummyLibrary()
-            self.model = "claude-sonnet-4-5-20250929"
+            self.model = "claude-haiku-5-5"
 
     service = _make_service(enabled=False)
     service.engine = DummyEngine()
@@ -3018,7 +3019,7 @@ def test_summarize_video_transcript_cache_key_partitions_requests():
         provider = kwargs.get("provider", "chatgpt")
         return {
             "provider": provider,
-            "model": "gpt-4o-mini",
+            "model": "gpt-6-luna",
             "items": [
                 {
                     "title": "Theme 1",
@@ -3131,7 +3132,7 @@ def test_ingest_persists_library_and_initializes_summary_cache():
     class DummyEngine:
         def __init__(self):
             self.library = DummyLibrary()
-            self.model = "claude-sonnet-4-5-20250929"
+            self.model = "claude-haiku-5-5"
 
     service = _make_service(enabled=False)
     service.engine = DummyEngine()
@@ -3196,7 +3197,7 @@ def test_ingest_reingests_stale_video_without_force():
     class DummyEngine:
         def __init__(self):
             self.library = DummyLibrary()
-            self.model = "claude-sonnet-4-5-20250929"
+            self.model = "claude-haiku-5-5"
 
     service = _make_service(enabled=False)
     service.engine = DummyEngine()
@@ -3223,7 +3224,7 @@ def test_ingest_reingests_stale_video_without_force():
 
 
 class _ModelSelectionEngine:
-    def __init__(self, model="claude-sonnet-4-5-20250929"):
+    def __init__(self, model="claude-haiku-5-5"):
         self.model = model
 
 
@@ -3239,9 +3240,9 @@ def test_resolve_llm_model_defaults_to_provider_default():
     service = _make_service(enabled=False)
     service.engine = _ModelSelectionEngine()
 
-    assert service._resolve_llm_model("chatgpt", None) == "gpt-5.4-mini"
-    assert service._resolve_llm_model("chatgpt", "") == "gpt-5.4-mini"
-    assert service._resolve_llm_model("claude", None) == "claude-sonnet-4-5-20250929"
+    assert service._resolve_llm_model("chatgpt", None) == "gpt-6-luna"
+    assert service._resolve_llm_model("chatgpt", "") == "gpt-6-luna"
+    assert service._resolve_llm_model("claude", None) == "claude-haiku-5-5"
     assert service._resolve_llm_model("sakana", None) == "fugu"
 
 
@@ -3249,20 +3250,19 @@ def test_resolve_llm_model_accepts_listed_and_default_models():
     service = _make_service(enabled=False)
     service.engine = _ModelSelectionEngine()
 
-    assert service._resolve_llm_model("chatgpt", "gpt-5.4-mini") == "gpt-5.4-mini"
-    assert service._resolve_llm_model("claude", "claude-opus-4-8") == "claude-opus-4-8"
+    assert service._resolve_llm_model("chatgpt", "gpt-6-luna") == "gpt-6-luna"
     assert service._resolve_llm_model("sakana", "fugu-ultra") == "fugu-ultra"
     assert (
         service._resolve_llm_model("sakana", "fugu-ultra-20260615")
         == "fugu-ultra-20260615"
     )
     assert (
-        service._resolve_llm_model("claude", "claude-sonnet-4-5-20250929")
-        == "claude-sonnet-4-5-20250929"
+        service._resolve_llm_model("claude", "claude-haiku-5-5")
+        == "claude-haiku-5-5"
     )
     # The env-configured default stays valid even when it is not in the list.
-    service.openai_model = "gpt-4o-mini"
-    assert service._resolve_llm_model("chatgpt", "gpt-4o-mini") == "gpt-4o-mini"
+    service.openai_model = "gpt-4.1-mini"
+    assert service._resolve_llm_model("chatgpt", "gpt-4.1-mini") == "gpt-4.1-mini"
 
 
 def test_resolve_llm_model_rejects_unknown_model():
@@ -3273,18 +3273,29 @@ def test_resolve_llm_model_rejects_unknown_model():
         service._resolve_llm_model("chatgpt", "gpt-3.5-turbo")
     with pytest.raises(ValueError, match="model for provider 'claude'"):
         service._resolve_llm_model("claude", "claude-2.1")
+    with pytest.raises(ValueError, match="model for provider 'claude'"):
+        service._resolve_llm_model("claude", "claude-opus-4-8")
     with pytest.raises(ValueError, match="model for provider 'sakana'"):
         service._resolve_llm_model("sakana", "marlin")
 
 
 def test_model_supports_temperature_gating():
-    assert local_api._model_supports_temperature("claude", "claude-sonnet-4-6")
-    assert local_api._model_supports_temperature("claude", "claude-haiku-4-5")
-    assert not local_api._model_supports_temperature("claude", "claude-opus-4-8")
-    assert local_api._model_supports_temperature("chatgpt", "gpt-4o-mini")
-    assert not local_api._model_supports_temperature("chatgpt", "gpt-5.4-mini")
-    assert not local_api._model_supports_temperature("chatgpt", "gpt-5.5")
-    assert local_api._model_supports_temperature("sakana", "fugu")
+    assert supports_temperature("claude", "claude-sonnet-4-6")
+    assert supports_temperature("claude", "claude-haiku-4-5")
+    assert not supports_temperature("claude", "claude-opus-4-8")
+    assert not supports_temperature("claude", CLAUDE_DEFAULT_MODEL)
+    assert supports_temperature("chatgpt", "gpt-4.1-mini")
+    assert not supports_temperature("chatgpt", OPENAI_DEFAULT_MODEL)
+    assert supports_temperature("sakana", "fugu")
+
+
+def test_study_model_profiles_use_current_default_models():
+    from local_preview.services.study import STUDY_MODEL_PROFILES
+
+    for profile in STUDY_MODEL_PROFILES.values():
+        assert profile["models"]["chatgpt"] == OPENAI_DEFAULT_MODEL
+        assert profile["models"]["claude"] == CLAUDE_DEFAULT_MODEL
+        assert profile["models"]["sakana"] in {"fugu", "fugu-ultra"}
 
 
 def test_normalize_openai_compatible_base_url_appends_v1():
@@ -3400,13 +3411,13 @@ def test_ask_with_sources_passes_selected_model_to_llm():
     result = service.ask_with_sources(
         "Does the app run locally and present itself as a portfolio-friendly demo?",
         _make_answer_sources(),
-        provider="claude",
-        model="claude-opus-4-8",
+        provider="sakana",
+        model="fugu-ultra",
     )
 
-    assert captured["model"] == "claude-opus-4-8"
-    assert result["model"] == "claude-opus-4-8"
-    assert result["provider"] == "claude"
+    assert captured["model"] == "fugu-ultra"
+    assert result["model"] == "fugu-ultra"
+    assert result["provider"] == "sakana"
     assert result["status"] == "answered"
 
 
@@ -3446,10 +3457,10 @@ def test_summary_cache_ignores_rows_from_before_the_prompt_version(old_prefix):
         "language": "en",
         "provider": "chatgpt",
         "max_points": 5,
-        "model": "gpt-5.4-mini",
+        "model": "gpt-6-luna",
     }
     summary = [{"title": "Raised planters", "start": 46.0}]
-    key_suffix = "en:chatgpt:5:gpt-5.4-mini"
+    key_suffix = "en:chatgpt:5:gpt-6-luna"
     old_key = f"{old_prefix}{key_suffix}"
     service._put_summary_cache(
         **context, **options, cache_key=old_key, response_payload={"summary": summary}
@@ -3470,7 +3481,7 @@ def test_llm_options_route_returns_models_and_defaults(monkeypatch, installed):
     monkeypatch.delenv("YT_RAG_CODEX_LLM_MODEL", raising=False)
     monkeypatch.delenv("YT_RAG_CLAUDE_CLI_MODEL", raising=False)
     class StubService:
-        openai_model = "gpt-5.4-mini"
+        openai_model = "gpt-6-luna"
         sakana_model = "fugu"
         engine = _ModelSelectionEngine()
 
@@ -3502,19 +3513,15 @@ def test_llm_options_route_returns_models_and_defaults(monkeypatch, installed):
     assert set(providers) == {"chatgpt", "claude", "sakana", *installed}
     if installed:
         assert providers["codex_cli"]["default"] == "gpt-6-luna"
-        assert providers["claude_cli"]["default"] == "sonnet"
-    assert providers["chatgpt"]["default"] == "gpt-5.4-mini"
-    assert providers["claude"]["default"] == "claude-sonnet-4-5-20250929"
+        assert providers["claude_cli"]["default"] == "haiku"
+    assert providers["chatgpt"]["default"] == "gpt-6-luna"
+    assert providers["claude"]["default"] == "claude-haiku-5-5"
     assert providers["sakana"]["default"] == "fugu"
     chatgpt_ids = [row["id"] for row in providers["chatgpt"]["models"]]
     claude_ids = [row["id"] for row in providers["claude"]["models"]]
     sakana_ids = [row["id"] for row in providers["sakana"]["models"]]
-    assert chatgpt_ids[1] == "gpt-5.4-mini"
-    assert claude_ids[0] == "claude-sonnet-4-5-20250929"
-    assert {"gpt-5.4-nano", "gpt-5.4-mini", "gpt-5.5"} <= set(chatgpt_ids)
-    assert {"claude-haiku-4-5", "claude-sonnet-4-6", "claude-opus-4-8"} <= set(
-        claude_ids
-    )
+    assert chatgpt_ids == ["gpt-6-luna"]
+    assert claude_ids == ["claude-haiku-5-5"]
     assert {"fugu", "fugu-ultra", "fugu-ultra-20260615"} <= set(sakana_ids)
 
 
@@ -3558,6 +3565,7 @@ def test_strict_evidence_citations_are_canonical_not_model_quotes():
 
 
 def test_evidence_routes_enforce_estimate_and_acknowledgement(monkeypatch, tmp_path):
+    monkeypatch.setattr("local_preview.llm_models._PRICES", {})
     from types import SimpleNamespace
     engine = SimpleNamespace(library=SimpleNamespace(videos={'vid1': {'title': 'Demo', 'language': 'en', 'chunks': [
         {'raw_text': 'The app runs locally.', 'start': 5, 'end': 10}]}}))
@@ -3602,7 +3610,7 @@ def test_ask_with_sources_lets_evidence_for_one_part_of_a_question_through():
         llm_calls["count"] += 1
         return {
             "provider": "chatgpt",
-            "model": "gpt-4o-mini",
+            "model": "gpt-6-luna",
             "text": json.dumps(
                 {
                     "status": "answered",

@@ -49,6 +49,8 @@ def qa_prompt(sources, language, mix=None):
         return _prompt(
             "Draft exactly this mix of distinct questions: "
             + ", ".join(f"{name}={count}" for name, count in mix.items()) + ". "
+            "Each question is asked of a whole library, so name the show, person or subject "
+            "it is about. Never write 'this episode', 'the hosts' or 'the transcript'. "
             "Set question_type to the requested type. Cross_source and cross_language "
             "need evidence from multiple sources; cross_language must use different "
             "transcript languages. Single_source uses exactly one source. "

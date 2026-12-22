@@ -477,6 +477,11 @@ def examples(seed=_blocked):
     video = {"video_id": VIDEO}
     post("summaries/transcript", video, unknown=unknown_video)
     post("summaries/key-areas", video, unknown=unknown_video)
+    areas = {"source_id": VIDEO}
+    post("summaries/key-areas/jobs", areas, unknown={"source_id": MISSING},
+         setup=lambda: seed("summaries/key-areas"))
+    get("summaries/key-areas/jobs/<id>",
+        resource=lambda: seed("summaries/key-areas/jobs")["job"]["job_id"])
     post("summaries/collection", {"source_ids": [VIDEO, OTHER]}, unknown={"source_ids": [VIDEO, MISSING]})
     post("study/generate", {**video, "mode": "topics", "provider": "local"}, unknown=unknown_video)
     post("digest/whats-new", {"source_ids": [VIDEO]}, unknown={"source_ids": [MISSING]})
@@ -496,7 +501,8 @@ def examples(seed=_blocked):
     query = {"query": QUERY, "retrieval_mode": "lexical", "agentic": False}
     hybrid = {**query, "retrieval_mode": "hybrid"}
     post("search", {**query, "video_ids": [VIDEO]}, unknown={"video_ids": [MISSING]},
-         variants={"hybrid": {**hybrid, "video_ids": [VIDEO]}})
+         variants={"hybrid": {**hybrid, "video_ids": [VIDEO]},
+                   "multi_vector": {**hybrid, "video_routing": "multi_vector", "video_ids": [VIDEO]}})
     for path in ("ask", "answer", "search-multimodal", "ask-multimodal", "answer-multimodal"):
         variants = {}
         if path == "ask":

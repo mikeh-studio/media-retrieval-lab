@@ -90,6 +90,11 @@ function openSearchFor(videoIds) {
   navigate("/qa");
 }
 
+function openKeyAreasFor(videoId) {
+  writeLocalStorage(LAST_VIDEO_KEY, videoId);
+  navigate("/key-areas");
+}
+
 function openStudyFor(videoId) {
   writeLocalStorage(LAST_VIDEO_KEY, videoId);
   navigate("/study");
@@ -538,6 +543,9 @@ export function LibraryPage({ onSuccess, onSummarizeSelection }) {
                           </button>
                           <button className="btn secondary" type="button" onClick={() => openStudyFor(videoId)}>
                             Study
+                          </button>
+                          <button className="btn secondary" type="button" onClick={() => openKeyAreasFor(videoId)}>
+                            Key areas
                           </button>
                           <button
                             className="btn secondary danger"

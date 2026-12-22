@@ -20,6 +20,11 @@ WINDOW_POLICY = "anchor_plus_matched_gold_v1"
 LEGACY_FAITHFULNESS_PROMPT_VERSION = "lenient_v1"
 FAITHFULNESS_PROMPT_VERSION = "strict_claims_v2"
 
+BEST_MATCH_TASK = (
+    "Several predictions were matched to the same gold point. For each contested gold "
+    "point, pick the one candidate that best conveys its substantive claim. Return JSON "
+    '{"choices":[{"gold_id":"...","item_id":"..."}]} with one row per gold point.'
+)
 MATCH_TASK = (
     "Match each prediction to the single gold point whose substantive claim it conveys, "
     "or use null if no point is conveyed. Match meaning independently of timestamps, "
@@ -119,44 +124,63 @@ def _window(item, lines, matched_point=None):
     )
 
 
-def _reused_gold_ids(decoded):
+def _keep_best_matches(llm, decoded, payload):
+    """Reduce gold points matched more than once to their best prediction.
+
+    Long prediction lists tempt some judges to reuse a gold point however often
+    they are told not to, so ask only about the contested points.
+    """
     rows = decoded.get("decisions") if isinstance(decoded, dict) else None
-    seen, reused = set(), set()
-    for row in rows if isinstance(rows, list) else []:
-        value = row.get("decision") if isinstance(row, dict) else None
-        if isinstance(value, str):
-            (reused if value in seen else seen).add(value)
-    return sorted(reused)
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return
+    predictions = {row["item_id"]: row for row in payload["predictions"]}
+    contested = []
+    for point in payload["gold"]:
+        candidates = [
+            predictions[row["item_id"]]
+            for row in rows
+            if row.get("decision") == point["id"] and row.get("item_id") in predictions
+        ]
+        if len(candidates) > 1:
+            contested.append({"gold": point, "candidates": candidates})
+    if not contested:
+        return
+    message = json.dumps({"contested": contested}, ensure_ascii=False)
+    for _ in range(MAX_JUDGE_ATTEMPTS):
+        response = llm(system_prompt=DATA_RULE + BEST_MATCH_TASK, user_message=message)
+        try:
+            choices = {
+                row["gold_id"]: row["item_id"]
+                for row in decode_judge_reply(response["text"])["choices"]
+            }
+        except (KeyError, TypeError, ValueError):
+            continue
+        if all(
+            choices.get(entry["gold"]["id"])
+            in {row["item_id"] for row in entry["candidates"]}
+            for entry in contested
+        ):
+            for row in rows:
+                if choices.get(row.get("decision"), row.get("item_id")) != row.get("item_id"):
+                    row["decision"] = None
+            return
 
 
 def _judge_batch(llm, kind, task, payload, item_ids, gold_ids):
     message = json.dumps(payload, ensure_ascii=False)
-    for attempt in range(MAX_JUDGE_ATTEMPTS):
-        response = llm(system_prompt=DATA_RULE + task, user_message=message)
-        try:
-            decoded = decode_judge_reply(response["text"])
-        except ValueError as exc:
-            raise ContractError(f"Judge {kind} did not return valid JSON") from exc
-        try:
-            decisions = _decisions(
-                decoded.get("decisions") if isinstance(decoded, dict) else None,
-                item_ids,
-                gold_ids,
-                kind,
-            )
-            break
-        except ContractError:
-            reused = _reused_gold_ids(decoded) if kind == "match" else []
-            # Long prediction lists can tempt the judge to reuse a gold point; ask once more.
-            if not reused or attempt + 1 == MAX_JUDGE_ATTEMPTS:
-                raise
-            message = (
-                json.dumps(payload, ensure_ascii=False)
-                + "\nYour previous reply matched more than one prediction to gold IDs "
-                + ", ".join(reused)
-                + ". Match each gold ID to at most one prediction, the one that best "
-                "conveys it, and use null for every other prediction."
-            )
+    response = llm(system_prompt=DATA_RULE + task, user_message=message)
+    try:
+        decoded = decode_judge_reply(response["text"])
+    except ValueError as exc:
+        raise ContractError(f"Judge {kind} did not return valid JSON") from exc
+    if kind == "match":
+        _keep_best_matches(llm, decoded, payload)
+    decisions = _decisions(
+        decoded.get("decisions") if isinstance(decoded, dict) else None,
+        item_ids,
+        gold_ids,
+        kind,
+    )
     provenance = {
         key: response.get(key) for key in ("provider", "model", "cli_version")
     }

@@ -323,3 +323,39 @@ def test_in_process_ask_provider_telemetry(provider, reported, expected):
         "input_tokens": 0, "output_tokens": 0, "cached_input_tokens": 0,
         "usage_source": "none", "translation_calls": 0, "translation_cache_hits": 0,
     }
+
+
+def test_search_answer_path_uses_every_routed_passage(monkeypatch):
+    from tests.test_evidence_workspace import FakeService
+
+    service = FakeService()
+    rows = [{"video_id": "vid", "chunk_index": 1}, {"video_id": "vid", "chunk_index": 0}]
+    monkeypatch.setattr(answer_runner, "retrieve_case", lambda *_a, **_k: {
+        "results": rows, "retrieval_mode": "hybrid", "details": {"duration_ms": 0.1},
+    })
+
+    def ask():
+        return answer_runner._in_process_ask(
+            service, None, {}, "Who?", "en", provider="codex_cli", model="gpt-6-luna",
+            top_k=20, answer_path="search",
+        )
+
+    answer = ask()
+    question, sources, options = service.calls[-1]
+    assert question == "Who?" and [row["text"] for row in sources] == ["Second", "First"]
+    assert options["strict_evidence"] is True and options["max_output_tokens"] == 800
+    assert answer["timings"]["retrieve_ms"] == 0.1 and answer["result_count"] == 2
+
+    rows.clear()
+    ask()
+    assert service.calls[-1][1] == []
+
+
+def test_search_answer_path_requires_the_in_process_library(tmp_path):
+    from argparse import Namespace
+
+    args = Namespace(predictions=None, repeats=1, library=None, translations=[], chunk_merge=None,
+                     answer_path="search", video_routing="multi_vector",
+                     **dict.fromkeys(answer_runner.EVIDENCE_OPTIONS))
+    with pytest.raises(ContractError, match="--answer-path search requires"):
+        answer_runner._run(args, {}, {}, "", "dev")

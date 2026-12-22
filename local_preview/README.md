@@ -36,6 +36,7 @@ YT_RAG_FORCE_HASH_EMBEDDINGS=1 python local_preview/local_api.py
 - Evaluation: review explicitly imported saved CLI/API reports, ranking and answer metrics, citations, token usage, and supplied costs. Query sets, labels, retrieval runs, and Codex-drafted datasets remain in the linked Query sets workbench.
 - Settings: browser defaults, provider configuration status (no keys), and links to Catalog, Chunking, Data quality (evidence curation reports), Search feedback (`relevant` / `not_relevant` labels from Search), and Local video OCR for files you own or have permission to process.
 - Study (secondary): flashcards, topic maps, Explain Topic notes, summaries, run history, and quality checks.
+- Key areas: a long episode's key areas run as a background job that saves its progress (windows, then merge). A repeat request for the same source, language, provider and model joins the running job instead of starting another.
 - UI language switch for English and Japanese.
 
 ## Runtime Data
@@ -129,7 +130,8 @@ YouTube audio is never downloaded.
 Direct API clients can request this routing with the fields above. The response
 includes selected video IDs, fallbacks, and latency under `retrieval_details.video_routing`.
 In the browser, Find runs `/v1/search` and answers from selected passages
-through `/v1/evidence/answer`.
+through `/v1/evidence/answer`. The Search page shows fast results first, then
+the routed cross-language results.
 
 ## Agentic Search
 

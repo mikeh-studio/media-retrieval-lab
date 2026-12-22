@@ -137,7 +137,7 @@ Set `SOURCE_A` and `SOURCE_B` to the IDs you want to use.
 .venv/bin/python -m evals.summary.answer_runner draft \
   --sources "$SOURCE_A" "$SOURCE_B" \
   --types single_source=2 comparison=1 unanswerable=1 false_premise=1 \
-  --language en --drafter codex_cli --model gpt-6.2-sol \
+  --language en --drafter codex_cli --model gpt-6-luna \
   --workspace evals/reports/ask-labels
 ```
 
@@ -170,13 +170,14 @@ Legacy rows with no type appear as `untyped`.
 
 Run Ask against the full library served on local preview. The answer runner
 uses the loopback Ask endpoint and passes each question without gold evidence
-or source hints. Use a fresh output directory for each configuration.
+or source hints. Use a fresh output directory for each configuration. Codex CLI
+text runs use medium reasoning effort.
 
 ```bash
 .venv/bin/python -m evals.summary.answer_runner run \
   --manifest evals/reports/ask.frozen.json --split dev --repeats 3 \
-  --ask-provider codex_cli --ask-model gpt-6.2-sol \
-  --judge claude_cli --model sonnet --out evals/reports/ask-baseline
+  --ask-provider codex_cli --ask-model gpt-6-luna \
+  --judge codex_cli --model gpt-6-luna --out evals/reports/ask-baseline
 ```
 
 Pass `--library data` to run Ask in-process against a temporary copy of the
@@ -184,6 +185,10 @@ library. This mode requires explicit `--ask-provider`, `--ask-model` and
 `--top-k`. It accepts the same evidence-selection flags and cached
 `--translations` as `predict`. Every repeat and the aggregate record the
 effective Ask configuration, and `compare` lists the settings that differ.
+
+Add `--answer-path search` to an in-process run to answer the way the Search page
+does when every routed result stays selected: the selected-passage prompt, its
+output limit and no retrieval-score gate. The default, `ask`, is the Ask endpoint.
 
 The draft command and live Ask runs use the specified providers. For offline
 scoring, pass `--predictions RUN1.jsonl RUN2.jsonl RUN3.jsonl` and omit
