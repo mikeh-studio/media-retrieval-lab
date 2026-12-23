@@ -300,7 +300,9 @@ with reason `backlog`. Releases dated at or after subscription creation are elig
 for auto-ingest, as are newly seen releases on later polls. Each subscription
 can attempt five auto-ingests per poll, including any podcast jobs still in flight.
 The poll result reports `ingesting_count`. Pending items carry over
-to later polls, including when the feed returns HTTP 304. A YouTube throttle
+to later polls, including when the feed returns HTTP 304. Failed items are tried
+again once a day for seven days after discovery, after any pending items. This
+covers videos whose captions arrive late. A YouTube throttle
 pauses automatic YouTube ingestion across subscriptions until the reported
 `retry_at` time. Server polls queue podcast transcription in the background.
 Standalone CLI polls wait for their audio jobs to finish.

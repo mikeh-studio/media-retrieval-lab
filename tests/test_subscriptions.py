@@ -292,6 +292,35 @@ def test_feed_failure_keeps_validators_and_poll_all_continues(tmp_path):
     assert len(store.list_releases()) == 2
 
 
+def test_failed_release_is_retried_daily_for_a_week_after_new_ones(tmp_path):
+    body = _rss(("late", "Fold a Boat", 900))
+    fetch = Mock(side_effect=lambda *_args, **_kwargs: _fetched(body))
+    failed = {"status": "failed", "reason": "ingest_failed"}
+    ingest = Mock(return_value=failed)
+    clock = Clock("2026-11-17T00:00:00+00:00")
+    store = SubscriptionStore(tmp_path, fetch=fetch, ingest_podcast=ingest, clock=clock)
+    subscription_id = store.create({"url": PODCAST, "auto_ingest": True})["id"]
+
+    assert store.poll(subscription_id)["attempted_count"] == 1
+    clock.advance(3600)
+    assert store.poll(subscription_id)["attempted_count"] == 0
+    clock.advance(23 * 3600)
+    assert store.poll(subscription_id, dry_run=True)["attempted_count"] == 0
+    body = _rss(("late", "Fold a Boat", 900), ("new", "Fold a Duck", 900))
+    ingest.side_effect = _success
+    assert store.poll(subscription_id)["attempted_count"] == 2
+    assert [call.args[1]["external_id"] for call in ingest.call_args_list] == ["late", "new", "late"]
+    assert {row["status"] for row in store.list_releases()} == {"ingested"}
+
+    body = _rss(("never", "Fold a Crane", 900))
+    ingest.side_effect = None
+    attempts = 0
+    for _ in range(12):
+        attempts += store.poll(subscription_id)["attempted_count"]
+        clock.advance(24 * 3600)
+    assert attempts == 8  # The first try and seven daily retries.
+
+
 def test_overlapping_polls_serialize_discovery_and_ingestion(tmp_path):
     entered, release, started = threading.Event(), threading.Event(), threading.Event()
     clock = Clock(PUBLISHED)
