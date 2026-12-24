@@ -235,7 +235,11 @@ what the excerpts say instead. Missing evidence never counts as a contradiction,
 and neither does an excerpt about a different season, episode or segment.
 The model also lists the parts it answered. If that list is empty, the code sets
 `insufficient_evidence`, so related facts alone never show as an answer.
-Every sentence that states a fact carries its own citation markers.
+
+Models often put one marker after several sentences ("A. B. [1]"). The code
+copies it to the uncited sentences right before it on the same line, so each
+sentence shows its source. It skips sentences that only say something is missing
+and never adds a marker after the last cited sentence.
 
 The sufficiency thresholds are hand-tuned and not yet measured by answer-level
 evaluation.

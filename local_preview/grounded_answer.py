@@ -12,6 +12,27 @@ from multilingual.source_model import canonical_url, normalize_source, timestamp
 ANSWER_STATUSES = {"answered", "insufficient_evidence", "error"}
 ANSWER_CONFIDENCE_LEVELS = {"high", "medium", "low"}
 INLINE_CITATION_RE = re.compile(r"\[(\d+)\]")
+# Working fields of the answer schema. A model sometimes ends its answer text with one.
+STRAY_FIELD_RE = re.compile(
+    r"(?:(?:^|(?<=[\s.!?。！？\])]))[\"'`]?(?:question_says|excerpts_say|parts_answered)[\"'`]?[:：]?\s*)+$"
+)
+# Sentence ends: Japanese stops, or English stops before a new sentence.
+SENTENCE_END_RE = re.compile(
+    r"[。！？](?![」』）！？])|[.!?][\"'”’)]*(?=\s+(?:\[\d+\]|[\"'“‘(]?[A-Z0-9\u3040-\u30ff\u4e00-\u9fff「『]))"
+    r"|[.!?][\"'”’)]*(?=\s*$)"
+)
+ABBREVIATION_RE = re.compile(
+    r"(?:\b(?:mr|mrs|ms|dr|st|jr|sr|vs|no|etc|e\.g|i\.e)|\b[A-Z])\.$", re.IGNORECASE
+)
+# Sentences that only say something is missing. No excerpt supports an absence.
+MISSING_EVIDENCE_RE = re.compile(
+    r"\b(?:excerpts?|evidence|passages?|transcripts?)\b.*(?:\bnot\b|n't\b|\bno\b|\bnever\b)"
+    r"|(?:\bnot|n't)\s+(?:stated|mentioned|covered|specified|explained|given|provided|addressed|described|discussed)\b"
+    r"|(?:抜粋|引用箇所|書き起こし).*(?:ません|ない)|(?:記載|言及|情報)[はが]?(?:され)?(?:ありません|ていません|ない)",
+    re.IGNORECASE,
+)
+QUOTE_PAIRS = ("「」", "『』", "（）", "“”", "()")
+MARKER_GROUP_RE = re.compile(r"\s*\[\d+\](?:\s*\[\d+\])*")
 SNIPPET_MAX_CHARS = 240
 CONFIDENCE_ORDER = {"low": 0, "medium": 1, "high": 2}
 
@@ -663,6 +684,48 @@ def _evidence_decision(
     }
 
 
+def _cite_every_sentence(answer: str) -> str:
+    """Copy markers back to the uncited sentences right before a cited one.
+
+    Models often write "A. B. [1]" and mean [1] for both, but a reader cannot
+    tell that A has a source. Markers never cross a line break or a sentence
+    that only says something is missing.
+    """
+    return "\n".join(_cite_line(line) for line in answer.split("\n"))
+
+
+def _inside_quote(text: str) -> bool:
+    return text.count('"') % 2 == 1 or any(
+        text.count(opening) > text.count(closing) for opening, closing in QUOTE_PAIRS
+    )
+
+
+def _cite_line(line: str) -> str:
+    sentences = []
+    start = 0
+    for match in SENTENCE_END_RE.finditer(line):
+        text = line[start:match.end()]
+        if match.start() < start or ABBREVIATION_RE.search(text) or _inside_quote(text):
+            continue
+        end = match.end()
+        trailing = MARKER_GROUP_RE.match(line, end)
+        stop = trailing.end() if trailing else end
+        sentences.append((end, line[start:stop]))
+        start = stop
+    if line[start:].strip():
+        sentences.append((len(line), line[start:]))
+    cited = []
+    for end, text in reversed(sentences):
+        if markers := INLINE_CITATION_RE.findall(text):
+            cited = list(dict.fromkeys(markers))
+        elif MISSING_EVIDENCE_RE.search(text):
+            cited = []
+        elif cited:
+            space = "" if line[end - 1] in "。！？" else " "
+            line = line[:end] + space + "".join(f"[{marker}]" for marker in cited) + line[end:]
+    return line
+
+
 def normalize_grounded_answer_payload(
     *,
     raw_payload: dict,
@@ -681,7 +744,7 @@ def normalize_grounded_answer_payload(
     if confidence not in ANSWER_CONFIDENCE_LEVELS:
         confidence = "low"
 
-    answer = str(raw_payload.get("answer") or "").strip()
+    answer = STRAY_FIELD_RE.sub("", str(raw_payload.get("answer") or "").strip()).strip()
     warnings = [
         str(item).strip()
         for item in (raw_payload.get("warnings") or [])
@@ -745,6 +808,7 @@ def normalize_grounded_answer_payload(
         if missing_inline:
             suffix = " ".join(f"[{citation_id}]" for citation_id in missing_inline)
             answer = f"{answer} {suffix}".strip()
+        answer = _cite_every_sentence(answer)
     else:
         if not answer:
             answer = default_insufficient_answer(answer_language)
