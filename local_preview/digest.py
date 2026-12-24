@@ -79,7 +79,9 @@ class DigestService:
         for source_id in selected:
             record = records[source_id]
             key_areas = generate_key_areas(source_id)
-            claims = extract_claims(source_id, key_areas, DEFAULT_MAX_CLAIMS)
+            claims = extract_claims(
+                source_id, key_areas, DEFAULT_MAX_CLAIMS, llm=llm
+            )
             scope = prior_scope(records, source_id)
             checked = check_claims(
                 claims,

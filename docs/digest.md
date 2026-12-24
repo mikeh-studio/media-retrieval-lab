@@ -21,8 +21,11 @@ reports this effective date in `published_at`. A source with no usable date
 is excluded from windows and prior scopes. An explicit selection of such a
 source returns an input error. Equal dates are excluded from the prior scope.
 
-Each release uses up to 12 distinct, line-cited points from key areas. Points
-with no importance rating use 1 on the 1–3 scale. A hybrid query retrieves five
+Each release uses up to 12 distinct, line-cited points from key areas. When
+key areas carry no importance ratings, one model call per release picks the
+points worth telling and rates them 1–3. It prefers reasoning, stories and
+disputed opinions over box scores, and leaves out ads and small talk. Points
+without a rating otherwise use 1. A hybrid query retrieves five
 results per claim and per translated variant. Translations target languages
 of earlier sources and search within the corresponding earlier sources.
 The classifier receives all claims and their passages in one call per release
