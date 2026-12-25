@@ -475,13 +475,23 @@
                   ]
                 },
                 "published_at": "string",
+                "sections": {
+                  "[]": [
+                    {
+                      "start": "number",
+                      "summary": "string",
+                      "title": "string"
+                    }
+                  ]
+                },
                 "show": [
                   "null",
                   "string"
                 ],
                 "source_fingerprint": "string",
                 "source_id": "string",
-                "title": "string"
+                "title": "string",
+                "tldr": "string"
               }
             ]
           },
@@ -2722,6 +2732,49 @@
       "status": 404
     }
   },
+  "GET /v1/release-summaries": {
+    "bad_host": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "valid": {
+      "keys": {
+        "ok": "boolean",
+        "summaries": {
+          "[]": [
+            {
+              "attempts": "number",
+              "created_at": "string",
+              "digest_id": "null",
+              "error": [
+                "null",
+                "string"
+              ],
+              "language": "string",
+              "model": [
+                "null",
+                "string"
+              ],
+              "provider": "null",
+              "published_at": "string",
+              "show": [
+                "null",
+                "string"
+              ],
+              "source_id": "string",
+              "status": "string",
+              "title": "string",
+              "tldr": "null",
+              "updated_at": "string"
+            }
+          ]
+        }
+      },
+      "status": 200
+    }
+  },
   "GET /v1/releases": {
     "bad_host": {
       "keys": {
@@ -2834,6 +2887,7 @@
           "[]": [
             {
               "auto_ingest": "boolean",
+              "auto_summarize": "boolean",
               "created_at": "string",
               "domain_tag": [
                 "null",
@@ -2855,6 +2909,10 @@
                 "string"
               ],
               "min_duration_s": "number",
+              "summarize_since": "null",
+              "summary_language": "string",
+              "summary_model": "null",
+              "summary_provider": "null",
               "title_exclude": [
                 "null",
                 "string"
@@ -6442,13 +6500,23 @@
                   ]
                 },
                 "published_at": "string",
+                "sections": {
+                  "[]": [
+                    {
+                      "start": "number",
+                      "summary": "string",
+                      "title": "string"
+                    }
+                  ]
+                },
                 "show": [
                   "null",
                   "string"
                 ],
                 "source_fingerprint": "string",
                 "source_id": "string",
-                "title": "string"
+                "title": "string",
+                "tldr": "string"
               }
             ]
           },
@@ -9153,6 +9221,111 @@
       "status": 200
     }
   },
+  "POST /v1/release-summaries": {
+    "bad_host": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "bad_origin": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "cross_site": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "invalid_body": {
+      "keys": {
+        "error": {
+          "code": "string",
+          "message": "string"
+        },
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "keys": {
+        "error": {
+          "code": "string",
+          "message": "string"
+        },
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_origin": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "text_plain": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 415
+    },
+    "unknown_id": {
+      "keys": {
+        "error": {
+          "code": "string",
+          "message": "string"
+        },
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "valid": {
+      "keys": {
+        "ok": "boolean",
+        "summary": {
+          "attempts": "number",
+          "created_at": "string",
+          "digest_id": "null",
+          "error": [
+            "null",
+            "string"
+          ],
+          "language": "string",
+          "model": [
+            "null",
+            "string"
+          ],
+          "provider": "null",
+          "published_at": "string",
+          "show": [
+            "null",
+            "string"
+          ],
+          "source_id": "string",
+          "status": "string",
+          "title": "string",
+          "tldr": "null",
+          "updated_at": "string"
+        }
+      },
+      "status": 202
+    }
+  },
   "POST /v1/search": {
     "bad_host": {
       "keys": {
@@ -10388,6 +10561,7 @@
         "ok": "boolean",
         "subscription": {
           "auto_ingest": "boolean",
+          "auto_summarize": "boolean",
           "created_at": "string",
           "domain_tag": [
             "null",
@@ -10409,6 +10583,10 @@
             "string"
           ],
           "min_duration_s": "number",
+          "summarize_since": "null",
+          "summary_language": "string",
+          "summary_model": "null",
+          "summary_provider": "null",
           "title_exclude": [
             "null",
             "string"

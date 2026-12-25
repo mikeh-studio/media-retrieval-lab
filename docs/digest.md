@@ -5,6 +5,32 @@ build a digest for a range of calendar dates in your local time zone. The
 digest window selects indexed sources, including sources added outside feed
 subscriptions. Open a citation's timestamp to play the source in the app.
 
+## New-episode summaries
+
+Choose **Summarize new episodes** on a subscription. While the app is running,
+each episode it indexes from then on is summarized without a further click and
+appears under **New episodes**: the gist, an outline that plays each section,
+and the highlights compared with earlier sources. The provider, model and
+language are copied from Settings when you turn the option on, so turn it off
+and on again after changing them. Each summary makes the same model calls as a
+digest of one release.
+
+Episodes indexed before the option was turned on are left alone. Choose
+**Summarize** beside one in the release list to request it. A failed summary
+shows its error and is retried once a day, for three attempts in all. Closing
+the app mid-summary requeues it for the next start.
+
+- `GET /v1/release-summaries` returns `summaries`, newest release first, with
+  `status` (`queued`, `running`, `ready` or `failed`), `tldr`, `digest_id` and
+  `error`.
+- `POST /v1/release-summaries` accepts `source_id` and optional `language`,
+  `provider` and `model`. It returns `202` with `summary`. An active or finished
+  summary is returned unchanged, and a failed one is queued again.
+- State is saved in `data/runtime/release_summaries.json`. Each finished summary
+  is an ordinary saved digest.
+
+## Build a digest
+
 Build a digest from indexed sources with `POST /v1/digest/whats-new`. Send
 `{"source_ids":["source_id"],"language":"en"}` or
 `{"window":{"start":"2026-03-01T00:00:00Z","end":"2026-03-08T00:00:00Z"}}`.

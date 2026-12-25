@@ -386,6 +386,8 @@ def examples(seed=_blocked):
     post("subscriptions/poll-all", {"dry_run": True}, setup=subscription)
     get("releases", invalid_query="since=bad", setup=lambda: seed("subscriptions/<id>/poll", "persist"))
     add("DELETE", "subscriptions/<id>", resource=subscription)
+    post("release-summaries", {"source_id": VIDEO}, unknown={"source_id": MISSING})
+    get("release-summaries", setup=lambda: seed("release-summaries"))
 
     def jobs(*sources):
         def setup():

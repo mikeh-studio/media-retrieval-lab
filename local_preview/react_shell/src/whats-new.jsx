@@ -6,6 +6,7 @@ import {
   safeExternalUrl,
   YOUTUBE_ID_PATTERN,
 } from "./lab.jsx";
+import { PROVIDER_LABELS, usablePreferences } from "./settings.jsx";
 import { PlayerPanel } from "./studio-controls.jsx";
 
 const RELEASE_REASONS = {
@@ -29,11 +30,21 @@ const HIGHLIGHT_GROUPS = [
   ["extends", "Extends"],
 ];
 
-function useRows(path, field, subscriptions) {
+const SUMMARIES_SHOWN = 5;
+const isActive = (summary) => summary.status === "queued" || summary.status === "running";
+
+async function summaryOptions(sourceLanguage) {
+  const { provider, model, language } = await usablePreferences();
+  return { provider, model: model || null, language: language === "match" ? sourceLanguage : language };
+}
+
+// refreshDelay(rows) returns the milliseconds until the next refresh, or null for none.
+function useRows(path, field, refreshDelay) {
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [revision, setRevision] = useState(0);
+  const delay = refreshDelay?.(rows) ?? null;
 
   useEffect(() => {
     let cancelled = false;
@@ -50,18 +61,17 @@ function useRows(path, field, subscriptions) {
   }, [path, field, revision]);
 
   useEffect(() => {
-    if (!subscriptions || loading || error || !rows.some((row) =>
-      row.status === "ingesting" && subscriptions.some((sub) => sub.id === row.subscription_id)
-    )) return;
-    const timer = setTimeout(() => setRevision((value) => value + 1), 3000);
+    if (loading || error || !delay) return;
+    const timer = setTimeout(() => setRevision((value) => value + 1), delay);
     return () => clearTimeout(timer);
-  }, [subscriptions, rows, loading, error]);
+  }, [delay, rows, loading, error]);
 
   return { rows, loading, error, refresh: () => setRevision((value) => value + 1) };
 }
 
 function SubscriptionForm({ busy, onAdd }) {
   const [kind, setKind] = useState("youtube");
+  const [autoIngest, setAutoIngest] = useState(false);
   const youtube = kind === "youtube";
 
   function submit(event) {
@@ -79,8 +89,10 @@ function SubscriptionForm({ busy, onAdd }) {
       title_exclude: data.get("title_exclude") || null,
       min_duration_s: Number(data.get("min_duration_s")),
       auto_ingest: data.has("auto_ingest"),
-    }).then((added) => {
-      if (added) form.reset();
+    }, data.has("auto_summarize")).then((added) => {
+      if (!added) return;
+      form.reset();
+      setAutoIngest(false);
     });
   }
 
@@ -112,8 +124,13 @@ function SubscriptionForm({ busy, onAdd }) {
         <label>Exclude title (regex)<input name="title_exclude" /></label>
         <label>Minimum duration (seconds)<input name="min_duration_s" type="number" min="0" defaultValue="600" required /></label>
         <label className="whats-new-checkbox">
-          <input name="auto_ingest" type="checkbox" />
+          <input name="auto_ingest" type="checkbox" checked={autoIngest}
+            onChange={(event) => setAutoIngest(event.target.checked)} />
           Automatically index eligible releases
+        </label>
+        <label className="whats-new-checkbox">
+          <input name="auto_summarize" type="checkbox" disabled={!autoIngest} />
+          Summarize them with my provider from Settings
         </label>
         <button className="btn" type="submit">Add subscription</button>
       </fieldset>
@@ -126,14 +143,21 @@ function Subscriptions({ subscriptions, refreshReleases }) {
   const [error, setError] = useState(null);
   const [notice, setNotice] = useState("");
 
-  async function add(body) {
-    setBusy({ adding: true });
+  async function save(body, summarize, busyState, message) {
+    setBusy(busyState);
     setError(null);
     setNotice("");
     try {
-      await apiRequest("/v1/subscriptions", { method: "POST", body });
+      const options = summarize ? await summaryOptions(body.language) : null;
+      await apiRequest("/v1/subscriptions", {
+        method: "POST",
+        body: options ? {
+          ...body, auto_summarize: true, summary_language: options.language,
+          summary_provider: options.provider, summary_model: options.model,
+        } : body,
+      });
       subscriptions.refresh();
-      setNotice("Subscription added.");
+      setNotice(message);
       return true;
     } catch (failure) {
       setError(failure);
@@ -141,6 +165,18 @@ function Subscriptions({ subscriptions, refreshReleases }) {
     } finally {
       setBusy(null);
     }
+  }
+
+  const add = (body, summarize) => save(body, summarize, { adding: true }, "Subscription added.");
+
+  function toggleSummaries(row) {
+    if (row.auto_summarize) {
+      return save({ id: row.id, auto_summarize: false }, false, { saving: true }, "Automatic summaries are off.");
+    }
+    return save(
+      { id: row.id, language: row.language, auto_ingest: true }, true, { saving: true },
+      "New episodes will be indexed and summarized while the app is running.",
+    );
   }
 
   async function poll(id) {
@@ -167,7 +203,7 @@ function Subscriptions({ subscriptions, refreshReleases }) {
       <h2 className="section-title" id="whats-new-subscriptions">Subscriptions</h2>
       <SubscriptionForm busy={Boolean(busy)} onAdd={add} />
       <FriendlyError error={error} />
-      <p className="lab-hint" role="status">{busy?.adding ? "Adding subscription…" : busy?.polling ? "Checking for releases…" : notice}</p>
+      <p className="lab-hint" role="status">{busy?.adding ? "Adding subscription…" : busy?.polling ? "Checking for releases…" : busy?.saving ? "Saving…" : notice}</p>
       <FriendlyError error={subscriptions.error} title="Could not load subscriptions." onRetry={subscriptions.refresh} />
       {subscriptions.loading && !subscriptions.rows.length ? <p role="status">Loading subscriptions…</p> : null}
       {!subscriptions.loading && !subscriptions.error && !subscriptions.rows.length ? <p>No subscriptions yet.</p> : null}
@@ -181,7 +217,8 @@ function Subscriptions({ subscriptions, refreshReleases }) {
                   <strong>{identifier}</strong>
                   <p className="lab-muted">
                     {[row.kind === "youtube" ? "YouTube" : "Podcast RSS", row.language === "ja" ? "Japanese" : "English",
-                      row.domain_tag, row.auto_ingest ? "Auto-index on" : "Auto-index off"].filter(Boolean).join(" · ")}
+                      row.domain_tag, row.auto_ingest ? "Auto-index on" : "Auto-index off",
+                      row.auto_summarize && `Summaries on (${PROVIDER_LABELS[row.summary_provider || "chatgpt"]})`].filter(Boolean).join(" · ")}
                   </p>
                   <p className="lab-muted">
                     {[
@@ -191,9 +228,14 @@ function Subscriptions({ subscriptions, refreshReleases }) {
                     ].filter(Boolean).join(" · ")}
                   </p>
                 </div>
-                <button className="btn secondary" type="button" onClick={() => poll(row.id)} disabled={Boolean(busy)}>
-                  {busy?.polling === row.id ? "Checking…" : "Check now"}
-                </button>
+                <span className="whats-new-actions">
+                  <button className="btn secondary" type="button" onClick={() => toggleSummaries(row)} disabled={Boolean(busy)}>
+                    {row.auto_summarize ? "Stop summaries" : "Summarize new episodes"}
+                  </button>
+                  <button className="btn secondary" type="button" onClick={() => poll(row.id)} disabled={Boolean(busy)}>
+                    {busy?.polling === row.id ? "Checking…" : "Check now"}
+                  </button>
+                </span>
               </li>
             );
           })}
@@ -203,27 +245,54 @@ function Subscriptions({ subscriptions, refreshReleases }) {
   );
 }
 
-function Releases({ releases }) {
+function Releases({ releases, subscriptions, summaries }) {
+  const [requesting, setRequesting] = useState(null);
+  const [error, setError] = useState(null);
+
+  async function summarize(row) {
+    setRequesting(row.source_id);
+    setError(null);
+    try {
+      const subscription = subscriptions.rows.find((sub) => sub.id === row.subscription_id);
+      await requestSummary(row.source_id, subscription?.language || "en");
+      summaries.refresh();
+    } catch (failure) {
+      setError(failure);
+    } finally {
+      setRequesting(null);
+    }
+  }
+
   const rows = [...releases.rows].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
   return (
     <section className="panel" aria-labelledby="whats-new-releases">
       <h2 className="section-title" id="whats-new-releases">Releases</h2>
       <FriendlyError error={releases.error} title="Could not load releases." onRetry={releases.refresh} />
+      <FriendlyError error={error} title="Could not start the summary." />
       {releases.loading && !rows.length ? <p role="status">Loading releases…</p> : null}
       {!releases.loading && !releases.error && !rows.length ? <p>No releases yet. Check a subscription to find releases.</p> : null}
       {rows.length ? (
         <div className="lab-table-wrap" role="region" aria-label="Release history" tabIndex={0}>
           <table className="lab-table">
-            <thead><tr><th scope="col">Release</th><th scope="col">Status</th><th scope="col">Reason</th></tr></thead>
+            <thead><tr><th scope="col">Release</th><th scope="col">Status</th><th scope="col">Reason</th><th scope="col">Summary</th></tr></thead>
             <tbody>
               {rows.map((row) => {
                 const link = safeExternalUrl(row.link);
                 const title = row.title || row.external_id;
+                const summary = row.source_id && summaries.rows.find((item) => item.source_id === row.source_id);
                 return (
                   <tr key={JSON.stringify([row.subscription_id, row.external_id])}>
                     <td>{link ? <a href={link} target="_blank" rel="noreferrer">{title}</a> : title}</td>
                     <td className="whats-new-release-status">{row.status}</td>
                     <td>{RELEASE_REASONS[row.reason] || row.reason || "—"}</td>
+                    <td>
+                      {summary ? SUMMARY_STATUS[summary.status] : row.status === "ingested" && !summaries.error ? (
+                        <button className="btn secondary" type="button" aria-label={`Summarize ${title}`}
+                          disabled={Boolean(requesting) || summaries.loading} onClick={() => summarize(row)}>
+                          {requesting === row.source_id ? "Starting…" : "Summarize"}
+                        </button>
+                      ) : "—"}
+                    </td>
                   </tr>
                 );
               })}
@@ -367,6 +436,21 @@ function DigestReport({ digest }) {
           <p className="lab-muted">
             {[release.show, new Date(release.published_at).toLocaleDateString()].filter(Boolean).join(" · ")}
           </p>
+          {release.tldr ? <p className="whats-new-gist">{release.tldr}</p> : null}
+          {release.sections?.some((section) => section.title) ? (
+            <details className="whats-new-outline">
+              <summary>What the episode covers</summary>
+              <ol>
+                {release.sections.map((section) => (
+                  <li key={section.start}>
+                    <TimestampButton title={`${release.title}: ${section.title}`} start={section.start}
+                      onPlay={(button) => play({ id: release.source_id, title: release.title, start: section.start }, button)} />
+                    <div><strong>{section.title}</strong><p>{section.summary}</p></div>
+                  </li>
+                ))}
+              </ol>
+            </details>
+          ) : null}
           <h4>Highlights</h4>
           {!release.highlights.length ? <p>No highlights for this release.</p> : null}
           {HIGHLIGHT_GROUPS.map(([relation, label]) => {
@@ -386,6 +470,104 @@ function DigestReport({ digest }) {
         </article>
       ))}
     </div>
+  );
+}
+
+const SUMMARY_STATUS = { queued: "Waiting", running: "In progress", ready: "Ready", failed: "Failed" };
+
+async function requestSummary(sourceId, sourceLanguage) {
+  await apiRequest("/v1/release-summaries", {
+    method: "POST", body: { source_id: sourceId, ...await summaryOptions(sourceLanguage) },
+  });
+}
+
+function EpisodeSummary({ summary, initiallyOpen, onChange }) {
+  const [open, setOpen] = useState(initiallyOpen);
+  const [digest, setDigest] = useState(null);
+  const [error, setError] = useState(null);
+  const [retrying, setRetrying] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const ready = summary.status === "ready";
+
+  useEffect(() => {
+    if (!open || !ready) return;
+    let cancelled = false;
+    setError(null);
+    apiRequest(`/v1/digest/${encodeURIComponent(summary.digest_id)}`).then((payload) => {
+      if (!cancelled) setDigest(payload.digest);
+    }).catch((failure) => {
+      if (!cancelled) setError(failure);
+    });
+    return () => { cancelled = true; };
+  }, [open, ready, summary.digest_id, attempt]);
+
+  async function retry() {
+    setRetrying(true);
+    setError(null);
+    try {
+      await requestSummary(summary.source_id, summary.language);
+      onChange();
+    } catch (failure) {
+      setError(failure);
+    } finally {
+      setRetrying(false);
+    }
+  }
+
+  const showing = open && ready && digest;
+  return (
+    <li>
+      {showing ? <DigestReport digest={digest} /> : (
+        <article className="whats-new-release">
+          <h3>{summary.title}</h3>
+          <p className="lab-muted">
+            {[summary.show, summary.published_at && new Date(summary.published_at).toLocaleDateString()].filter(Boolean).join(" · ")}
+          </p>
+          {ready ? <p>{summary.tldr}</p> : null}
+          {isActive(summary) ? <p role="status">{summary.status === "running" ? "Writing the summary…" : "Waiting to be summarized."}</p> : null}
+          {summary.status === "failed" ? <p role="alert">Could not summarize this episode. {summary.error?.message}</p> : null}
+        </article>
+      )}
+      <FriendlyError error={error} title="Could not open the summary."
+        onRetry={ready ? () => setAttempt((value) => value + 1) : undefined} />
+      {ready ? (
+        <button className="btn secondary" type="button" aria-expanded={Boolean(showing)}
+          aria-label={`${showing ? "Close" : "Read"} summary of ${summary.title}`}
+          disabled={open && !digest && !error} onClick={() => setOpen(!open)}>
+          {showing ? "Close summary" : open && !error ? "Opening…" : "Read summary"}
+        </button>
+      ) : null}
+      {summary.status === "failed" ? (
+        <button className="btn secondary" type="button" aria-label={`Retry summary of ${summary.title}`}
+          disabled={retrying} onClick={retry}>{retrying ? "Starting…" : "Try again"}</button>
+      ) : null}
+    </li>
+  );
+}
+
+function EpisodeSummaries({ summaries }) {
+  const [showAll, setShowAll] = useState(false);
+  const { rows } = summaries;
+  const newest = rows.find((row) => row.status === "ready")?.source_id;
+  const shown = showAll ? rows : rows.slice(0, SUMMARIES_SHOWN);
+  return (
+    <section className="panel" aria-labelledby="whats-new-summaries">
+      <h2 className="section-title" id="whats-new-summaries">New episodes</h2>
+      <FriendlyError error={summaries.error} title="Could not load summaries." onRetry={summaries.refresh} />
+      {summaries.loading && !rows.length ? <p role="status">Loading summaries…</p> : null}
+      {!summaries.loading && !summaries.error && !rows.length ? (
+        <p>No summaries yet. Choose “Summarize new episodes” on a subscription, and each new episode will be ready to read here.</p>
+      ) : null}
+      {rows.length ? (
+        <ul className="whats-new-summaries">
+          {shown.map((row) => <EpisodeSummary key={`${row.source_id}:${row.status === "ready"}`} summary={row}
+            initiallyOpen={row.source_id === newest} onChange={summaries.refresh} />)}
+        </ul>
+      ) : null}
+      {rows.length > shown.length ? (
+        <button className="btn secondary" type="button" onClick={() => setShowAll(true)}>Show {rows.length - shown.length} older</button>
+      ) : null}
+    </section>
   );
 }
 
@@ -445,12 +627,16 @@ function Digest() {
 
 export function WhatsNewPage() {
   const subscriptions = useRows("/v1/subscriptions", "subscriptions");
-  const releases = useRows("/v1/releases", "releases", subscriptions.rows);
+  const releases = useRows("/v1/releases", "releases", (rows) => rows.some((row) =>
+    row.status === "ingesting" && subscriptions.rows.some((sub) => sub.id === row.subscription_id)) ? 3000 : null);
+  const summaries = useRows("/v1/release-summaries", "summaries", (rows) =>
+    rows.some(isActive) ? 3000 : subscriptions.rows.some((sub) => sub.auto_summarize) ? 15000 : null);
   return (
     <div className="whats-new-page">
       <h1>What's new</h1>
+      <EpisodeSummaries summaries={summaries} />
       <Subscriptions subscriptions={subscriptions} refreshReleases={releases.refresh} />
-      <Releases releases={releases} />
+      <Releases releases={releases} subscriptions={subscriptions} summaries={summaries} />
       <Digest />
     </div>
   );

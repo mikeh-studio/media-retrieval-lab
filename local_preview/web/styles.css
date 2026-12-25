@@ -3959,6 +3959,55 @@ a.btn {
   font-size: 0.9rem;
 }
 
+.whats-new-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+}
+
+.whats-new-summaries {
+  display: grid;
+  gap: 1rem;
+  list-style: none;
+  margin: 0.75rem 0 0;
+  padding: 0;
+}
+
+.whats-new-summaries > li > .btn {
+  margin-top: 0.55rem;
+}
+
+.whats-new-summaries .whats-new-results {
+  margin-top: 0;
+}
+
+.whats-new-gist {
+  font-size: 1.05rem;
+  line-height: 1.55;
+}
+
+.whats-new-outline {
+  margin: 0 0 0.95rem;
+}
+
+.whats-new-outline ol {
+  display: grid;
+  gap: 0.7rem;
+  list-style: none;
+  margin: 0.7rem 0 0;
+  padding: 0;
+}
+
+.whats-new-outline li {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.7rem;
+}
+
+.whats-new-outline .btn {
+  flex: none;
+}
+
 .whats-new-group ul {
   display: grid;
   gap: 0.7rem;

@@ -28,6 +28,7 @@ test.beforeEach(async ({ page }) => {
   }));
   await page.route("**/v1/subscriptions", (route) => route.fulfill({ json: { ok: true, subscriptions: [] } }));
   await page.route("**/v1/releases", (route) => route.fulfill({ json: { ok: true, releases: [] } }));
+  await page.route("**/v1/release-summaries", (route) => route.fulfill({ json: { ok: true, summaries: [] } }));
 });
 
 test("adds both subscription types and refreshes release statuses after Check now", async ({ page }) => {
@@ -225,4 +226,109 @@ test("shows feed and digest errors and allows an empty digest on retry", async (
   await build.click();
   await expect(digest.getByText("No indexed sources in this window.")).toBeVisible();
   await expect(digest.getByRole("alert")).toHaveCount(0);
+});
+
+const summaryRow = (fields: Record<string, unknown>) => ({
+  source_id: releaseId, title: releaseTitle, show: "Paper Radio", published_at: date, language: "en",
+  status: "ready", digest_id: "digest_new", tldr: "Two folds make a boat.", error: null, ...fields,
+});
+const release = {
+  source_id: releaseId, title: releaseTitle, show: "Paper Radio", published_at: date,
+  tldr: "Two folds make a boat.", covered_count: 1, disagreements: [],
+  sections: [{ title: "Folding the bow", summary: "The host folds the bow.", start: 92 }],
+  highlights: [{
+    claim_id: `${releaseId}:1:1`, text: "One fold holds the bow.", start: 92, end: 98,
+    evidence_lines: [9], relation: "new", prior: [], prior_passages: [], reason: "", score: 3,
+  }],
+};
+
+test("opens the newest summary, reads an older one and retries a failure", async ({ page }) => {
+  const failed = summaryRow({
+    source_id: "failed-boat", title: "Lost Boat", status: "failed", digest_id: null, tldr: null,
+    error: { code: "INVALID_INPUT", message: "OPENAI_API_KEY environment variable is not set." },
+  });
+  const older = summaryRow({ source_id: priorId, title: priorTitle, digest_id: "digest_old", tldr: "An older gist." });
+  let summaries = [failed, summaryRow({}), older];
+  const requests: unknown[] = [];
+  await page.route("**/v1/release-summaries", (route) => {
+    if (route.request().method() === "POST") {
+      requests.push(route.request().postDataJSON());
+      summaries = [{ ...failed, status: "queued", error: null }, ...summaries.slice(1)];
+      return route.fulfill({ status: 202, json: { ok: true, summary: summaries[0] } });
+    }
+    return route.fulfill({ json: { ok: true, summaries } });
+  });
+  await page.route("**/v1/digest/digest_new", (route) => route.fulfill({
+    json: { ok: true, digest: { digest_id: "digest_new", releases: [release] } },
+  }));
+  let opened = 0;
+  await page.route("**/v1/digest/digest_old", (route) => ++opened === 1
+    ? route.fulfill({ status: 404, json: { ok: false, error: { message: "Digest not found" } } })
+    : route.fulfill({ json: { ok: true, digest: { digest_id: "digest_old", releases: [{ ...release, title: priorTitle }] } } }));
+
+  await page.goto("/index.html#/whats-new");
+  const episodes = page.getByRole("region", { name: "New episodes" });
+  const newest = episodes.getByRole("article").filter({ hasText: releaseTitle });
+  await expect(newest).toContainText("One fold holds the bow.");
+  await expect(newest).toContainText("Two folds make a boat.");
+  await newest.getByText("What the episode covers").click();
+  await expect(newest.getByRole("button", { name: `Play ${releaseTitle}: Folding the bow at 1:32` })).toBeVisible();
+  await episodes.getByRole("button", { name: `Close summary of ${releaseTitle}` }).click();
+  await expect(newest).not.toContainText("One fold holds the bow.");
+
+  await expect(episodes).toContainText("An older gist.");
+  await episodes.getByRole("button", { name: `Read summary of ${priorTitle}` }).click();
+  await expect(episodes.getByRole("alert").filter({ hasText: "Digest not found" })).toBeVisible();
+  await episodes.getByRole("alert").getByRole("button").first().click();
+  await expect(episodes.getByRole("button", { name: `Close summary of ${priorTitle}` })).toBeVisible();
+
+  await expect(episodes).toContainText("OPENAI_API_KEY environment variable is not set.");
+  await episodes.getByRole("button", { name: "Retry summary of Lost Boat" }).click();
+  await expect(episodes.getByText("Waiting to be summarized.")).toBeVisible();
+  expect(requests).toEqual([{ source_id: "failed-boat", provider: "chatgpt", model: null, language: "en" }]);
+});
+
+test("turns summaries on with the provider from Settings and requests one episode", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("youtube-rag-workspace-preferences-v1",
+    JSON.stringify({ provider: "codex_cli" })));
+  const subscription = { id: "feed-0", kind: "podcast", url: feedUrl, language: "ja", auto_ingest: false, auto_summarize: false };
+  const saved: unknown[] = [];
+  await page.route("**/v1/subscriptions", (route) => {
+    if (route.request().method() !== "POST") return route.fulfill({ json: { ok: true, subscriptions: [subscription] } });
+    saved.push(route.request().postDataJSON());
+    Object.assign(subscription, route.request().postDataJSON());
+    return route.fulfill({ json: { ok: true, subscription } });
+  });
+  await page.route("**/v1/releases", (route) => route.fulfill({ json: { ok: true, releases: [{
+    subscription_id: "feed-0", external_id: "boat", title: releaseTitle, link: null, status: "ingested",
+    reason: null, source_id: releaseId, published_at: date, updated_at: date,
+  }] } }));
+  let summaries: unknown[] = [];
+  await page.route("**/v1/release-summaries", (route) => {
+    if (route.request().method() === "POST") {
+      expect(route.request().postDataJSON()).toEqual({
+        source_id: releaseId, provider: "codex_cli", model: null, language: "ja",
+      });
+      summaries = [summaryRow({ status: "running", digest_id: null, tldr: null })];
+      return route.fulfill({ status: 202, json: { ok: true, summary: summaries[0] } });
+    }
+    return route.fulfill({ json: { ok: true, summaries } });
+  });
+
+  await page.goto("/index.html#/whats-new");
+  const feeds = page.getByRole("region", { name: "Subscriptions" });
+  await expect(feeds.getByLabel("Summarize them with my provider from Settings")).toBeDisabled();
+  await feeds.getByRole("button", { name: "Summarize new episodes" }).click();
+  await expect(feeds.getByRole("listitem")).toContainText("Auto-index on · Summaries on (Codex CLI)");
+  await feeds.getByRole("button", { name: "Stop summaries" }).click();
+  await expect(feeds.getByRole("listitem")).not.toContainText("Summaries on");
+  expect(saved).toEqual([
+    { id: "feed-0", language: "ja", auto_ingest: true, auto_summarize: true,
+      summary_language: "ja", summary_provider: "codex_cli", summary_model: null },
+    { id: "feed-0", auto_summarize: false },
+  ]);
+
+  await page.getByRole("button", { name: `Summarize ${releaseTitle}` }).click();
+  await expect(page.getByRole("region", { name: "New episodes" })).toContainText("Writing the summary…");
+  await expect(page.getByRole("row", { name: new RegExp(releaseTitle) })).toContainText("In progress");
 });

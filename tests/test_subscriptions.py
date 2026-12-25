@@ -610,9 +610,9 @@ def test_server_writer_lease_blocks_a_second_live_writer(tmp_path):
         assert (tmp_path / "subscription-library.lock").stat().st_mode & 0o777 == 0o600
 
 
-def test_periodic_poller_uses_interval_and_defaults_to_off(monkeypatch):
+def test_periodic_poller_polls_at_startup_and_zero_turns_it_off(monkeypatch):
     event = Mock()
-    event.wait.side_effect = [False, True]
+    event.is_set.side_effect = [False, False, True]
     thread = Mock()
     store = Mock()
     store.poll_all.return_value = []
@@ -625,7 +625,7 @@ def test_periodic_poller_uses_interval_and_defaults_to_off(monkeypatch):
     thread.return_value.start.assert_called_once()
     thread.call_args.kwargs["target"]()
     assert [call.args for call in event.wait.call_args_list] == [(150,), (150,)]
-    store.poll_all.assert_called_once()
+    assert store.poll_all.call_count == 2
 
 
 def test_nonblocking_reconcile_skips_while_a_poll_holds_the_lock(tmp_path):

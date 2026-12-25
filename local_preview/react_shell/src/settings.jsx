@@ -20,7 +20,7 @@ export function readPreferences() {
   }
 }
 
-const PROVIDER_LABELS = {
+export const PROVIDER_LABELS = {
   chatgpt: "OpenAI",
   claude: "Anthropic",
   sakana: "Sakana",

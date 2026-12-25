@@ -116,7 +116,10 @@ def test_serve_static_page_over_loopback(host, monkeypatch, tmp_path):
     from local_preview import local_api
 
     monkeypatch.setenv("YT_RAG_FEED_POLL_MINUTES", "0")
-    monkeypatch.setattr(local_api, "SERVICE", SimpleNamespace(subscription_store=None))
+    monkeypatch.setattr(local_api, "SERVICE", SimpleNamespace(
+        subscription_store=None,
+        release_summaries=lambda: SimpleNamespace(start=lambda: None, stop=lambda: None),
+    ))
     writer = local_api.library_writer
     monkeypatch.setattr(local_api, "library_writer", lambda: writer(tmp_path))
     ready = Queue()
