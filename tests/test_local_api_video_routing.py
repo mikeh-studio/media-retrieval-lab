@@ -645,7 +645,7 @@ def test_untranslated_fallback_keeps_source_query_language_for_grounding():
     )()
 
     def unavailable_translation(**kwargs):
-        raise RuntimeError("translation unavailable")
+        raise RuntimeError("Incorrect API key provided: sk-secret")
 
     service._llm_text_response = unavailable_translation
     service._tokenize_for_lexical = lambda text, language: (
@@ -713,7 +713,12 @@ def test_untranslated_fallback_keeps_source_query_language_for_grounding():
         provider="chatgpt",
     )
     details = outcome["retrieval"]["details"]
-    japanese_variant = details["video_routing"]["query_expansion"]["variants"][1]
+    expansion = details["video_routing"]["query_expansion"]
+    japanese_variant = expansion["variants"][1]
+
+    # Provider messages can hold configuration, so only the error type is shown.
+    assert expansion["error"] == "Query translation failed (RuntimeError)."
+    assert expansion["translation_applied"] is False
 
     assert japanese_variant["kind"] == "untranslated_fallback"
     assert japanese_variant["language"] == "ja"
@@ -730,10 +735,10 @@ def test_untranslated_fallback_keeps_source_query_language_for_grounding():
 @pytest.mark.parametrize(
     "request_overrides, expected_k, expected_route",
     [
-        pytest.param({}, 10, "video_first", id="multi-vector-default"),
+        pytest.param({}, 20, "video_first", id="multi-vector-default"),
         pytest.param({"k": 7}, 7, "video_first", id="explicit-k"),
         pytest.param({"k": 10, "top_k": 6}, 6, "video_first", id="top-k-precedence"),
-        pytest.param({"k": 20}, 12, "video_first", id="explicit-k-clamped"),
+        pytest.param({"k": 21}, 20, "video_first", id="explicit-k-clamped"),
         pytest.param({"video_id": "video123456"}, 5, "plain", id="single-video"),
         pytest.param({"video_routing": "none"}, 5, "plain", id="unrouted-default"),
     ],
@@ -2368,3 +2373,170 @@ def test_source_backgrounds_retry_after_a_messageless_chunk_timeout(monkeypatch)
     state["broken"] = False
     # Profile 0.84 and chunk 0.36 average to 0.60, without clearing the cache.
     assert service._source_backgrounds("en", ["a"]) == {"a": pytest.approx(0.60)}
+
+
+def _scoped_service(monkeypatch, *, sufficient=False, route_fails=False):
+    """Seven sources in two languages; searches and routing honor their scope."""
+    monkeypatch.delenv(local_api.MULTILINGUAL_CHUNK_MERGE_ENV, raising=False)
+    monkeypatch.setenv(local_api.MULTILINGUAL_POOL_GAP_ENV, "0.0")
+    for name in ("assess_grounded_answer_evidence", "assess_scoped_evidence"):
+        monkeypatch.setattr(
+            grounded_answer, name,
+            lambda *args, **kwargs: {
+                "sufficient": sufficient, "warnings": [], "confidence_cap": "low",
+                "reason_code": "fixture",
+            },
+        )
+    languages = {"en1": "en", "en2": "en", "en3": "en", "en4": "en",
+                 "ja1": "ja", "ja2": "ja", "ja3": "ja"}
+    videos = {
+        video_id: {
+            "title": video_id, "language": language,
+            "chunks": [
+                {"raw_text": f"{video_id} part {index}", "start": index * 60, "end": index * 60 + 50}
+                for index in range(12)
+            ],
+        }
+        for video_id, language in languages.items()
+    }
+    service = local_api.LocalRAGService.__new__(local_api.LocalRAGService)
+    service.engine = SimpleNamespace(library=SimpleNamespace(videos=videos))
+    service.feedback_tuning_enabled = False
+    service.routed, service.searched, service.translated = [], [], []
+
+    def route_videos(query, *, top_k, language, video_ids=None, rank_by_relevance=False):
+        service.routed.append(video_ids)
+        selected = [] if route_fails else list(videos if video_ids is None else video_ids)[:top_k]
+        return {
+            "video_ids": selected,
+            "results": [
+                {"video_id": video_id, "language": language, "dense_score": 0.9 - index / 100}
+                for index, video_id in enumerate(selected)
+            ],
+            "used_fallback": not selected,
+            "fallback_reason": None if selected else "router_unavailable",
+        }
+
+    def dense(query, *, k, language, video_ids=None):
+        service.searched.append(video_ids)
+        rows = [dict(row, dense_score=0.8, score=0.8)
+                for row in service._all_chunks(video_ids=video_ids)]
+        return [dict(row, rank=rank) for rank, row in enumerate(rows[:k], start=1)]
+
+    def translate(**kwargs):
+        targets = json.loads(kwargs["user_message"])["target_languages"]
+        service.translated.append(targets)
+        return {"text": json.dumps({"translations": {target: f"{target} query" for target in targets}})}
+
+    service.route_videos = route_videos
+    service._dense_search = dense
+    service._lexical_bm25_search = lambda *args, **kwargs: []
+    service._tokenize_for_lexical = lambda text, language=None: text.split()
+    service._llm_text_response = translate
+    return service
+
+
+@pytest.mark.parametrize("agentic", [False, True])
+@pytest.mark.parametrize("route_fails", [False, True])
+@pytest.mark.parametrize("scope, video_top_k", [
+    (["en1", "en2", "en3", "ja1"], 2),  # routed, expanded, then every source in scope
+    (["en1", "en2", "en3"], 1),
+    (["ja1", "en1"], 5),  # fits in the shortlist
+    (["ja2"], 5),
+])
+def test_routed_search_never_leaves_the_source_scope(
+    monkeypatch, scope, video_top_k, route_fails, agentic
+):
+    """Evidence always fails here, so every fallback the scope allows runs."""
+    service = _scoped_service(monkeypatch, route_fails=route_fails)
+    retrieval = service.retrieve_video_first(
+        "starter timing", k=20, video_top_k=video_top_k, agentic=agentic, video_ids=scope,
+    )["retrieval"]
+
+    allowed = set(scope)
+    assert retrieval["results"]
+    assert {row["video_id"] for row in retrieval["results"]} <= allowed
+    assert service.searched and all(ids is not None and set(ids) <= allowed for ids in service.searched)
+    assert all(set(ids) <= allowed for ids in service.routed)
+    assert bool(service.routed) == (len(scope) > video_top_k)
+    details = retrieval["details"]["video_routing"]
+    assert set(details["selected_video_ids"]) <= allowed
+    assert all(set(stage["video_ids"]) <= allowed for stage in details["stages"])
+    # The last stage tried the whole scope before giving up.
+    assert set(details["stages"][-1]["video_ids"]) == allowed
+    for grounded in retrieval["details"]["answer_grounding"].get("scopes", []):
+        assert set(grounded["video_ids"]) <= allowed
+
+
+def test_routed_search_translates_only_for_languages_in_scope(monkeypatch):
+    service = _scoped_service(monkeypatch, sufficient=True)
+    retrieval = service.retrieve_video_first(
+        "starter timing", k=4, video_top_k=2, video_ids=["en1", "en2", "ja1"],
+    )["retrieval"]
+    assert service.translated == [["ja"]]
+    assert retrieval["details"]["video_routing"]["query_expansion"] == {
+        "query_language": "en", "translation_applied": True, "error": None,
+        "variants": [
+            {"language": "en", "query_language": "en", "kind": "original",
+             "query": "starter timing", "video_count": 2},
+            {"language": "ja", "query_language": "ja", "kind": "translated",
+             "query": "ja query", "video_count": 1},
+        ],
+    }
+
+    service.retrieve_video_first("starter timing", video_top_k=2, video_ids=["en1", "en2", "en3"])
+    assert service.translated == [["ja"]]
+
+
+def test_routed_search_of_a_small_scope_skips_routing(monkeypatch):
+    service = _scoped_service(monkeypatch, sufficient=True)
+    retrieval = service.retrieve_video_first(
+        "starter timing", k=4, video_ids=["ja1", " en1 ", "ja1"],
+    )["retrieval"]
+    details = retrieval["details"]["video_routing"]
+    assert service.routed == []
+    assert details["selected_video_ids"] == ["ja1", "en1"]
+    assert [stage["scope"] for stage in details["stages"]] == ["selected_sources"]
+    assert details["used_fallback"] is False
+    assert {row["video_id"] for row in retrieval["results"]} == {"en1", "ja1"}
+    grounding = retrieval["details"]["answer_grounding"]
+    assert [(scope["language"], scope["question"], scope["video_ids"])
+            for scope in grounding["scopes"]] == [
+        ("en", "starter timing", ["en1"]), ("ja", "ja query", ["ja1"]),
+    ]
+
+
+def test_routed_search_with_cross_encoder_stays_in_scope(monkeypatch):
+    from local_preview.evidence_selection import EvidenceSelection
+    from multilingual.reranker import CrossEncoderReranker
+
+    service = _scoped_service(monkeypatch)
+    scorer = CrossEncoderReranker(score_fn=lambda pairs: [0.9] * len(pairs))
+    service._get_evidence_reranker = lambda options: scorer
+    retrieval = service.retrieve_video_first(
+        "starter timing", k=20, video_top_k=2, video_ids=["en1", "en2", "ja1"],
+        evidence_options=EvidenceSelection.resolve({"evidence_selection": "cross_encoder"}),
+    )["retrieval"]
+    assert len(retrieval["results"]) == 20
+    assert {row["video_id"] for row in retrieval["results"]} == {"en1", "en2", "ja1"}
+
+
+@pytest.mark.parametrize("agentic", [False, True])
+def test_routed_search_validates_its_scope_like_plain_search(monkeypatch, agentic):
+    service = _scoped_service(monkeypatch)
+    with pytest.raises(KeyError, match="missing"):
+        service.retrieve_video_first("starter", video_ids=["en1", "missing"], agentic=agentic)
+    with pytest.raises(TypeError):
+        service.retrieve_video_first("starter", video_ids="en1", agentic=agentic)
+    empty = service.retrieve_video_first("starter", video_ids=[], agentic=agentic)["retrieval"]
+    assert empty["results"] == []
+    assert empty["details"]["video_routing"]["query_expansion"]["translation_applied"] is False
+    assert service.routed == service.searched == service.translated == []
+
+
+def test_routed_search_without_a_scope_still_uses_the_whole_library(monkeypatch):
+    service = _scoped_service(monkeypatch)
+    retrieval = service.retrieve_video_first("starter timing", k=20, video_top_k=1)["retrieval"]
+    stages = retrieval["details"]["video_routing"]["stages"]
+    assert stages[-1]["scope"] == "global_fallback" and stages[-1]["video_ids"] is None
+    assert service.translated == [["ja"]]

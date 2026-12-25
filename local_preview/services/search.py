@@ -63,6 +63,8 @@ VIDEO_ROUTER_SCORES = ("hybrid", "profile")
 DEFAULT_VIDEO_ROUTER_SCORE = "hybrid"
 MAX_VIDEO_ROUTING_TOP_K = 10
 MAX_SEARCH_VIDEO_SCOPE = 500
+# Most chunks one search returns and one answer reads.
+MAX_ASK_K = 20
 HYBRID_BASELINE_PROFILE = "baseline_rrf"
 HYBRID_OPTIMIZED_PROFILE = "optimized_v1"
 HYBRID_PROFILES = {HYBRID_BASELINE_PROFILE, HYBRID_OPTIMIZED_PROFILE}
@@ -337,9 +339,30 @@ class SearchServiceMixin:
         primary = scoped.split("-", 1)[0]
         return primary if primary in LANGUAGE_CONFIG else fallback
 
-    def _video_ids_by_language(self, query_language: str) -> Dict[str, List[str]]:
+    def _validated_video_ids(self, video_ids) -> List[str]:
+        """Clean a source scope, raising ``KeyError`` for sources not in the library."""
+        if isinstance(video_ids, (str, bytes)):
+            raise TypeError("video_ids must be an iterable of video IDs.")
+        scoped = list(
+            dict.fromkeys(
+                normalized
+                for value in video_ids
+                for normalized in [str(value or "").strip()]
+                if normalized
+            )
+        )
+        missing = sorted(set(scoped) - set(self.engine.library.videos)) if scoped else []
+        if missing:
+            raise KeyError(f"video_id not found: {', '.join(missing)}")
+        return scoped
+
+    def _video_ids_by_language(
+        self, query_language: str, video_ids: Optional[List[str]] = None
+    ) -> Dict[str, List[str]]:
         grouped: Dict[str, List[str]] = {}
-        for video_id, video in self.engine.library.videos.items():
+        videos = self.engine.library.videos
+        for video_id in videos if video_ids is None else video_ids:
+            video = videos[video_id]
             video_language = self._canonical_video_language(
                 video.get("language"),
                 fallback=query_language,
@@ -355,13 +378,17 @@ class SearchServiceMixin:
         provider: str,
         model: Optional[str],
         language: Optional[str] = None,
+        video_ids: Optional[List[str]] = None,
     ) -> dict:
-        """Translate a query once per corpus language without duplicating transcripts."""
+        """Translate a query once per corpus language without duplicating transcripts.
+
+        ``video_ids`` limits the variants to those sources and their languages.
+        """
         query_language = self._canonical_video_language(
             language or self._infer_query_language(question),
             fallback=self._infer_query_language(question),
         )
-        video_ids_by_language = self._video_ids_by_language(query_language)
+        video_ids_by_language = self._video_ids_by_language(query_language, video_ids)
         variants = [
             {
                 "query": question,
@@ -377,7 +404,9 @@ class SearchServiceMixin:
             if current != query_language and current in LANGUAGE_CONFIG
         )
         if not target_languages:
-            variants[0]["video_ids"] = list(self.engine.library.videos)
+            variants[0]["video_ids"] = list(
+                self.engine.library.videos if video_ids is None else video_ids
+            )
             return {
                 "query_language": query_language,
                 "variants": variants,
@@ -438,7 +467,8 @@ class SearchServiceMixin:
                 cache[cache_key] = translations
             except Exception as exc:
                 translations = {}
-                translation_error = str(exc)
+                # The browser shows this: provider messages may expose configuration.
+                translation_error = f"Query translation failed ({type(exc).__name__})."
         elif any(translations.get(target) for target in target_languages):
             record_translation_cache_hit()
 
@@ -1191,16 +1221,7 @@ class SearchServiceMixin:
             raise ValueError("Use either video_id or video_ids, not both.")
         scoped_video_ids = None
         if video_ids is not None:
-            if isinstance(video_ids, (str, bytes)):
-                raise TypeError("video_ids must be an iterable of video IDs.")
-            scoped_video_ids = list(
-                dict.fromkeys(
-                    normalized
-                    for value in video_ids
-                    for normalized in [str(value or "").strip()]
-                    if normalized
-                )
-            )
+            scoped_video_ids = self._validated_video_ids(video_ids)
             if not scoped_video_ids:
                 return {
                     "retrieval_mode": mode,
@@ -1216,12 +1237,8 @@ class SearchServiceMixin:
                 }
         if scoped_video_id and scoped_video_id not in self.engine.library.videos:
             raise KeyError(f"video_id not found: {scoped_video_id}")
-        if scoped_video_ids:
-            missing = sorted(set(scoped_video_ids) - set(self.engine.library.videos))
-            if missing:
-                raise KeyError(f"video_id not found: {', '.join(missing)}")
 
-        top_k = max(1, min(int(k), 12))
+        top_k = max(1, min(int(k), MAX_ASK_K))
         total_chunks = self._total_chunk_count(
             video_id=scoped_video_id or None,
             video_ids=scoped_video_ids,
@@ -1501,26 +1518,40 @@ class SearchServiceMixin:
         agentic: bool = False,
         provider: str = DEFAULT_ASK_PROVIDER,
         model: Optional[str] = None,
+        video_ids: Optional[List[str]] = None,
         evidence_options: Optional[EvidenceSelection] = None,
     ) -> dict:
-        """Route across videos first, then retrieve chunks inside the shortlist."""
+        """Route across videos first, then retrieve chunks inside the shortlist.
+
+        ``video_ids`` limits every stage, including the fallbacks, to those
+        sources. A scope no larger than the shortlist is searched whole,
+        without routing.
+        """
+        k = min(int(k), MAX_ASK_K)
         video_top_k = max(
             1,
             min(int(video_top_k), MAX_VIDEO_ROUTING_TOP_K),
         )
+        source_scope = None if video_ids is None else self._validated_video_ids(video_ids)
+        search_whole_scope = source_scope is not None and len(source_scope) <= video_top_k
         with time_stage("route_ms"):
             expansion = self._expand_query_for_video_languages(
                 question,
                 provider=provider,
                 model=model,
                 language=language,
+                video_ids=source_scope,
             )
-        initial_route = self._route_query_variants(
-            expansion,
-            top_k=video_top_k,
+        initial_route = (
+            {"video_ids": source_scope}
+            if search_whole_scope
+            else self._route_query_variants(expansion, top_k=video_top_k)
         )
         selected_ids = list(initial_route.get("video_ids") or [])
-        all_video_ids = list(self.engine.library.videos)
+        # Every source this request may use.
+        all_video_ids = (
+            list(self.engine.library.videos) if source_scope is None else source_scope
+        )
         routing_stages = []
         final_outcome = None
         variants_by_language = {
@@ -2187,12 +2218,14 @@ class SearchServiceMixin:
         route_is_usable = bool(selected_ids) and not bool(
             initial_route.get("used_fallback")
         )
-        if route_is_usable:
+        if search_whole_scope:
+            retrieval, sufficient = run_scope(source_scope, "selected_sources")
+        elif route_is_usable:
             retrieval, sufficient = run_scope(
                 selected_ids, "routed_top_k", route=initial_route
             )
         else:
-            retrieval, sufficient = run_scope(None, "global_fallback")
+            retrieval, sufficient = run_scope(source_scope, "global_fallback")
 
         expanded_route = None
         if route_is_usable and not sufficient:
@@ -2225,7 +2258,7 @@ class SearchServiceMixin:
             and final_scope is not None
             and set(final_scope) != set(all_video_ids)
         ):
-            retrieval, _sufficient = run_scope(None, "global_fallback")
+            retrieval, _sufficient = run_scope(source_scope, "global_fallback")
 
         routing_details = {
             "enabled": True,

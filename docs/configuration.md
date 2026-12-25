@@ -145,14 +145,18 @@ and Study Studio use the provider selected in the UI.
 | Variable                          | Purpose                                                                                    |
 | --------------------------------- | ------------------------------------------------------------------------------------------ |
 | `OPENAI_API_KEY`                  | ChatGPT provider                                                                           |
-| `OPENAI_MODEL`                    | Default ChatGPT model (`gpt-5.4-mini` if unset)                                            |
+| `OPENAI_MODEL`                    | Default ChatGPT model (`gpt-6-luna` if unset)                                              |
 | `ANTHROPIC_API_KEY`               | Claude provider                                                                            |
+| `ANTHROPIC_MODEL`                 | Default Claude model (`claude-haiku-5-5` if unset)                                         |
+| `YT_RAG_CLAUDE_CLI_MODEL`         | Default model for the `claude_cli` provider (`haiku` if unset)                             |
 | `SAKANA_API_KEY`                  | Sakana AI provider                                                                         |
 | `SAKANA_MODEL`, `SAKANA_BASE_URL` | Sakana model (`fugu`) and endpoint (`https://api.sakana.ai/v1`)                            |
 | `YOUTUBE_API_KEY`                 | Optional YouTube Data API metadata; without it, ingestion uses best-effort oEmbed metadata |
 
 The UI lists selectable models per provider; Study Studio maps its Economy,
-Balanced, and Quality profiles to models for each provider.
+Balanced, and Quality profiles to models for each provider. Both API models
+(`gpt-6-luna` and `claude-haiku-5-5`) run at medium reasoning effort, and
+requests reserve 8,000 extra output tokens for it.
 
 ## Embeddings
 
@@ -178,9 +182,10 @@ index from stored chunks; expect local embedding work on startup. OCR indexes
 must also be rebuilt when their embedding space changes.
 
 Adding a source embeds only that source's chunks and appends them to the
-index. Replacing, rechunking or deleting a source still rebuilds the whole
-index. To re-embed every chunk in one pass, for example after a batch ingest or
-a change to passage formatting, stop the app and run:
+index. Deleting a source keeps the other sources' stored vectors. Replacing or
+rechunking a source still rebuilds the whole index. To re-embed every chunk in
+one pass, for example after a batch ingest or a change to passage formatting,
+stop the app and run:
 
 ```bash
 python pipelines/reembed_library.py --dry-run
@@ -295,7 +300,9 @@ with reason `backlog`. Releases dated at or after subscription creation are elig
 for auto-ingest, as are newly seen releases on later polls. Each subscription
 can attempt five auto-ingests per poll, including any podcast jobs still in flight.
 The poll result reports `ingesting_count`. Pending items carry over
-to later polls, including when the feed returns HTTP 304. A YouTube throttle
+to later polls, including when the feed returns HTTP 304. Failed items are tried
+again once a day for seven days after discovery, after any pending items. This
+covers videos whose captions arrive late. A YouTube throttle
 pauses automatic YouTube ingestion across subscriptions until the reported
 `retry_at` time. Server polls queue podcast transcription in the background.
 Standalone CLI polls wait for their audio jobs to finish.

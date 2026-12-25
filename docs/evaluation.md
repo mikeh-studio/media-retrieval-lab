@@ -285,7 +285,7 @@ sets of decisions:
   --gold data/evaluation/labels/multi_source_qa/*.jsonl \
   --predictions evals/reports/ask/predictions.jsonl \
   --out evals/reports/answer-quality/judgments.jsonl \
-  --judge claude_cli --model sonnet
+  --judge codex_cli --model gpt-6-luna
 .venv/bin/python -m evals.summary.answer_runner report \
   --gold data/evaluation/labels/multi_source_qa/*.jsonl \
   --predictions evals/reports/ask/predictions.jsonl \
@@ -389,6 +389,7 @@ names, aliases, source IDs, show IDs or channel IDs. Exit status is 0 for clean 
 | `citation_precision` | Resolved (claim, citation) pairs whose excerpt supports the claim |
 | `false_abstention_rate` | Answerable questions returned as `insufficient_evidence` |
 | `correct_abstention_rate` | Unanswerable questions that correctly abstain (see below) |
+| `abstention_status_rate` | Unanswerable questions returned as `insufficient_evidence`, the status the app shows |
 | `marker_resolution_rate` | Inline markers that resolve to a returned citation |
 | `cited_claim_rate` | Claims that carry at least one marker |
 
@@ -446,8 +447,8 @@ timestamp provenance. Use `--data-dir` to select the stored library or
 `--transcripts` to supply a JSON file with the same shape as the
 [synthetic transcript fixture](../evals/fixtures/summary_synthetic_v1.json).
 
-Use `judge --gold … --manifest … --predictions … --judge claude_cli --out judgments.jsonl`
-to opt into semantic judging. The other judge choices are `codex_cli`,
+Use `judge --gold … --manifest … --predictions … --judge codex_cli --model gpt-6-luna --out judgments.jsonl`
+to opt into semantic judging. The other judge choices are `claude_cli`,
 `claude` and `chatgpt`. Each run first makes one-to-one semantic matches,
 then grades faithfulness. The faithfulness window is the anchored segment plus
 45 seconds on either side. A fallback timestamp uses a window centered on its
@@ -464,7 +465,8 @@ judgments that mix window policies or prompt versions.
 
 The CLI providers use existing local subscription logins. The Codex default
 model is `gpt-6-luna` (`YT_RAG_CODEX_LLM_MODEL`) and the Claude default is
-`sonnet` (`YT_RAG_CLAUDE_CLI_MODEL`). Set `YT_RAG_CODEX_BIN` or
+`haiku` (`YT_RAG_CLAUDE_CLI_MODEL`). Codex CLI text runs use medium reasoning
+effort. Set `YT_RAG_CODEX_BIN` or
 `YT_RAG_CLAUDE_BIN` to override discovery. Claude Code must support
 `--safe-mode` and the isolation flags used by the runner. Generation runs in
 temporary working directories with a sanitized environment and a five-minute
@@ -522,7 +524,7 @@ every threshold, along with cache and embedding metadata.
 
 ### Key-area floors
 
-The baseline is the current pipeline (`KEY_AREAS_VERSION` 3) on 8 long-form
+The baseline is the previous pipeline (`KEY_AREAS_VERSION` 3) on 8 long-form
 episodes and 63 owner-reviewed key points (gold subset SHA-256
 `2b46ef26fff01698595dd2c2d54132b37dc7a46a4cfa6e3c1057ceda911e1e5c`). A longer
 source was excluded because generation exceeded the provider timeout. The gold,

@@ -1,0 +1,377 @@
+import type { Page } from "@playwright/test";
+import { expect, test } from "./fixtures";
+
+const passage = (index: number, text: string) => ({
+  id: `p${index}`,
+  video_id: "video1",
+  video_title: "First video",
+  chunk_index: index,
+  start: index * 10,
+  end: index * 10 + 10,
+  text,
+  url: `https://www.youtube.com/watch?v=video1&t=${index * 10}s`,
+});
+const FIRST = passage(0, "First pass passage.");
+const IMPROVED = passage(1, "Improved passage.");
+
+async function mockSearch(
+  page: Page,
+  {
+    expansion = { translation_applied: true } as object,
+    estimate = { estimate_id: "e1", estimated_cost: null } as object,
+    secondStatus = 200,
+  } = {},
+) {
+  const searches: any[] = [];
+  const snapshots: any[] = [];
+  const estimates: any[] = [];
+  let release = () => {};
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.addInitScript(() => {
+    sessionStorage.setItem("yt_rag_intro_seen", "1");
+    sessionStorage.setItem(
+      "yt_rag_search_scope",
+      JSON.stringify({ mode: "videos", videoIds: ["video1"] }),
+    );
+  });
+  await page.route("**/v1/videos", (route) =>
+    route.fulfill({
+      json: { videos: [{ video_id: "video1", title: "First video" }] },
+    }),
+  );
+  await page.route("**/v1/workspace/settings", (route) =>
+    route.fulfill({
+      json: {
+        providers: [
+          {
+            id: "chatgpt",
+            configured: true,
+            default_model: "gpt-6-luna",
+            models: [{ id: "gpt-6-luna", label: "GPT-6 Luna" }],
+          },
+          {
+            id: "codex_cli",
+            configured: true,
+            default_model: "codex-default",
+            models: [],
+          },
+        ],
+      },
+    }),
+  );
+  await page.route("**/v1/search", async (route) => {
+    const body = route.request().postDataJSON();
+    searches.push(body);
+    if (!body.video_routing) return route.fulfill({ json: { results: [FIRST] } });
+    await held;
+    return route.fulfill({
+      status: secondStatus,
+      json: {
+        results: [IMPROVED],
+        retrieval_details: {
+          video_routing: { query_expansion: expansion },
+        },
+      },
+    });
+  });
+  await page.route("**/v1/evidence/**", (route) => {
+    const path = new URL(route.request().url()).pathname.split("/").pop();
+    const body = route.request().postDataJSON();
+    if (path === "snapshots") {
+      snapshots.push(body);
+      const passages = body.passages.map((p: any) =>
+        p.chunk_index === 0 ? FIRST : IMPROVED,
+      );
+      return route.fulfill({
+        json: { snapshot_id: `s${snapshots.length}`, passages },
+      });
+    }
+    if (path === "estimate") {
+      estimates.push(body);
+      return route.fulfill({ json: estimate });
+    }
+    return route.fulfill({ json: { passages: [] } });
+  });
+  return { searches, snapshots, estimates, release: () => release() };
+}
+
+async function find(page: Page) {
+  await page.getByLabel("Query").fill("What happened?");
+  await page.getByRole("button", { name: "Find passages" }).click();
+}
+
+const status = (page: Page) => page.getByTestId("search-improvement");
+const transcript = (page: Page) => page.locator(".workspace-transcript").first();
+
+test("shows fast results, then replaces them with the routed search", async ({
+  page,
+}) => {
+  const mock = await mockSearch(page);
+  await page.goto("/index.html#/qa");
+  await find(page);
+
+  await expect(transcript(page)).toHaveText("First pass passage.");
+  await expect(status(page)).toHaveText("Improving results across languages…");
+  await expect(
+    page.getByRole("button", { name: "Review cost and answer" }),
+  ).toBeEnabled();
+  mock.release();
+  await expect(transcript(page)).toHaveText("Improved passage.");
+  await expect(status(page)).toHaveText("Improved with a translated query");
+
+  expect(mock.searches[0]).toMatchObject({ k: 5, video_ids: ["video1"] });
+  expect(mock.searches[0].video_routing).toBeUndefined();
+  expect(mock.searches[1]).toMatchObject({
+    k: 20,
+    video_routing: "multi_vector",
+    provider: "chatgpt",
+    video_ids: ["video1"],
+  });
+  await page.getByRole("button", { name: "Review cost and answer" }).click();
+  await expect(page.getByText("Estimated cost unavailable.")).toBeVisible();
+  expect(mock.snapshots.at(-1).passages).toEqual([
+    { video_id: "video1", chunk_index: 1 },
+  ]);
+});
+
+for (const interaction of ["selection", "context", "estimate"]) {
+  test(`keeps the results after the user changed the ${interaction}`, async ({
+    page,
+  }) => {
+    const mock = await mockSearch(page);
+    await page.goto("/index.html#/qa");
+    await find(page);
+    await expect(transcript(page)).toHaveText("First pass passage.");
+    if (interaction === "selection")
+      await page.getByLabel("Include in answer").uncheck();
+    else if (interaction === "context")
+      await page
+        .getByRole("button", { name: /Read surrounding transcript/ })
+        .click();
+    else {
+      await page
+        .getByRole("button", { name: "Review cost and answer" })
+        .click();
+      await expect(page.getByText("Estimated cost unavailable.")).toBeVisible();
+    }
+    mock.release();
+    const show = page.getByRole("button", { name: "Show improved results" });
+    await expect(show).toBeVisible();
+    await expect(transcript(page)).toHaveText("First pass passage.");
+    await show.click();
+    await expect(transcript(page)).toHaveText("Improved passage.");
+    await expect(status(page)).toHaveText("Improved with a translated query");
+    await expect(page.getByText("1 passages selected")).toBeVisible();
+    await expect(page.locator(".workspace-estimate")).toHaveCount(0);
+  });
+}
+
+test("notes a failed translation and still uses the results", async ({
+  page,
+}) => {
+  const mock = await mockSearch(page, {
+    expansion: { translation_applied: false, error: "no key" },
+  });
+  mock.release();
+  await page.goto("/index.html#/qa");
+  await find(page);
+  await expect(transcript(page)).toHaveText("Improved passage.");
+  await expect(status(page)).toHaveText(
+    "Translation failed. Results use your original query.",
+  );
+});
+
+test("keeps the first results quietly when the second step fails", async ({
+  page,
+}) => {
+  const mock = await mockSearch(page, { secondStatus: 500 });
+  mock.release();
+  await page.goto("/index.html#/qa");
+  await find(page);
+  await expect(status(page)).toContainText(
+    "Could not improve results across languages.",
+  );
+  await expect(transcript(page)).toHaveText("First pass passage.");
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("drops a late second step, and runs only the fast step when turned off", async ({
+  page,
+}) => {
+  const mock = await mockSearch(page);
+  await page.goto("/index.html#/qa");
+  await find(page);
+  await expect(transcript(page)).toHaveText("First pass passage.");
+  await page.getByText("Advanced").click();
+  await expect(page.getByLabel("Top K")).toHaveAttribute("max", "20");
+  await page.getByLabel("Search across languages").uncheck();
+  const late = page.waitForResponse("**/v1/search");
+  mock.release();
+  await late;
+  await expect(page.locator(".workspace-passage")).toHaveCount(0);
+  await page.getByRole("button", { name: "Find passages" }).click();
+  await expect(transcript(page)).toHaveText("First pass passage.");
+  await expect(status(page)).toBeEmpty();
+  expect(mock.searches).toHaveLength(3);
+});
+
+test("shows a known cost without asking for an acknowledgement", async ({
+  page,
+}) => {
+  const mock = await mockSearch(page, {
+    estimate: {
+      estimate_id: "e1",
+      estimated_cost: 0.004449,
+      price_basis: "Upper bound at list price.",
+    },
+  });
+  mock.release();
+  await page.goto("/index.html#/qa");
+  await find(page);
+  await expect(transcript(page)).toHaveText("Improved passage.");
+  await page.getByRole("button", { name: "Review cost and answer" }).click();
+  await expect(page.getByText("Estimated cost: up to $0.0045")).toBeVisible();
+  await expect(page.getByText("Upper bound at list price.")).toBeVisible();
+  await expect(page.getByLabel(/I understand/)).toHaveCount(0);
+  await expect(
+    page.getByRole("button", { name: "Generate answer" }),
+  ).toBeEnabled();
+});
+
+test("streams the answer, then replaces it with the result", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const real = window.fetch.bind(window);
+    // browser-session.js calls this with a finished Request.
+    window.fetch = async (input: any, init?: any) => {
+      if (!String(input?.url || input).includes("/v1/evidence/answer"))
+        return real(input, init);
+      (window as any).__answerBody = await input.clone().json();
+      const stream = new ReadableStream({
+        start(controller) {
+          const encoder = new TextEncoder();
+          (window as any).__push = (text: string) =>
+            controller.enqueue(encoder.encode(text));
+          (window as any).__close = () => controller.close();
+        },
+      });
+      return new Response(stream, {
+        headers: { "content-type": "application/x-ndjson" },
+      });
+    };
+  });
+  const mock = await mockSearch(page, {
+    estimate: {
+      estimate_id: "e1",
+      estimated_cost: 0,
+      price_basis: "Included in your Codex CLI subscription.",
+    },
+  });
+  mock.release();
+  await page.goto("/index.html#/qa");
+  await find(page);
+  await expect(transcript(page)).toHaveText("Improved passage.");
+  await page.getByRole("button", { name: "Review cost and answer" }).click();
+  await expect(
+    page.getByText("Included in your Codex CLI subscription."),
+  ).toBeVisible();
+  const push = async (text: string) => {
+    await page.waitForFunction(() => (window as any).__push);
+    await page.evaluate((value) => (window as any).__push(value), text);
+  };
+  const close = () =>
+    page.evaluate(() => {
+      (window as any).__close();
+      (window as any).__push = undefined;
+    });
+  const generate = page.getByRole("button", { name: "Generate answer" });
+  const live = page.getByTestId("answer-stream");
+  await expect(live).toHaveAttribute("aria-live", "polite");
+
+  await generate.click();
+  await push('{"type":"delta","text":"Half a "}\n{"type":"del');
+  await expect(live).toHaveText("Half a");
+  await push('ta","text":"sentence"}\n');
+  await expect(live).toHaveText("Half a sentence");
+  await close();
+  await expect(page.getByRole("alert")).toHaveText(
+    "The reply ended before a result arrived. Try again.",
+  );
+  await expect(live).toBeEmpty();
+
+  await generate.click();
+  await push('{"type":"delta","text":"Draft"}\n');
+  await expect(live).toHaveText("Draft");
+  await push(
+    '{"type":"result","ok":true,"status":"answered","answer":"Final answer."}',
+  );
+  await close();
+  await expect(page.locator(".workspace-answer")).toContainText(
+    "Final answer.",
+  );
+  await expect(page.getByTestId("answer-status")).toContainText(
+    "Answered from evidence",
+  );
+  await expect(live).toBeEmpty();
+  expect(await page.evaluate(() => (window as any).__answerBody)).toMatchObject(
+    { stream: true, cost_acknowledged: false, estimate_id: "e1" },
+  );
+});
+
+test("falls back to the configured default for a model no longer offered", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    localStorage.setItem(
+      "youtube-rag-workspace-preferences-v1",
+      JSON.stringify({ provider: "chatgpt", model: "gpt-5.4-mini" }),
+    );
+  });
+  const mock = await mockSearch(page);
+  mock.release();
+  await page.goto("/index.html#/qa");
+  await find(page);
+  await expect(transcript(page)).toHaveText("Improved passage.");
+  expect(mock.searches[1].model).toBeUndefined();
+  await page.getByRole("button", { name: "Review cost and answer" }).click();
+  await expect(page.getByText("chatgpt configured default")).toBeVisible();
+  expect(mock.estimates[0].model).toBeUndefined();
+
+  await page.goto("/index.html#/settings");
+  const model = page.getByLabel("Model");
+  await expect(model).toHaveValue("");
+  await expect(model.locator("option")).toHaveText([
+    "Use configured default",
+    "GPT-6 Luna",
+  ]);
+  await expect(page.getByLabel("Default provider").locator("option")).toHaveText(
+    ["OpenAI", "Codex CLI"],
+  );
+  await page.getByRole("button", { name: "Save defaults" }).click();
+  expect(
+    await page.evaluate(
+      () =>
+        JSON.parse(
+          localStorage.getItem("youtube-rag-workspace-preferences-v1")!,
+        ).model,
+    ),
+  ).toBe("");
+});
+
+test("fits a phone while results are being improved", async ({ page }) => {
+  await page.setViewportSize({ width: 375, height: 812 });
+  const mock = await mockSearch(page);
+  await page.goto("/index.html#/qa");
+  await find(page);
+  await page.getByLabel("Include in answer").uncheck();
+  await page.getByText("Advanced").click();
+  await page.getByLabel("Include in answer").check();
+  mock.release();
+  await expect(
+    page.getByRole("button", { name: "Show improved results" }),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(375);
+});

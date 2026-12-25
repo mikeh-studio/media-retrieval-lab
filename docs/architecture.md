@@ -33,6 +33,9 @@ local files (data/, gitignored) and browser storage
 ## Find and answer from selected passages
 
 Find retrieves ranked passages through `POST /v1/search`. Search defaults to Find, with explicit Compare mode for retrieval experiments.
+It shows single-pass hybrid results first, then sends the query again with
+`"video_routing": "multi_vector"`, which translates it for each library language,
+picks sources and returns up to 20 passages. `video_ids` limits every stage.
 The reader expands original canonical passages and neighboring context. Reading
 a neighbor does not select it; collapsing it does not discard an explicit
 selection. Library handoff retains source scope.
@@ -46,9 +49,16 @@ timestamp URLs. These are integrity checks, not semantic quality certification.
 
 Snapshots and estimates are bounded, process-local records. Restarting the
 server requires a fresh selection/estimate. Token estimates use an explicit
-character heuristic; USD estimates currently remain unavailable, and generation
-requires acknowledgement. No generation happens merely by opening a report or
-reviewing an estimate.
+character heuristic. USD estimates are upper bounds from the list prices in
+`llm_models.py`, and CLI providers count as zero. Generation requires
+acknowledgement only when the price is unknown. No answer is generated merely
+by opening a report or reviewing an estimate.
+
+With `"stream": true`, `/v1/evidence/answer` returns `application/x-ndjson`: any
+number of `{"type":"delta","text":…}` lines, then one `result` line with the usual
+response fields or one `error` line. The result replaces the streamed text,
+because citations are only checked once the answer is complete. CLI providers
+send no deltas.
 
 ## Compare retrieval runs
 
@@ -100,6 +110,15 @@ the share of transcript lines covered, counts of boundary repairs and discarded
 points, and `anchor_mode: "line_ids"`. Results are cached under
 `data/cache/key_areas/<source_id>.json` by version, language, provider, model,
 and transcript fingerprint. The response indicates cache reuse in `cached`.
+
+Long transcripts are read in windows, up to four at a time. Each finished window
+is saved, so a retry continues where it stopped. The final merge returns only the
+overview and section plan; key points keep their original text and citations.
+
+The Key areas page uses background jobs. `POST /v1/summaries/key-areas/jobs` takes
+the same body and returns `job`; `GET /v1/summaries/key-areas/jobs/<job_id>`
+reports `status` (`queued`, `running`, `completed` or `failed`), `stage`,
+`windows_done`, `windows_total`, `error` and, once completed, `result`.
 
 ### Collection summaries (`POST /v1/summaries/collection`)
 

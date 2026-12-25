@@ -489,8 +489,27 @@ class MultiVectorVideoRouter:
             "video_count": len(profiles),
         }
 
+    def _stored_vectors(self) -> dict:
+        """Map each embedded text to its vector, if the embedding space still matches."""
+        current = self._expected_manifest({}, 0)
+        if (
+            self.index is None
+            or self._artifact_stale_reasons()
+            or any(
+                (self.manifest or {}).get(key) != current[key]
+                for key in current
+                if key.startswith("embedding_")
+            )
+        ):
+            return {}
+        vectors = self.index.reconstruct_n(0, self.index.ntotal)
+        return {
+            record["text"]: vector for record, vector in zip(self.vector_map, vectors)
+        }
+
     def build(self, videos: dict, *, persist=True) -> dict:
-        """Build the router from already-stored transcript records."""
+        """Build the router from stored transcripts, embedding only new text."""
+        vectors = self._stored_vectors()
         self.profiles = {
             video_id: build_routing_profile(video_id, video)
             for video_id, video in sorted(videos.items())
@@ -501,15 +520,19 @@ class MultiVectorVideoRouter:
             for record in profile["vectors"]
         ]
         if self.vector_map:
-            payloads = [
-                {"raw_text": record["text"], "embed_text": record["text"]}
-                for record in self.vector_map
-            ]
-            embeddings = np.asarray(
-                self.processor.generate_embeddings(payloads), dtype="float32"
-            )
-            if embeddings.ndim != 2 or embeddings.shape[0] != len(self.vector_map):
-                raise ValueError("Embedding backend returned an invalid router matrix.")
+            texts = [record["text"] for record in self.vector_map]
+            new = [text for text in dict.fromkeys(texts) if text not in vectors]
+            if new:
+                embedded = np.asarray(
+                    self.processor.generate_embeddings(
+                        [{"raw_text": text, "embed_text": text} for text in new]
+                    ),
+                    dtype="float32",
+                )
+                if embedded.ndim != 2 or embedded.shape[0] != len(new):
+                    raise ValueError("Embedding backend returned an invalid router matrix.")
+                vectors.update(zip(new, embedded))
+            embeddings = np.stack([vectors[text] for text in texts])
             expected_dim = int(self.processor.embedding_metadata().get("dim") or 0)
             if expected_dim and embeddings.shape[1] != expected_dim:
                 raise ValueError(

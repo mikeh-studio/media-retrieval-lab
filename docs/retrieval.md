@@ -68,8 +68,9 @@ shortlists relevant videos (five unless `video_top_k` is set, plus near ties), t
 chunks from them. The router builds identity (title and channel), overview, and
 timestamped section vectors for each video. Router artifacts are stored
 separately from the chunk index and rebuilt when video inputs change.
-With `video_routing: "multi_vector"` and no `video_id`, Ask defaults to ten
-chunks unless `k` or `top_k` is supplied.
+With `video_routing: "multi_vector"` and no `video_id`, Ask defaults to 20
+chunks unless `k` or `top_k` is supplied. `k` is capped at 20 for search and
+routed retrieval.
 
 A profile samples only a few sections of a long transcript, so a topic covered
 in one passage can be missed. Each video's dense score is therefore the mean of
@@ -178,7 +179,7 @@ divided by the number of routed sources, rounded up, with a minimum of three.
 The pool fills round-robin by each source's retrieval rank. Shortages leave
 slots for other sources, and the total stays within the candidate budget. The cross-encoder
 scores each chunk against the original or translated query for its language in a
-single batch. Ask keeps the highest-scoring chunks up to `k` (10 by default).
+single batch. Ask keeps the highest-scoring chunks up to `k` (20 by default).
 Increasing `rerank_min_per_source` reserves slots in rounds across available sources.
 Use `rerank_max_per_source` to cap the selected chunks per source. The usual
 per-video diversity cap is bypassed, and feedback-tuning adjustments have no
@@ -226,8 +227,19 @@ response status is `answered`, `insufficient_evidence`, or `error`, with a
 When the evidence covers only some parts of a question, the model answers those
 parts with citations, says which parts the excerpts do not cover, adds a warning
 and caps confidence at `medium`. It returns `insufficient_evidence` only when
-the excerpts answer no part of the question or contradict its central premise.
-Every sentence that states a fact carries its own citation markers.
+the excerpts answer no part of the question and correct nothing in it.
+Before answering, the model lists the details the question takes for granted and
+marks each one `supported`, `contradicted` or `not_covered`. If one is
+contradicted, the answer opens by saying which part of the question is wrong and
+what the excerpts say instead. Missing evidence never counts as a contradiction,
+and neither does an excerpt about a different season, episode or segment.
+The model also lists the parts it answered. If that list is empty, the code sets
+`insufficient_evidence`, so related facts alone never show as an answer.
+
+Models often put one marker after several sentences ("A. B. [1]"). The code
+copies it to the uncited sentences right before it on the same line, so each
+sentence shows its source. It skips sentences that only say something is missing
+and never adds a marker after the last cited sentence.
 
 The sufficiency thresholds are hand-tuned and not yet measured by answer-level
 evaluation.

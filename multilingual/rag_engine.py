@@ -82,7 +82,7 @@ def _detect_dominant_language(results):
 class RAGEngine:
     """RAG pipeline: retrieve relevant chunks then generate an answer with an LLM."""
 
-    DEFAULT_MODEL = "claude-sonnet-4-5-20250929"
+    DEFAULT_MODEL = "claude-haiku-5-5"
 
     def __init__(self, library=None, model=None):
         """Initialize the RAG engine.
@@ -165,14 +165,18 @@ class RAGEngine:
         # Call LLM
         user_message = f"{labels['context']}:\n\n{context}\n\n{labels['question']}: {question}"
 
+        options = {"max_tokens": 1024}
+        if self.model == "claude-haiku-5-5":
+            # Its hidden thinking counts toward max_tokens, so leave room for it.
+            options = {"max_tokens": 9216, "output_config": {"effort": "medium"}}
+
         response = self.client.messages.create(
             model=self.model,
-            max_tokens=1024,
             system=system_prompt,
             messages=[
                 {"role": "user", "content": user_message},
             ],
-            temperature=0.3,
+            **options,
         )
 
         answer = "".join(

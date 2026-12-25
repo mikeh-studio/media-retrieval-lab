@@ -12,6 +12,27 @@ from multilingual.source_model import canonical_url, normalize_source, timestamp
 ANSWER_STATUSES = {"answered", "insufficient_evidence", "error"}
 ANSWER_CONFIDENCE_LEVELS = {"high", "medium", "low"}
 INLINE_CITATION_RE = re.compile(r"\[(\d+)\]")
+# Working fields of the answer schema. A model sometimes ends its answer text with one.
+STRAY_FIELD_RE = re.compile(
+    r"(?:(?:^|(?<=[\s.!?。！？\])]))[\"'`]?(?:question_says|excerpts_say|parts_answered)[\"'`]?[:：]?\s*)+$"
+)
+# Sentence ends: Japanese stops, or English stops before a new sentence.
+SENTENCE_END_RE = re.compile(
+    r"[。！？](?![」』）！？])|[.!?][\"'”’)]*(?=\s+(?:\[\d+\]|[\"'“‘(]?[A-Z0-9\u3040-\u30ff\u4e00-\u9fff「『]))"
+    r"|[.!?][\"'”’)]*(?=\s*$)"
+)
+ABBREVIATION_RE = re.compile(
+    r"(?:\b(?:mr|mrs|ms|dr|st|jr|sr|vs|no|etc|e\.g|i\.e)|\b[A-Z])\.$", re.IGNORECASE
+)
+# Sentences that only say something is missing. No excerpt supports an absence.
+MISSING_EVIDENCE_RE = re.compile(
+    r"\b(?:excerpts?|evidence|passages?|transcripts?)\b.*(?:\bnot\b|n't\b|\bno\b|\bnever\b)"
+    r"|(?:\bnot|n't)\s+(?:stated|mentioned|covered|specified|explained|given|provided|addressed|described|discussed)\b"
+    r"|(?:抜粋|引用箇所|書き起こし).*(?:ません|ない)|(?:記載|言及|情報)[はが]?(?:され)?(?:ありません|ていません|ない)",
+    re.IGNORECASE,
+)
+QUOTE_PAIRS = ("「」", "『』", "（）", "“”", "()")
+MARKER_GROUP_RE = re.compile(r"\s*\[\d+\](?:\s*\[\d+\])*")
 SNIPPET_MAX_CHARS = 240
 CONFIDENCE_ORDER = {"low": 0, "medium": 1, "high": 2}
 
@@ -280,11 +301,30 @@ def build_grounded_answer_messages(
         "End every sentence that states a fact from the evidence with its own markers, even when consecutive sentences share a source.\n"
         "If the evidence answers some parts of the question, return status='answered': answer those parts with citations, "
         "say plainly in the answer which parts the excerpts do not cover, add a warning naming them, and keep confidence at most medium.\n"
-        "If the evidence supports the substance but the question's wording differs slightly, answer and note the difference in a warning instead of abstaining.\n"
-        "Return status='insufficient_evidence' only when the excerpts answer no part of the question, or when they contradict its central premise.\n"
+        "Before answering, fill premises with the details the question states as fact rather than asks about: who did what, names and roles, "
+        "numbers, dates, order, direction, whether something happened, and words like 'all', 'only' or 'first'. "
+        "Use an empty list if it states none. Compare each one with the excerpts, word by word, and choose a verdict:\n"
+        "- contradicted: an excerpt gives a different person, number, date, order, direction or outcome, or an exception to 'all' or 'only'. "
+        "Put what the excerpt says instead in excerpts_say.\n"
+        "- supported: an excerpt agrees, even with a different spelling or looser wording.\n"
+        "- not_covered: the excerpts do not settle it. Silence never contradicts a premise.\n"
+        "An excerpt about a different season, year, episode, event or segment than the one asked about neither contradicts a premise nor answers the question. "
+        "If you cannot tell which one an excerpt is about, say so instead of assuming it is the one asked about.\n"
+        "If a premise is contradicted, open the answer by saying plainly which part of the question is wrong and what is true instead, with markers. "
+        "Do not soften this to 'the excerpts do not establish it', and do not just give the right fact without saying that the question had it wrong. "
+        "Then answer whatever still makes sense to answer, and return status='answered'. "
+        "Never call the question wrong over a premise that is supported or not_covered.\n"
+        "Return status='insufficient_evidence' only when the excerpts answer no part of the question and correct nothing in it.\n"
+        "In parts_answered, list each thing the question asks for that your answer actually gives. "
+        "Related background does not count, and neither does saying that something is missing. "
+        "Correcting a mistake in the question counts. "
+        "If the list is empty, return status='insufficient_evidence' and say what is missing.\n"
         "If the evidence conflicts, say so in the answer, keep confidence low, and add a warning.\n"
         "Return strict JSON only with this schema:\n"
         "{\n"
+        '  "premises": [{"question_says": "detail the question takes for granted", "excerpts_say": "what the excerpts say about it", '
+        '"verdict": "supported" | "contradicted" | "not_covered"}],\n'
+        '  "parts_answered": ["what the question asked for and the answer gives"],\n'
         '  "status": "answered" | "insufficient_evidence",\n'
         '  "confidence": "high" | "medium" | "low",\n'
         '  "answer": "concise answer text with inline citations like [1]",\n'
@@ -644,6 +684,48 @@ def _evidence_decision(
     }
 
 
+def _cite_every_sentence(answer: str) -> str:
+    """Copy markers back to the uncited sentences right before a cited one.
+
+    Models often write "A. B. [1]" and mean [1] for both, but a reader cannot
+    tell that A has a source. Markers never cross a line break or a sentence
+    that only says something is missing.
+    """
+    return "\n".join(_cite_line(line) for line in answer.split("\n"))
+
+
+def _inside_quote(text: str) -> bool:
+    return text.count('"') % 2 == 1 or any(
+        text.count(opening) > text.count(closing) for opening, closing in QUOTE_PAIRS
+    )
+
+
+def _cite_line(line: str) -> str:
+    sentences = []
+    start = 0
+    for match in SENTENCE_END_RE.finditer(line):
+        text = line[start:match.end()]
+        if match.start() < start or ABBREVIATION_RE.search(text) or _inside_quote(text):
+            continue
+        end = match.end()
+        trailing = MARKER_GROUP_RE.match(line, end)
+        stop = trailing.end() if trailing else end
+        sentences.append((end, line[start:stop]))
+        start = stop
+    if line[start:].strip():
+        sentences.append((len(line), line[start:]))
+    cited = []
+    for end, text in reversed(sentences):
+        if markers := INLINE_CITATION_RE.findall(text):
+            cited = list(dict.fromkeys(markers))
+        elif MISSING_EVIDENCE_RE.search(text):
+            cited = []
+        elif cited:
+            space = "" if line[end - 1] in "。！？" else " "
+            line = line[:end] + space + "".join(f"[{marker}]" for marker in cited) + line[end:]
+    return line
+
+
 def normalize_grounded_answer_payload(
     *,
     raw_payload: dict,
@@ -662,7 +744,7 @@ def normalize_grounded_answer_payload(
     if confidence not in ANSWER_CONFIDENCE_LEVELS:
         confidence = "low"
 
-    answer = str(raw_payload.get("answer") or "").strip()
+    answer = STRAY_FIELD_RE.sub("", str(raw_payload.get("answer") or "").strip()).strip()
     warnings = [
         str(item).strip()
         for item in (raw_payload.get("warnings") or [])
@@ -698,6 +780,11 @@ def normalize_grounded_answer_payload(
             warnings.append(conflict_warning)
         confidence = "low"
 
+    # Models often call an answer "answered" when it only offers related facts.
+    parts = raw_payload.get("parts_answered")
+    if isinstance(parts, list) and not any(str(part or "").strip() for part in parts):
+        status = "insufficient_evidence"
+
     if status == "answered" and not normalized_citations:
         status = "insufficient_evidence"
         warnings.append(
@@ -721,6 +808,7 @@ def normalize_grounded_answer_payload(
         if missing_inline:
             suffix = " ".join(f"[{citation_id}]" for citation_id in missing_inline)
             answer = f"{answer} {suffix}".strip()
+        answer = _cite_every_sentence(answer)
     else:
         if not answer:
             answer = default_insufficient_answer(answer_language)

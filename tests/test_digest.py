@@ -298,6 +298,56 @@ def test_extract_claims_prefers_importance_and_falls_back_to_injected_builder():
     assert len(extract_claims("release", key_areas, 10)) == 2
 
 
+def _unrated_areas(count=6):
+    points = [_point(f"Invented point {i}.", i, importance=None) for i in range(count)]
+    return {"sections": [{"title": "Opening", "key_points": points}]}
+
+
+def test_unrated_points_are_picked_from_the_whole_episode():
+    requests = []
+
+    def rate(**request):
+        requests.append(json.loads(request["user_message"]))
+        picks = [
+            {"id": 2, "importance": 1},
+            {"id": 6, "importance": 3},
+            {"id": 6, "importance": 1},
+            {"id": 99, "importance": 3},
+            {"id": 4, "importance": 9},
+        ]
+        return {"text": json.dumps({"picks": picks})}
+
+    claims = extract_claims("release", _unrated_areas(), 2, llm=rate)
+    assert [(row["text"], row["importance"]) for row in claims] == [
+        ("Invented point 5.", 3),
+        ("Invented point 1.", 1),
+    ]
+    assert [row["id"] for row in requests[0]["points"]] == [1, 2, 3, 4, 5, 6]
+    assert requests[0]["points"][0]["section"] == "Opening"
+
+
+def test_rating_is_skipped_when_it_cannot_change_the_claims():
+    def unexpected(**_request):
+        raise AssertionError("No rating call is needed")
+
+    assert len(extract_claims("release", _unrated_areas(), 6, llm=unexpected)) == 6
+    rated = _unrated_areas()
+    rated["sections"][0]["key_points"][3]["importance"] = 2
+    claims = extract_claims("release", rated, 1, llm=unexpected)
+    assert claims[0]["text"] == "Invented point 3."
+
+
+@pytest.mark.parametrize("picks", [[], None, [{"id": 0, "importance": 2}]])
+def test_rating_without_usable_picks_fails(picks):
+    with pytest.raises(NoveltyError, match="usable points"):
+        extract_claims(
+            "release",
+            _unrated_areas(),
+            2,
+            llm=lambda **_: {"text": json.dumps({"picks": picks})},
+        )
+
+
 def test_translated_variants_stay_scoped_and_citations_are_claim_local():
     claims = extract_claims(
         "release",

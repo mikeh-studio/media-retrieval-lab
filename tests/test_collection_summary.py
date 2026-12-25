@@ -404,7 +404,7 @@ def test_collection_route_uses_cached_key_areas_and_processor(monkeypatch):
     service._llm_text_response = llm
     monkeypatch.setattr(local_api, "SERVICE", service)
     request = {"source_ids": IDS[:2], "language": "en", "focus": "Lids",
-               "provider": "chatgpt", "model": "gpt-5.4-mini"}
+               "provider": "chatgpt", "model": "gpt-6-luna"}
     assert _request("POST", ROUTE, {**request, "source_ids": [IDS[0], "other"]})[0] == 404
     assert _request("POST", ROUTE, {**request, "language": "bad"})[0] == 400
     assert _request("POST", ROUTE, {**request, "source_ids": [IDS[0]]})[0] == 400

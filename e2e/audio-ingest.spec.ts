@@ -127,15 +127,15 @@ for (const local of [true, false]) {
     await page.route("**/v1/llm-options", (route) => route.fulfill({
       json: { providers: { chatgpt: { default: "fixture", models: [] } } },
     }));
-    await page.route("**/v1/summaries/key-areas", (route) => route.fulfill({
-      json: {
+    await page.route("**/v1/summaries/key-areas/jobs", (route) => route.fulfill({
+      json: { ok: true, job: { job_id: "job1", status: "completed", result: {
         overview: { tldr: "The paper kite folds flat." },
         quality: { citation_validity: 1, section_coverage: 1, repaired_boundaries: 0 },
         sections: [{
           start_line: 1, end_line: 1, start: 1.25, end: 3.5, title: "Folding",
           summary: "Fold the kite.", key_points: [],
         }],
-      },
+      } } },
     }));
 
     await page.goto("/index.html#/key-areas");

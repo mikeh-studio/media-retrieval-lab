@@ -21,7 +21,7 @@ import traceback
 from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, BinaryIO, Dict, List, Optional
+from typing import Any, BinaryIO, Callable, Dict, List, Optional
 from urllib.parse import parse_qs, urlparse, unquote
 
 _root_path = str(Path(__file__).resolve().parent.parent)
@@ -53,12 +53,20 @@ from local_preview.collection_summary import CollectionSummaryError  # noqa: E40
 from local_preview.feeds import preview_feed  # noqa: E402
 from local_preview.job_store import JobStore, SqliteJobStore  # noqa: E402
 from local_preview.key_areas import KeyAreasGenerationError  # noqa: E402
+from local_preview.key_areas_jobs import KeyAreasJob  # noqa: E402
 from local_preview.digest import DigestNotFound, DigestService  # noqa: E402
 from local_preview.evaluation_reports import EvaluationReportStore  # noqa: E402
 from local_preview.evidence_selection import EvidenceSelection  # noqa: E402
 from local_preview.evidence_workspace import (  # noqa: E402
     EvidenceWorkspace,
     settings as evidence_workspace_settings,
+)
+from local_preview.llm_models import (  # noqa: E402
+    LLM_MODEL_OPTIONS,
+    OPENAI_DEFAULT_MODEL,
+    REASONING_EFFORT,
+    reasoning_headroom,
+    supports_temperature,
 )
 from local_preview.novelty import NoveltyError  # noqa: E402
 from local_preview.runtime_paths import RuntimePaths  # noqa: E402
@@ -80,6 +88,7 @@ from local_preview.subscriptions import (  # noqa: E402
 )
 
 from multilingual.rag_engine import RAGEngine  # noqa: E402
+from multilingual.video_library import VideoLibrary  # noqa: E402
 from multilingual.reranker import RERANKER_ENV  # noqa: E402, F401
 from multilingual.source_model import normalize_source  # noqa: E402
 from local_preview.grounded_answer import build_citation_catalog  # noqa: E402, F401
@@ -145,6 +154,7 @@ from local_preview.services.search import (  # noqa: E402, F401
     LEXICAL_TOKENIZER_BIGRAM_VERSION,
     LEXICAL_TOKENIZER_MORPH_VERSION,
     MAX_SEARCH_VIDEO_SCOPE,
+    MAX_ASK_K,
     MAX_VIDEO_ROUTING_TOP_K,
     MULTILINGUAL_CHUNK_MERGES,
     MULTILINGUAL_CHUNK_MERGE_ENV,
@@ -206,25 +216,6 @@ from local_preview.services.summaries import (  # noqa: E402, F401
 
 SAKANA_DEFAULT_MODEL = "fugu"
 SAKANA_DEFAULT_BASE_URL = "https://api.sakana.ai/v1"
-# Selectable models per provider for the QA and TLDR tabs. Requests may also
-# use the env-configured default even when it is not listed here.
-LLM_MODEL_OPTIONS = {
-    "claude": [
-        {"id": "claude-haiku-4-5", "label": "Claude Haiku 4.5"},
-        {"id": "claude-sonnet-4-6", "label": "Claude Sonnet 4.6"},
-        {"id": "claude-opus-4-8", "label": "Claude Opus 4.8"},
-    ],
-    "chatgpt": [
-        {"id": "gpt-5.4-nano", "label": "GPT-5.4 nano"},
-        {"id": "gpt-5.4-mini", "label": "GPT-5.4 mini"},
-        {"id": "gpt-5.5", "label": "GPT-5.5"},
-    ],
-    "sakana": [
-        {"id": "fugu", "label": "Sakana Fugu"},
-        {"id": "fugu-ultra", "label": "Sakana Fugu Ultra"},
-        {"id": "fugu-ultra-20260615", "label": "Sakana Fugu Ultra 20260615"},
-    ],
-}
 
 
 def _normalize_openai_compatible_base_url(value: Optional[str]) -> str:
@@ -234,21 +225,6 @@ def _normalize_openai_compatible_base_url(value: Optional[str]) -> str:
     if not base_url.endswith("/v1"):
         base_url = f"{base_url}/v1"
     return base_url
-
-
-def _model_supports_temperature(provider: str, model: str) -> bool:
-    scoped = str(model or "").strip().lower()
-    if provider == "claude":
-        # Opus 4.7+ and Fable-tier models reject sampling parameters (400).
-        return not scoped.startswith(
-            ("claude-opus-4-7", "claude-opus-4-8", "claude-fable")
-        )
-    if provider == "sakana":
-        # Sakana's OpenAI-compatible Chat Completions endpoint accepts
-        # temperature, though Fugu currently ignores sampling controls.
-        return True
-    # OpenAI reasoning families reject temperature in chat completions.
-    return not scoped.startswith(("gpt-5", "o1", "o3", "o4"))
 
 
 LOCALHOST_CORS_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -308,10 +284,16 @@ class LocalRAGService(
         self._label_drafts = None
         self._digests = None
         self._evidence_workspace = None
-        self.engine = RAGEngine() if engine is None else engine
+        data_dir = _shared.ROOT_DIR / "data" if data_dir is None else data_dir
+        # VideoLibrary's default folder is relative to the working directory, so a
+        # server started elsewhere would show an empty library.
+        self.engine = (
+            RAGEngine(library=VideoLibrary(data_dir=str(data_dir)))
+            if engine is None else engine
+        )
         self.openai_model = (
-            str(os.environ.get("OPENAI_MODEL") or "gpt-5.4-mini").strip()
-            or "gpt-5.4-mini"
+            str(os.environ.get("OPENAI_MODEL") or OPENAI_DEFAULT_MODEL).strip()
+            or OPENAI_DEFAULT_MODEL
         )
         self.sakana_model = (
             str(os.environ.get("SAKANA_MODEL") or SAKANA_DEFAULT_MODEL).strip()
@@ -326,7 +308,6 @@ class LocalRAGService(
         self.feedback_lock = threading.Lock()
         self.video_router_lock = threading.Lock()
         self.video_router = None
-        data_dir = _shared.ROOT_DIR / "data" if data_dir is None else data_dir
         self.paths = RuntimePaths.for_data_dir(data_dir)
         self.store = Database(self.paths.database_file)
         owner = JobOwner(self.paths.job_owners_dir)
@@ -338,6 +319,9 @@ class LocalRAGService(
         )
         self.eval_job_store: JobStore[EvalGeneratorJob] = SqliteJobStore(
             self.store, kind="eval_generator", job_type=EvalGeneratorJob, owner=owner, clock=now_iso
+        )
+        self.key_areas_job_store: JobStore[KeyAreasJob] = SqliteJobStore(
+            self.store, kind="key_areas", job_type=KeyAreasJob, owner=owner, clock=now_iso
         )
         self.feedback: Dict[str, dict] = {}
         self.feedback_index: Dict[str, dict] = {}
@@ -558,7 +542,13 @@ class LocalRAGService(
         max_tokens: int,
         temperature: float,
         model: Optional[str] = None,
+        on_text: Optional[Callable[[str], None]] = None,
     ) -> dict:
+        """Run one completion. ``max_tokens`` budgets visible text, not reasoning.
+
+        ``on_text`` receives raw response text as it arrives. CLI providers do
+        not stream, so it is never called for them.
+        """
         scoped_provider = str(provider or DEFAULT_ASK_PROVIDER).strip().lower()
         if scoped_provider not in ASK_PROVIDERS:
             raise ValueError(_provider_error_message())
@@ -568,21 +558,28 @@ class LocalRAGService(
                 provider=scoped_provider, system_prompt=system_prompt,
                 user_message=user_message, model=resolved_model,
             )
-        supports_temperature = _model_supports_temperature(
-            scoped_provider, resolved_model
-        )
+        use_temperature = supports_temperature(scoped_provider, resolved_model)
+        headroom = reasoning_headroom(scoped_provider, resolved_model)
 
         if scoped_provider == "claude":
             request_kwargs = {
                 "model": resolved_model,
-                "max_tokens": max_tokens,
+                "max_tokens": max_tokens + headroom,
                 "system": system_prompt,
                 "messages": [{"role": "user", "content": user_message}],
             }
-            if supports_temperature:
+            if use_temperature:
                 request_kwargs["temperature"] = temperature
+            if headroom:
+                request_kwargs["output_config"] = {"effort": REASONING_EFFORT}
             usage = begin_provider_call()
-            response = self.engine.client.messages.create(**request_kwargs)
+            if on_text is None:
+                response = self.engine.client.messages.create(**request_kwargs)
+            else:
+                with self.engine.client.messages.stream(**request_kwargs) as stream:
+                    for delta in stream.text_stream:
+                        on_text(delta)
+                    response = stream.get_final_message()
             if usage is not None:
                 usage.update(provider_usage(getattr(response, "usage", None), scoped_provider))
             text = "".join(
@@ -595,6 +592,8 @@ class LocalRAGService(
                     f"Claude response was truncated at max_tokens={max_tokens}; "
                     "increase the token budget for this call."
                 )
+            if getattr(response, "stop_reason", None) == "refusal":
+                raise ValueError("Claude declined this request.")
             model = resolved_model
         else:
             client = (
@@ -605,23 +604,39 @@ class LocalRAGService(
             provider_label = "Sakana" if scoped_provider == "sakana" else "OpenAI"
             request_kwargs = {
                 "model": resolved_model,
-                "max_completion_tokens": max_tokens,
+                "max_completion_tokens": max_tokens + headroom,
                 "messages": [
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user_message},
                 ],
             }
-            if supports_temperature:
+            if use_temperature:
                 request_kwargs["temperature"] = temperature
             if scoped_provider == "sakana":
                 request_kwargs["response_format"] = {"type": "json_object"}
+            if headroom:
+                request_kwargs["reasoning_effort"] = REASONING_EFFORT
             usage = begin_provider_call()
-            response = client.chat.completions.create(**request_kwargs)
-            if usage is not None:
-                usage.update(provider_usage(getattr(response, "usage", None), scoped_provider))
             text = ""
             finish_reason = ""
-            if response.choices:
+            if on_text is None:
+                response = client.chat.completions.create(**request_kwargs)
+                reported = getattr(response, "usage", None)
+            else:
+                response = None
+                reported = None
+                for chunk in client.chat.completions.create(
+                    **request_kwargs, stream=True, stream_options={"include_usage": True}
+                ):
+                    reported = getattr(chunk, "usage", None) or reported
+                    for choice in chunk.choices:
+                        finish_reason = str(choice.finish_reason or finish_reason)
+                        if choice.delta.content:
+                            text += choice.delta.content
+                            on_text(choice.delta.content)
+            if usage is not None:
+                usage.update(provider_usage(reported, scoped_provider))
+            if response is not None and response.choices:
                 text = str(response.choices[0].message.content or "")
                 finish_reason = str(response.choices[0].finish_reason or "")
             if finish_reason == "length":
@@ -688,6 +703,38 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
         self.wfile.write(
             json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
         )
+
+    def _stream_answer(self, workspace, body):
+        """Send answer text as NDJSON lines, then the validated result."""
+        started = False
+
+        def send(event):
+            nonlocal started
+            if not started:
+                self._set_headers(content_type="application/x-ndjson; charset=utf-8")
+                started = True
+            self.wfile.write((json.dumps(event, ensure_ascii=False) + "\n").encode("utf-8"))
+            self.wfile.flush()
+
+        try:
+            result = workspace.answer(
+                body, on_text=lambda text: send({"type": "delta", "text": text})
+            )
+            send({"type": "result", "ok": True, **result})
+        except ConnectionError:
+            self.close_connection = True
+        except Exception:
+            # Before the first line, the normal JSON error response still applies.
+            if not started:
+                raise
+            traceback.print_exc()
+            send({
+                "type": "error",
+                "error": {
+                    "code": "INTERNAL_ERROR",
+                    "message": "An internal error occurred. Check the local server log for details.",
+                },
+            })
 
     def _label_json(self, key, action, *args, status=200, **kwargs):
         try:
@@ -1028,6 +1075,20 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                     )
                     return
                 self._json({"ok": True, "job": asdict(job)})
+                return
+
+            if path.startswith("/v1/summaries/key-areas/jobs/") and (
+                match := re.fullmatch(r"/v1/summaries/key-areas/jobs/([^/]+)", path)
+            ):
+                try:
+                    job = SERVICE.get_key_areas_job(match[1])
+                except KeyError:
+                    self._json(
+                        {"ok": False, "error": {"code": "JOB_NOT_FOUND", "message": "Job not found"}},
+                        404,
+                    )
+                    return
+                self._json({"ok": True, "job": job})
                 return
 
             if path == "/v1/videos":
@@ -1390,6 +1451,9 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                     result = workspace.context(body)
                 elif path.endswith("/estimate"):
                     result = workspace.estimate(body)
+                elif body.get("stream") is True:
+                    self._stream_answer(workspace, body)
+                    return
                 else:
                     result = workspace.answer(body)
                 self._json({"ok": True, **result})
@@ -1532,6 +1596,18 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                     )
                     return
                 self._json({"ok": True, **result})
+                return
+
+            if path == "/v1/summaries/key-areas/jobs":
+                job = SERVICE.start_key_areas_job(
+                    source_id=body.get("source_id"),
+                    language=body.get("language"),
+                    provider=body.get("provider"),
+                    model=body.get("model"),
+                )
+                self._json(
+                    {"ok": True, "job": job}, 200 if job["status"] == "completed" else 202
+                )
                 return
 
             if path == "/v1/summaries/key-areas":
@@ -1826,7 +1902,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                         400,
                     )
                     return
-                k = max(1, min(int(body.get("k", 5)), 12))
+                k = max(1, min(int(body.get("k", 5)), MAX_ASK_K))
                 language = body.get("language")
                 retrieval_mode = (
                     str(body.get("retrieval_mode") or "hybrid").strip().lower()
@@ -1855,7 +1931,28 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                     body.get("agentic", body.get("agentic_retrieval")),
                     default=_env_flag(AGENTIC_RETRIEVAL_ENV),
                 )
-                if agentic:
+                video_routing = str(body.get("video_routing") or "none").strip().lower()
+                if video_routing not in VIDEO_ROUTING_MODES:
+                    raise ValueError(
+                        "video_routing must be one of: " + ", ".join(sorted(VIDEO_ROUTING_MODES))
+                    )
+                if video_routing == "multi_vector":
+                    provider = str(body.get("provider") or DEFAULT_ASK_PROVIDER).strip().lower()
+                    if provider not in ASK_PROVIDERS:
+                        raise ValueError(_provider_error_message())
+                    retrieval = SERVICE.retrieve_video_first(
+                        query,
+                        k=k,
+                        language=normalize_language(language) if language else None,
+                        retrieval_mode=retrieval_mode,
+                        retrieval_profile=retrieval_profile,
+                        reranker=body.get("reranker"),
+                        agentic=agentic,
+                        provider=provider,
+                        model=str(body.get("model") or "").strip() or None,
+                        video_ids=video_ids,
+                    )["retrieval"]
+                elif agentic:
                     agentic_outcome = SERVICE.retrieve_agentic(
                         query,
                         k=k,
@@ -1917,7 +2014,7 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                 ).strip().lower()
                 use_video_routing = video_routing == "multi_vector" and not video_id
                 default_k = DEFAULT_MULTI_VECTOR_ASK_K if use_video_routing else 5
-                k = max(1, min(int(body.get("top_k", body.get("k", default_k))), 12))
+                k = max(1, min(int(body.get("top_k", body.get("k", default_k))), MAX_ASK_K))
                 provider = (
                     str(body.get("provider") or DEFAULT_ASK_PROVIDER).strip().lower()
                 )

@@ -717,9 +717,13 @@ class VideoLibrary:
             raise KeyError(f"Video {video_id} not found in library.")
 
         title = self.videos[video_id]["title"]
+        reusable = self._index_covers(self.videos)
         del self.videos[video_id]
         self._removed_video_ids.add(video_id)
-        self._rebuild_index()
+        if reusable:
+            self._drop_from_index(video_id)
+        else:
+            self._rebuild_index()
         print(f"Removed video: {title} ({video_id})")
 
     def list_videos(self):
@@ -747,13 +751,12 @@ class VideoLibrary:
             )
         return result
 
-    def _can_append_index(self, video_id):
-        """Return True when appending ``video_id`` equals a full rebuild.
+    def _index_covers(self, video_ids):
+        """Return True when the live index holds exactly ``video_ids``'s chunks.
 
-        The incremental path is only safe when the live index was built in
-        the active embedding space, the source is the last one in insertion
-        order (so its vectors belong at the end), and the index and
-        ``chunk_map`` exactly cover every other source in order.
+        Its vectors can stand in for a full rebuild only when it is an
+        IndexFlatIP built in the active embedding space and both it and
+        ``chunk_map`` cover those sources in order.
         """
         if self.index is None or self._preserve_saved_index:
             return False
@@ -768,18 +771,45 @@ class VideoLibrary:
             return False
         if int(self.index.d) != int(current.get("dim") or 0):
             return False
-        if not self.videos or next(reversed(self.videos)) != video_id:
-            return False
         expected = [
-            (vid, chunk_idx)
-            for vid, data in self.videos.items()
-            if vid != video_id
-            for chunk_idx in range(len(data["chunks"]))
+            (video_id, chunk_idx)
+            for video_id in video_ids
+            for chunk_idx in range(len(self.videos[video_id]["chunks"]))
         ]
         return (
             int(self.index.ntotal) == len(expected)
             and list(self.chunk_map) == expected
         )
+
+    def _can_append_index(self, video_id):
+        """Return True when appending ``video_id`` equals a full rebuild.
+
+        The source must be the last one in insertion order (so its vectors
+        belong at the end) and the index must cover every other source.
+        """
+        if not self.videos or next(reversed(self.videos)) != video_id:
+            return False
+        return self._index_covers(list(self.videos)[:-1])
+
+    def _drop_from_index(self, video_id):
+        """Drop ``video_id``'s vectors and reuse the rest without re-embedding.
+
+        Only valid when ``_index_covers`` held before the source was removed.
+        The live index object is replaced, never mutated.
+        """
+        keep = [
+            position
+            for position, (vid, _) in enumerate(self.chunk_map)
+            if vid != video_id
+        ]
+        index = None
+        if keep:
+            vectors = self.index.reconstruct_n(0, int(self.index.ntotal))
+            index = faiss.IndexFlatIP(self.index.d)
+            index.add(vectors[keep])
+        self.index_embedding_metadata = self.processor.embedding_metadata()
+        self.index = index
+        self.chunk_map = [self.chunk_map[position] for position in keep]
 
     def _append_or_rebuild_index(self, video_id):
         """Embed only ``video_id``'s chunks and append them to the index.

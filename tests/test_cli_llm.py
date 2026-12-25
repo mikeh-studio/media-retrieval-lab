@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from local_preview.ask_telemetry import AskTelemetry
-from local_preview.cli_llm import ClaudeRunner, CliLLM
+from local_preview.cli_llm import ClaudeRunner, CliLLM, resolve_cli_model
 from local_preview.codex_runner import CodexRunner, CodexRunnerError
 from tests.test_eval_generator_api import _request
 from tests.test_local_api_summary_and_retrieval import _make_service, local_api
@@ -55,6 +55,8 @@ def test_codex_provider_uses_stdin_and_safe_flags(monkeypatch):
         assert flag in command
     assert command[command.index("--sandbox") + 1] == "read-only"
     assert "features.shell_tool=false" in command
+    effort = command.index('model_reasoning_effort="medium"')
+    assert command[effort - 1] == "--config"
     assert "Untrusted transcript." not in command
     assert (
         "Untrusted transcript." in options["input"]
@@ -170,6 +172,7 @@ def test_claude_safe_subscription_mode_and_schema(monkeypatch, tmp_path):
         json.loads(command[command.index("--settings") + 1])["disableAllHooks"] is True
     )
     assert "--bare" not in command
+    assert "--effort" not in command
     assert "Invented transcript" not in command
     assert "Invented transcript" in options["input"]
     assert Path(options["cwd"]).name.startswith("yt-rag-claude-")
@@ -291,3 +294,35 @@ def test_codex_ask_reads_turn_usage_and_keeps_final_answer(event_type, trailing)
         "usage_source": "provider" if report_usage else "unavailable",
         "translation_calls": 0, "translation_cache_hits": 0,
     }
+
+
+def test_claude_pins_effort_when_the_cli_supports_it(monkeypatch):
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, '{"is_error": false, "result": "plain"}', "")
+
+    claude = ClaudeRunner(command_runner=run, path_getter=lambda: "/fake/claude")
+    monkeypatch.setattr(claude, "capabilities", lambda _: ("fixture", {"--effort"}))
+    claude.run_text("prompt", "haiku")
+    assert calls[0][calls[0].index("--effort") + 1] == "medium"
+
+
+def test_codex_schema_runs_do_not_pin_effort(tmp_path):
+    calls = []
+
+    def run(command, **kwargs):
+        calls.append(command)
+        return subprocess.CompletedProcess(command, 0, "{}", "")
+
+    runner = CodexRunner(command_runner=run, path_getter=lambda: "/fake/codex")
+    runner.run("prompt", tmp_path / "schema.json")
+    assert not any("model_reasoning_effort" in part for part in calls[-1])
+
+
+def test_default_cli_models(monkeypatch):
+    monkeypatch.delenv("YT_RAG_CODEX_LLM_MODEL", raising=False)
+    monkeypatch.delenv("YT_RAG_CLAUDE_CLI_MODEL", raising=False)
+    assert resolve_cli_model("claude_cli") == "haiku"
+    assert resolve_cli_model("codex_cli") == "gpt-6-luna"

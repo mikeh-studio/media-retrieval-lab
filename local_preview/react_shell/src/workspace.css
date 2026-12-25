@@ -59,6 +59,19 @@
 .workspace-scope details input {
   width: 65px;
 }
+.workspace-scope details .workspace-toggle input {
+  width: auto;
+}
+.workspace-improvement {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  color: #aeb7c8;
+}
+.workspace-improvement:not(:empty) {
+  margin-top: 12px;
+}
 .workspace-chip {
   display: inline-flex;
   align-items: center;
@@ -169,7 +182,8 @@
   padding: 16px 0;
   border-bottom: 1px solid #282d34;
 }
-.workspace-passage a {
+.workspace-passage a,
+.workspace-answer a {
   color: #55baff;
 }
 .workspace-passage a:focus-visible {

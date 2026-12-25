@@ -4,20 +4,12 @@ import { audioPlayback, remoteTimingNote } from "../../web/audio-playback.js";
 
 const FALLBACK_LLM_PROVIDER_OPTIONS = {
   chatgpt: {
-    default: "gpt-5.4-mini",
-    models: [
-      { id: "gpt-5.4-nano", label: "GPT-5.4 nano" },
-      { id: "gpt-5.4-mini", label: "GPT-5.4 mini" },
-      { id: "gpt-5.5", label: "GPT-5.5" },
-    ],
+    default: "gpt-6-luna",
+    models: [{ id: "gpt-6-luna", label: "GPT-6 Luna" }],
   },
   claude: {
-    default: "",
-    models: [
-      { id: "claude-haiku-4-5", label: "Claude Haiku 4.5" },
-      { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" },
-      { id: "claude-opus-4-8", label: "Claude Opus 4.8" },
-    ],
+    default: "claude-haiku-5-5",
+    models: [{ id: "claude-haiku-5-5", label: "Claude Haiku 5.5" }],
   },
   sakana: {
     default: "fugu",

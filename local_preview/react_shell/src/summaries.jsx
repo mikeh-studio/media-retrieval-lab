@@ -76,6 +76,72 @@ function useSummary(endpoint) {
   return { result, error, busy, clear, generate };
 }
 
+const POLL_MS = 2000;
+
+function useKeyAreasJob() {
+  const [job, setJob] = useState(null);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const run = useRef(0);
+  useEffect(() => () => { run.current += 1; }, []);
+
+  function clear() {
+    run.current += 1;
+    setJob(null);
+    setError("");
+    setBusy(false);
+  }
+
+  async function generate(body) {
+    clear();
+    const id = run.current;
+    setBusy(true);
+    try {
+      let next = (await apiRequest("/v1/summaries/key-areas/jobs", { method: "POST", body })).job;
+      let failures = 0;
+      while (id === run.current) {
+        setJob(next);
+        if (next.status === "failed") {
+          setError(next.error?.message || "Key areas could not be generated.");
+        }
+        if (next.status !== "queued" && next.status !== "running") break;
+        await new Promise((resolve) => setTimeout(resolve, POLL_MS));
+        if (id !== run.current) return;
+        try {
+          next = (await apiRequest(`/v1/summaries/key-areas/jobs/${encodeURIComponent(next.job_id)}`)).job;
+          failures = 0;
+        } catch (failure) {
+          failures += 1;
+          if (failures > 1) throw failure;
+        }
+      }
+    } catch (failure) {
+      if (id === run.current) setError(errorInfo(failure).userMessage);
+    }
+    if (id === run.current) setBusy(false);
+  }
+
+  const result = job?.status === "completed" ? job.result : null;
+  // The form stays editable while the job runs; a change stops the polling.
+  return { job, result, error, busy, locked: false, clear, generate };
+}
+
+function JobProgress({ job }) {
+  const { stage, windows_done: done, windows_total: total } = job || {};
+  const reading = stage === "windows" && total > 0;
+  const label = reading
+    ? `Reading part ${Math.min(done + 1, total)} of ${total}`
+    : stage === "merge"
+      ? "Combining sections"
+      : "Starting…";
+  return (
+    <div className="summary-progress">
+      <p role="status">{label}</p>
+      <progress aria-label="Key areas progress" {...(reading ? { value: done, max: total } : {})} />
+    </div>
+  );
+}
+
 function SummaryForm({ children, action, disabled, summary, onGenerate }) {
   const providerOptions = useLlmProviderOptions();
   const [language, setLanguage] = useState("en");
@@ -91,7 +157,7 @@ function SummaryForm({ children, action, disabled, summary, onGenerate }) {
 
   return (
     <form onSubmit={submit} onChange={summary.clear}>
-      <fieldset className="summary-form grid" disabled={summary.busy}>
+      <fieldset className="summary-form grid" disabled={summary.locked ?? summary.busy}>
         {children}
         <label>
           <span>Output language</span>
@@ -218,7 +284,7 @@ export function KeyAreasPage() {
   const { videos, loading, error } = useSummaryVideos();
   const [sourceId, setSourceId] = useState(() => readLocalStorage(LAST_VIDEO_KEY));
   const video = videos.find((row) => row.video_id === sourceId) || videos[0];
-  const summary = useSummary("/v1/summaries/key-areas");
+  const summary = useKeyAreasJob();
 
   function generate(settings) {
     writeLocalStorage(LAST_VIDEO_KEY, video.video_id);
@@ -240,6 +306,7 @@ export function KeyAreasPage() {
             </select>
           </label>
         </SummaryForm>
+        {summary.busy ? <JobProgress job={summary.job} /> : null}
         {error ? <p className="search-summary" role="alert">Could not load indexed videos. {error}</p> : null}
       </section>
       {summary.result ? <KeyAreasResult result={summary.result} video={video} /> : null}

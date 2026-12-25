@@ -118,3 +118,5 @@ transactions short and innermost. Job callbacks must never touch the store.
 | `feedback_lock` | search feedback writes, cache and index replacement | no |
 | `lock` | lazy creation of the eval generator, label drafts, digests, evidence workspace and audio queue | no |
 | `search._LEXICAL_INDEX_LOCK` | lexical index build | no |
+| `key_areas_jobs._START_LOCK` | finding or queueing a key-areas job | no |
+| `key_areas_jobs._RUN_LOCK` | running one key-areas job at a time | no |

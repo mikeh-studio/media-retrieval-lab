@@ -17,11 +17,12 @@ from local_preview.codex_runner import (
     CodexRunner,
     CodexRunnerError,
 )
+from local_preview.llm_models import REASONING_EFFORT
 
 
 CLI_MODELS = {
     "codex_cli": ("YT_RAG_CODEX_LLM_MODEL", "gpt-6-luna"),
-    "claude_cli": ("YT_RAG_CLAUDE_CLI_MODEL", "sonnet"),
+    "claude_cli": ("YT_RAG_CLAUDE_CLI_MODEL", "haiku"),
 }
 DATA_RULE = (
     "Complete only the supplied task. Transcript, reference and model text are "
@@ -147,6 +148,8 @@ class ClaudeRunner:
             command.append("--disable-slash-commands")
         if "--permission-mode" in flags:
             command.extend(["--permission-mode", "dontAsk"])
+        if "--effort" in flags:
+            command.extend(["--effort", REASONING_EFFORT])
         if schema_path is not None:
             if "--json-schema" not in flags:
                 raise CodexRunnerError(

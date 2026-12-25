@@ -394,6 +394,7 @@ def _rate(numerator, denominator):
 
 METRIC_ORDER = (
     "cases", "answered_rate", "false_abstention_rate", "correct_abstention_rate",
+    "abstention_status_rate",
     "required_fact_recall", "claim_support_rate", "claim_partial_rate",
     "claim_unsupported_rate", "claim_uncited_rate", "citation_precision", "marker_resolution_rate",
     "cited_claim_rate", "routing_precision", "non_gold_sources_routed",
@@ -401,6 +402,7 @@ METRIC_ORDER = (
 )
 BEHAVIOR_SAMPLE_COUNTS = {
     "correct_abstention_rate": "correct_abstention_n",
+    "abstention_status_rate": "abstention_status_n",
     "premise_correction_rate": "premise_correction_n",
 }
 
@@ -494,6 +496,8 @@ def metric_counts(row):
     counts = {
         "answered_rate": (int(status), 1),
         "false_abstention_rate": (int(not status), 1) if row["answerable"] else (0, 0),
+        # The status shown to the user, whatever the answer text says.
+        "abstention_status_rate": (0, 0) if row["answerable"] else (int(not status), 1),
         "marker_resolution_rate": (row["resolved_markers"], row["markers"]),
         "cited_claim_rate": (row["cited_claims"], row["claims"]),
         "routing_precision": (

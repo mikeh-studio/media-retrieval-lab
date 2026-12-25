@@ -21,6 +21,8 @@ from multilingual.youtube_metadata import YOUTUBE_INGEST_PAUSE_SECONDS
 
 RUNTIME_DIR = Path(__file__).resolve().parents[1] / "data" / "runtime"
 MAX_AUTO_INGESTS = 5
+RETRY_EVERY = timedelta(days=1)
+RETRY_FOR = timedelta(days=7)
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 EDITABLE = {
     "url", "kind", "language", "auto_ingest", "title_include",
@@ -248,6 +250,15 @@ class SubscriptionStore:
             self._save_releases(releases)
         return changed
 
+    def _should_retry(self, row):
+        """Try a failed release daily for a week, such as a video without captions yet."""
+        now = self.clock()
+        return (
+            row["status"] == "failed"
+            and now - _utc_date(row["updated_at"]) >= RETRY_EVERY
+            and now - _utc_date(row["discovered_at"]) <= RETRY_FOR
+        )
+
     def _apply_outcome(self, row, outcome):
         row.update({
             key: outcome[key]
@@ -284,8 +295,10 @@ class SubscriptionStore:
             ]
             in_flight = sum(row["status"] == "ingesting" for row in rows)
             pending = [row for row in rows if row["status"] == "pending"]
+            retries = [row for row in rows if self._should_retry(row)]
             attempted, changed = self._drain(
-                state, subscription, releases, pending, dry_run, patterns, MAX_AUTO_INGESTS - in_flight,
+                state, subscription, releases, pending + retries, dry_run, patterns,
+                MAX_AUTO_INGESTS - in_flight,
             )
             reported = {row["external_id"]: row for row in discovered + reconciled + changed}
             backoff = state["youtube_backoff"] if subscription["kind"] == "youtube" else None

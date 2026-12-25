@@ -1,7 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
-import { apiRequest, formatRange, safeExternalUrl } from "./lab.jsx";
+import {
+  apiRequest,
+  apiStreamRequest,
+  formatRange,
+  safeExternalUrl,
+} from "./lab.jsx";
 import { SEARCH_SCOPE_HANDOFF_KEY } from "./library.jsx";
-import { readPreferences } from "./settings.jsx";
+import { readPreferences, usablePreferences } from "./settings.jsx";
 
 function initialScope() {
   try {
@@ -29,6 +34,23 @@ function key(row) {
 function ref(row) {
   return { video_id: row.video_id, chunk_index: row.chunk_index };
 }
+function resultsOf(response) {
+  return Array.isArray(response?.results) ? response.results : [];
+}
+// Rounds up, so the figure shown stays an upper bound.
+function formatCost(cost) {
+  const digits = Math.max(2, 1 - Math.floor(Math.log10(cost)));
+  const scale = 10 ** digits;
+  return `$${(Math.ceil(cost * scale - 1e-9) / scale).toFixed(digits)}`;
+}
+function translationNote(response) {
+  const expansion =
+    response?.retrieval_details?.video_routing?.query_expansion;
+  if (expansion?.translation_applied) return "Improved with a translated query";
+  if (expansion?.error)
+    return "Translation failed. Results use your original query.";
+  return "Searched across languages.";
+}
 
 export function FindWorkspace() {
   const [videos, setVideos] = useState([]);
@@ -41,7 +63,10 @@ export function FindWorkspace() {
     profile: "baseline_rrf",
     reranker: "none",
     k: 5,
+    acrossLanguages: true,
   });
+  const [improvement, setImprovement] = useState(null);
+  const [draft, setDraft] = useState(null);
   const [rows, setRows] = useState([]);
   const [selected, setSelected] = useState([]);
   const [snapshot, setSnapshot] = useState(null);
@@ -53,10 +78,12 @@ export function FindWorkspace() {
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [active, setActive] = useState("");
+  // revision changes with the search itself; action with anything done to it.
   const revision = useRef(0);
+  const action = useRef(0);
+  const touched = useRef(false);
   const estimateRef = useRef(null);
   const answerRef = useRef(null);
-  const prefs = readPreferences();
   useEffect(() => {
     (answer
       ? answerRef.current
@@ -75,10 +102,15 @@ export function FindWorkspace() {
     return () => {
       live = false;
       revision.current += 1;
+      action.current += 1;
     };
   }, []);
   function invalidate(clearRows = true) {
     revision.current += 1;
+    action.current += 1;
+    touched.current = false;
+    setImprovement(null);
+    setDraft(null);
     setSnapshot(null);
     setEstimate(null);
     setAnswer(null);
@@ -95,8 +127,9 @@ export function FindWorkspace() {
   useEffect(() => {
     function preferencesChanged(event) {
       if (event.key === "youtube-rag-workspace-preferences-v1") {
-        revision.current += 1;
+        action.current += 1;
         setLoading(false);
+        setDraft(null);
         setEstimate(null);
         setAnswer(null);
         setAck(false);
@@ -115,56 +148,116 @@ export function FindWorkspace() {
       );
     } catch (_) {}
   }
+  function snapshotFor(config, found) {
+    return apiRequest("/v1/evidence/snapshots", {
+      method: "POST",
+      body: {
+        query: config.query,
+        video_ids: scope.length
+          ? scope
+          : videos.map((v) => String(v.video_id)),
+        config,
+        passages: found.map(ref),
+      },
+    });
+  }
+  function show(snap) {
+    const passages = snap.passages || [];
+    setSnapshot(snap);
+    setRows(passages);
+    setSelected(passages.map(key));
+    setActive(passages.length ? key(passages[0]) : "");
+  }
   async function search(e) {
     e.preventDefault();
     if (!query.trim()) return;
     invalidate();
     const rev = revision.current;
     setLoading(true);
+    const body = {
+      query: query.trim(),
+      video_ids: scope.length ? scope : undefined,
+      retrieval_mode: run.mode,
+      retrieval_profile: run.mode === "hybrid" ? run.profile : undefined,
+      reranker: run.reranker,
+      k: Number(run.k),
+      feedback_tuning: false,
+    };
     try {
-      const body = {
-        query: query.trim(),
-        video_ids: scope.length ? scope : undefined,
-        retrieval_mode: run.mode,
-        retrieval_profile: run.mode === "hybrid" ? run.profile : undefined,
-        reranker: run.reranker,
-        k: Number(run.k),
-        feedback_tuning: false,
-      };
       const response = await apiRequest("/v1/search", { method: "POST", body });
       if (rev !== revision.current) return;
-      const found = Array.isArray(response?.results) ? response.results : [];
+      const found = resultsOf(response);
       if (response?.retrieval_details?.reranker?.error)
         setError(
           `Search degraded: ${response.retrieval_details.reranker.error}`,
         );
       if (found.length) {
-        const snap = await apiRequest("/v1/evidence/snapshots", {
-          method: "POST",
-          body: {
-            query: body.query,
-            video_ids: scope.length
-              ? scope
-              : videos.map((v) => String(v.video_id)),
-            config: body,
-            passages: found.map(ref),
-          },
-        });
+        const snap = await snapshotFor(body, found);
         if (rev !== revision.current) return;
-        setSnapshot(snap);
-        setRows(snap.passages || []);
-        setSelected((snap.passages || []).map(key));
-        setActive(snap.passages?.length ? key(snap.passages[0]) : "");
+        show(snap);
       }
     } catch (err) {
       if (rev === revision.current) setError(err?.message || String(err));
+      return;
     } finally {
       if (rev === revision.current) setLoading(false);
     }
+    if (run.acrossLanguages) await improve(body, rev);
+  }
+  async function improve(first, rev) {
+    setImprovement({ note: "Improving results across languages…" });
+    try {
+      const { provider, model } = await usablePreferences();
+      if (rev !== revision.current) return;
+      const body = {
+        ...first,
+        video_routing: "multi_vector",
+        k: 20,
+        provider,
+        model: model || undefined,
+      };
+      const response = await apiRequest("/v1/search", { method: "POST", body });
+      if (rev !== revision.current) return;
+      const found = resultsOf(response);
+      if (!found.length) {
+        setImprovement({ note: "No further results across languages." });
+        return;
+      }
+      const snap = await snapshotFor(body, found);
+      if (rev !== revision.current) return;
+      const note = translationNote(response);
+      if (touched.current) {
+        setImprovement({ note: "Improved results are ready.", ready: { snap, note } });
+        return;
+      }
+      show(snap);
+      setImprovement({ note });
+    } catch (_) {
+      if (rev === revision.current)
+        setImprovement({
+          note: "Could not improve results across languages. Showing the first results.",
+        });
+    }
+  }
+  function showImproved() {
+    const { snap, note } = improvement.ready;
+    action.current += 1;
+    setLoading(false);
+    setDraft(null);
+    setEstimate(null);
+    setAnswer(null);
+    setAck(false);
+    setError("");
+    setContexts({});
+    setExpandedContexts({});
+    show(snap);
+    setImprovement({ note });
   }
   function toggle(row) {
-    revision.current += 1;
+    action.current += 1;
+    touched.current = true;
     setLoading(false);
+    setDraft(null);
     setEstimate(null);
     setAnswer(null);
     setAck(false);
@@ -176,6 +269,7 @@ export function FindWorkspace() {
   }
   async function context(row) {
     const id = key(row);
+    touched.current = true;
     if (expandedContexts[id]) {
       setExpandedContexts((prev) => ({ ...prev, [id]: false }));
       return;
@@ -207,10 +301,12 @@ export function FindWorkspace() {
     }
   }
   async function reviewEstimate() {
-    const rev = ++revision.current;
+    const act = ++action.current;
+    touched.current = true;
     const prefsVersion = JSON.stringify(readPreferences());
     setLoading(true);
     setError("");
+    setDraft(null);
     setEstimate(null);
     setAnswer(null);
     setAck(false);
@@ -237,30 +333,31 @@ export function FindWorkspace() {
           passages: chosen.map(ref),
         },
       });
-      if (rev !== revision.current) return;
+      if (act !== action.current) return;
       const ids = (snap.passages || []).map((p) => p.id);
+      const prefs = await usablePreferences();
+      if (act !== action.current) return;
+      const settings = {
+        provider: prefs.provider,
+        model: prefs.model || undefined,
+        max_output_tokens: Number(prefs.max_output_tokens),
+        answer_language:
+          prefs.language === "match" ? undefined : prefs.language,
+      };
       const data = await apiRequest("/v1/evidence/estimate", {
         method: "POST",
-        body: {
-          snapshot_id: snap.snapshot_id,
-          passage_ids: ids,
-          provider: prefs.provider,
-          model: prefs.model || undefined,
-          max_output_tokens: Number(prefs.max_output_tokens),
-          answer_language:
-            prefs.language === "match" ? undefined : prefs.language,
-        },
+        body: { snapshot_id: snap.snapshot_id, passage_ids: ids, ...settings },
       });
       if (
-        rev !== revision.current ||
+        act !== action.current ||
         prefsVersion !== JSON.stringify(readPreferences())
       )
         return;
-      setEstimate({ ...data, snapshot: snap, ids, prefsVersion });
+      setEstimate({ ...data, snapshot: snap, ids, settings, prefsVersion });
     } catch (err) {
-      if (rev === revision.current) setError(err?.message || String(err));
+      if (act === action.current) setError(err?.message || String(err));
     } finally {
-      if (rev === revision.current) setLoading(false);
+      if (act === action.current) setLoading(false);
     }
   }
   async function generate() {
@@ -271,34 +368,36 @@ export function FindWorkspace() {
       setError("Answer defaults changed. Review the estimate again.");
       return;
     }
-    const rev = ++revision.current;
-    const prefsVersion = JSON.stringify(readPreferences());
+    const act = ++action.current;
+    const current = () =>
+      act === action.current &&
+      estimate.prefsVersion === JSON.stringify(readPreferences());
     setLoading(true);
     setError("");
+    setAnswer(null);
+    setDraft("");
     try {
-      const result = await apiRequest("/v1/evidence/answer", {
-        method: "POST",
+      const result = await apiStreamRequest("/v1/evidence/answer", {
         body: {
           snapshot_id: estimate.snapshot.snapshot_id,
           passage_ids: estimate.ids,
           estimate_id: estimate.estimate_id,
           cost_acknowledged: ack,
-          provider: prefs.provider,
-          model: prefs.model || undefined,
-          max_output_tokens: Number(prefs.max_output_tokens),
-          answer_language:
-            prefs.language === "match" ? undefined : prefs.language,
+          ...estimate.settings,
+          stream: true,
+        },
+        onDelta: (text) => {
+          if (current()) setDraft((prev) => (prev || "") + text);
         },
       });
-      if (
-        rev === revision.current &&
-        prefsVersion === JSON.stringify(readPreferences())
-      )
-        setAnswer(result);
+      if (current()) setAnswer(result);
     } catch (err) {
-      if (rev === revision.current) setError(err?.message || String(err));
+      if (act === action.current) setError(err?.message || String(err));
     } finally {
-      if (rev === revision.current) setLoading(false);
+      if (act === action.current) {
+        setDraft(null);
+        setLoading(false);
+      }
     }
   }
   const title = (row) =>
@@ -465,13 +564,24 @@ export function FindWorkspace() {
               <input
                 type="number"
                 min="1"
-                max="12"
+                max="20"
                 value={run.k}
                 onChange={(e) => {
                   invalidate();
                   setRun({ ...run, k: e.target.value });
                 }}
               />
+            </label>
+            <label className="workspace-toggle">
+              <input
+                type="checkbox"
+                checked={run.acrossLanguages}
+                onChange={(e) => {
+                  invalidate();
+                  setRun({ ...run, acrossLanguages: e.target.checked });
+                }}
+              />{" "}
+              Search across languages
             </label>
             <a href="/chunking.html">Index experiments</a>
           </details>
@@ -517,6 +627,22 @@ export function FindWorkspace() {
           {error}
         </div>
       ) : null}
+      <div
+        className="workspace-improvement"
+        role="status"
+        data-testid="search-improvement"
+      >
+        {improvement ? <span>{improvement.note}</span> : null}
+        {improvement?.ready ? (
+          <button
+            className="btn secondary"
+            type="button"
+            onClick={showImproved}
+          >
+            Show improved results
+          </button>
+        ) : null}
+      </div>
       {rows.length ? (
         <div className="workspace-reader">
           <aside>
@@ -580,9 +706,10 @@ export function FindWorkspace() {
                 <section className="workspace-estimate" ref={estimateRef}>
                   <h2>Review answer</h2>
                   <p>
-                    {estimate.ids.length} selected passages · {prefs.provider}{" "}
-                    {prefs.model || "configured default"} · up to{" "}
-                    {prefs.max_output_tokens} output tokens
+                    {estimate.ids.length} selected passages ·{" "}
+                    {estimate.settings.provider}{" "}
+                    {estimate.settings.model || "configured default"} · up to{" "}
+                    {estimate.settings.max_output_tokens} output tokens
                   </p>
                   <p>
                     Estimated input tokens:{" "}
@@ -591,11 +718,21 @@ export function FindWorkspace() {
                   {estimate.estimate_basis ? (
                     <p>{estimate.estimate_basis}</p>
                   ) : null}
-                  <p>
-                    {estimate.estimated_cost == null
-                      ? "Estimated cost unavailable."
-                      : `Estimated cost: ${estimate.estimated_cost}`}
-                  </p>
+                  {estimate.estimated_cost == null ? (
+                    <p>Estimated cost unavailable.</p>
+                  ) : estimate.estimated_cost === 0 ? (
+                    <p>{estimate.price_basis || "No added cost."}</p>
+                  ) : (
+                    <>
+                      <p>
+                        Estimated cost: up to{" "}
+                        {formatCost(estimate.estimated_cost)}
+                      </p>
+                      {estimate.price_basis ? (
+                        <p>{estimate.price_basis}</p>
+                      ) : null}
+                    </>
+                  )}
                   {estimate.estimated_cost == null ? (
                     <label>
                       <input
@@ -616,8 +753,15 @@ export function FindWorkspace() {
                       }
                       onClick={generate}
                     >
-                      Generate answer
+                      {draft === null ? "Generate answer" : "Generating…"}
                     </button>
+                  </p>
+                  <p
+                    className="workspace-transcript"
+                    aria-live="polite"
+                    data-testid="answer-stream"
+                  >
+                    {draft}
                   </p>
                 </section>
               ) : null}

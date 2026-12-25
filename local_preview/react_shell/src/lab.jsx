@@ -41,10 +41,9 @@ export function optionalNumber(value) {
   return Number.isFinite(parsed) ? parsed : null;
 }
 
-export async function apiRequest(path, { method = "GET", body } = {}) {
-  let response;
+async function sendRequest(path, { method, body }) {
   try {
-    response = await fetch(path, {
+    return await fetch(path, {
       method,
       cache: "no-store",
       headers: {
@@ -58,7 +57,9 @@ export async function apiRequest(path, { method = "GET", body } = {}) {
       String(error?.message || error),
     );
   }
+}
 
+async function readJson(path, response) {
   const rawText = await response.text();
   let payload = null;
   try {
@@ -78,6 +79,44 @@ export async function apiRequest(path, { method = "GET", body } = {}) {
     throw makeFriendlyError(message, JSON.stringify(payload, null, 2) || rawText || message);
   }
   return payload;
+}
+
+export async function apiRequest(path, { method = "GET", body } = {}) {
+  return readJson(path, await sendRequest(path, { method, body }));
+}
+
+// POSTs and reads an NDJSON reply: "delta" lines, then one "result" or "error".
+// A plain JSON reply (input errors, for one) is handled like apiRequest.
+export async function apiStreamRequest(path, { body, onDelta }) {
+  const response = await sendRequest(path, { method: "POST", body });
+  if (!response.ok || !response.headers.get("content-type")?.includes("ndjson")) {
+    return readJson(path, response);
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let done = false;
+  while (!done) {
+    let messages;
+    try {
+      const chunk = await reader.read();
+      done = chunk.done;
+      buffer += done ? decoder.decode() : decoder.decode(chunk.value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = done ? "" : lines.pop();
+      messages = lines.filter((line) => line.trim()).map((line) => JSON.parse(line));
+    } catch (error) {
+      throw makeFriendlyError("The reply was interrupted. Try again.", String(error?.message || error));
+    }
+    for (const { type, ...message } of messages) {
+      if (type === "delta") onDelta(message.text || "");
+      if (type === "result") return message;
+      if (type === "error") {
+        throw makeFriendlyError(message.error?.message || "Request failed.", JSON.stringify(message, null, 2));
+      }
+    }
+  }
+  throw makeFriendlyError("The reply ended before a result arrived. Try again.");
 }
 
 export function makeFriendlyError(userMessage, debugMessage = "") {

@@ -5,12 +5,14 @@ import re
 import socket
 import stat
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
 
 from local_preview import key_areas
+from local_preview.ask_telemetry import AskTelemetry, begin_provider_call
 from local_preview.key_areas import KeyAreasGenerationError, build_key_areas
 from local_preview.section_rule import NO_SECTION_TARGET, SECTION_RULE
 from local_preview.transcript_lines import fingerprint_lines, numbered_lines
@@ -80,6 +82,49 @@ def _build(segments, llm, **kwargs):
             **kwargs,
         },
     )
+
+
+@pytest.fixture
+def one_worker(monkeypatch):
+    """Draft windows in order, so a scripted FakeLLM matches them."""
+    monkeypatch.setattr(key_areas, "MAX_WINDOW_WORKERS", 1)
+
+
+class WindowLLM:
+    """Answer each window from its first line ID, in any call order."""
+
+    def __init__(self, draft, merge):
+        self.draft = draft
+        self.merge = merge
+        self.windows = []
+        self.merges = []
+
+    def __call__(self, **kwargs):
+        message = kwargs["user_message"]
+        if "BEGIN WINDOW DRAFTS" in message:
+            self.merges.append(kwargs)
+            payload = self.merge
+        else:
+            first = int(re.search(r"BEGIN TRANSCRIPT\n\[(\d+)\]", message)[1])
+            self.windows.append(first)
+            payload = self.draft(first)
+        return {"text": payload if isinstance(payload, str) else json.dumps(payload)}
+
+
+def _long_segments(windows):
+    """Two lines fill one window."""
+    return _segments(["La " * 1000 for _ in range(2 * windows)])
+
+
+def _named_point(text, refs, speakers=()):
+    return {**_point(refs, speakers), "text": text}
+
+
+def _texts(result):
+    return [
+        [point["text"] for point in section["key_points"]]
+        for section in result["sections"]
+    ]
 
 
 def test_repairs_section_boundaries_merges_and_validates_citations():
@@ -175,7 +220,7 @@ def test_default_keeps_all_drafted_blocks_and_requires_ad_coverage():
     assert key_areas.MERGE_EDGE_RULE not in system + llm.calls[0]["user_message"]
 
 
-def test_window_edge_flags_reach_the_merge_call():
+def test_window_edge_flags_reach_the_merge_call(one_worker):
     segments = _segments(["La " * 1000 for _ in range(6)])
     tail = {**_section(1, 2), "continues_after": True}
     head = {**_section(3, 4), "continues_before": True}
@@ -192,13 +237,13 @@ def test_window_edge_flags_reach_the_merge_call():
     assert [(row["start_line"], row["end_line"]) for row in result["sections"]] == [(1, 6)]
 
 
-def test_windowing_keeps_global_ids_and_uses_one_merge_call():
+def test_windowing_keeps_global_ids_and_uses_one_merge_call(one_worker):
     segments = _segments(["La " * 1000 for _ in range(6)])
     llm = FakeLLM(
         _draft(_section(1, 2)),
-        _draft(_section(3, 4)),
-        _draft(_section(5, 6)),
-        _draft(_section(1, 3, _point([3])), _section(4, 6, _point([5, 6]))),
+        _draft(_section(3, 4, _point([3]))),
+        _draft(_section(5, 6, _point([5, 6]))),
+        _draft(_section(1, 3), _section(4, 6)),
     )
     result = _build(segments, llm)
     assert len(llm.calls) == 4
@@ -257,7 +302,7 @@ def test_parse_retry_budget_and_strict_json():
     assert len(llm.calls) == 3
 
 
-def test_windowing_preserves_all_text_from_an_oversized_line():
+def test_windowing_preserves_all_text_from_an_oversized_line(one_worker):
     segments = _segments(["Tap " * 4300 + "Finish with a soft drum."])
     draft = _draft(_section(1, 1, _point([1])))
     llm = FakeLLM(draft, draft, draft, draft)
@@ -475,3 +520,229 @@ def test_concurrent_cache_writes_preserve_distinct_keys_and_the_first_result(ser
     for result in (first, english):
         hit = service.generate_key_areas(SOURCE_ID, result["language"])
         assert hit["overview"] == result["overview"] and hit["cached"]
+
+
+def test_merge_attaches_draft_points_by_evidence_and_drops_duplicates():
+    drafts = {
+        1: _draft(
+            _section(
+                1,
+                2,
+                _named_point("Tune first.", [1]),
+                _named_point("Rest between takes.", [2]),
+                _named_point("Cites another window.", [2, 5]),
+            )
+        ),
+        3: _draft(
+            _section(
+                3,
+                4,
+                _named_point("Tune before playing.", [3]),
+                _named_point("rest  between takes.", [3]),
+                _named_point("Mostly later.", [3, 4, 4]),
+                _named_point("Not in this window.", [1, 6]),
+                "not a point",
+            )
+        ),
+        5: _draft(_section(5, 6, _named_point("Tune again.", [5]))),
+    }
+    merge = {
+        **_draft(_section(1, 3, _named_point("Rewritten.", [1])), _section(4, 6)),
+        "duplicate_points": [[1, 4, 7], [99, 0, True, "2", None], "x", [2]],
+    }
+    llm = WindowLLM(drafts.get, merge)
+    result = _build(_long_segments(3), llm)
+
+    # The evenly split point goes to the earlier section. The last point is in
+    # another section than its duplicates, so it stays.
+    assert _texts(result) == [
+        ["Tune first.", "Rest between takes.", "Cites another window.", "Mostly later."],
+        ["Tune again."],
+    ]
+    assert [p["evidence_lines"] for p in result["sections"][0]["key_points"]] == [
+        [1], [2], [2], [3],
+    ]
+    assert result["quality"]["dropped_key_points"] == 4
+    assert result["quality"]["citation_validity"] == 5 / 10
+    sent = llm.merges[0]
+    assert '"id": 4, "line": 3, "text": "Tune before playing."' in sent["user_message"]
+    assert "evidence_lines" not in sent["system_prompt"] + sent["user_message"]
+    assert SECTION_RULE in sent["system_prompt"]
+
+
+def test_point_crossing_a_boundary_follows_most_of_its_evidence():
+    segments = _segments(["La " * 600 for _ in range(12)])
+    llm = WindowLLM(
+        lambda first: _draft(
+            _section(first, first + 2, _named_point(f"P{first}", [first, first + 1, first + 2]))
+        ),
+        _draft(_section(1, 4), _section(5, 12)),
+    )
+    result = _build(segments, llm)
+    assert _texts(result) == [["P1"], ["P4", "P7", "P10"]]
+    assert result["sections"][1]["key_points"][0]["evidence_lines"] == [5, 6]
+
+
+@pytest.mark.parametrize(
+    "groups", [None, "none", {}, [], [[1, 2, 3, 4, 5, 6]], [[-1, 1.0, 1000]]]
+)
+def test_missing_or_misread_duplicate_ids_keep_every_point(groups):
+    llm = WindowLLM(
+        lambda first: _draft(
+            _section(
+                first, first + 1,
+                _named_point(f"P{first}", [first]),
+                _named_point(f"P{first + 1}", [first + 1]),
+            )
+        ),
+        {**_draft(_section(1, 6)), "duplicate_points": groups},
+    )
+    result = _build(_long_segments(3), llm)
+    assert _texts(result) == [[f"P{line}" for line in range(1, 7)]]
+    assert result["quality"]["dropped_key_points"] == 0
+
+
+def test_a_long_episode_keeps_every_point_with_a_small_merge_response():
+    sections = [
+        {
+            "title": "A block title of about eight short words",
+            "summary": " ".join(["rehearsal"] * 30),
+            "start_line": first,
+            "end_line": first + 1,
+        }
+        for first in range(1, 75, 2)
+    ]
+    merge = {"overview": {"tldr": "Drums."}, "sections": sections, "duplicate_points": []}
+    llm = WindowLLM(
+        lambda first: _draft(
+            _section(first, first + 1, *(_named_point(f"P{first}-{n}", [first]) for n in range(8)))
+        ),
+        merge,
+    )
+    result = _build(_long_segments(37), llm, min_section_seconds=0)
+    assert result["generation_details"]["windows"] == 37
+    assert _texts(result) == [
+        [f"P{first}-{n}" for n in range(8)] for first in range(1, 75, 2)
+    ]
+    # About four characters per token leaves the 6,000-token budget half unused.
+    assert len(json.dumps(merge)) / 4 < 4500
+    assert llm.merges[0]["max_tokens"] == 6000
+
+
+def test_windows_run_four_at_a_time_in_the_callers_context():
+    barrier = threading.Barrier(4)
+    lock = threading.Lock()
+    active = peak = 0
+
+    def draft(first):
+        nonlocal active, peak
+        begin_provider_call()
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        barrier.wait(timeout=5)
+        with lock:
+            active -= 1
+        return _draft(_section(first, first + 1, _named_point(f"P{first}", [first])))
+
+    progress = []
+    llm = WindowLLM(draft, _draft(_section(1, 16)))
+    with AskTelemetry() as telemetry:
+        result = _build(
+            _long_segments(8), llm, on_progress=lambda *step: progress.append(step)
+        )
+    assert peak == 4
+    assert len(telemetry.calls) == 8
+    assert _texts(result) == [[f"P{line}" for line in range(1, 17, 2)]]
+    assert progress == [
+        *(("windows", done, 8) for done in range(9)), ("merge", 8, 8),
+    ]
+
+
+def test_each_call_has_its_own_retry_budget():
+    attempts = {}
+
+    def draft(first):
+        attempts[first] = attempts.get(first, 0) + 1
+        return "not JSON" if attempts[first] < 3 else _draft(_section(first, first + 1))
+
+    result = _build(_long_segments(3), WindowLLM(draft, _draft(_section(1, 6))))
+    assert result["generation_details"]["retries"] == 6
+
+
+def _cached(cache_dir, segments, llm, **kwargs):
+    return key_areas.cached_key_areas(
+        segments,
+        **{
+            "cache_dir": cache_dir,
+            "source_meta": {"source_id": SOURCE_ID},
+            "language": "en",
+            "provider": "codex_cli",
+            "model": "fixture-model",
+            "participants": [],
+            "llm": llm,
+            **kwargs,
+        },
+    )
+
+
+def test_failure_stops_new_windows_and_a_retry_reuses_finished_ones(tmp_path):
+    segments = _long_segments(12)
+    others_running = threading.Barrier(4)
+    failed = threading.Event()
+
+    def failing(first):
+        if first <= 7:
+            others_running.wait(timeout=5)
+        if first == 3:
+            failed.set()
+            raise ValueError("response was truncated")
+        failed.wait(timeout=5)
+        time.sleep(0.1)
+        return _draft(_section(first, first + 1, _named_point(f"P{first}", [first])))
+
+    llm = WindowLLM(failing, None)
+    with pytest.raises(ValueError, match="truncated"):
+        _cached(tmp_path, segments, llm)
+    assert sorted(llm.windows) == [1, 3, 5, 7] and llm.merges == []
+    saved = sorted((tmp_path / "windows").iterdir())
+    assert len(saved) == 3
+    assert all(stat.S_IMODE(path.stat().st_mode) == 0o600 for path in saved)
+    saved[0].write_text("{", encoding="utf-8")
+
+    def draft(first):
+        return _draft(_section(first, first + 1, _named_point(f"P{first}", [first])))
+
+    progress = []
+    llm = WindowLLM(draft, _draft(_section(1, 24)))
+    result = _cached(
+        tmp_path, segments, llm, on_progress=lambda *step: progress.append(step)
+    )
+    assert len(llm.windows) == 10
+    assert progress[0] == ("windows", 2, 12) and progress[-1] == ("merge", 12, 12)
+    assert _texts(result) == [[f"P{line}" for line in range(1, 25, 2)]]
+    assert list((tmp_path / "windows").iterdir()) == []
+    assert _cached(tmp_path, segments, None)["cached"] is True
+
+
+def test_checkpoints_survive_a_failed_merge_and_match_only_the_same_request(tmp_path):
+    segments = _long_segments(3)
+
+    def draft(first):
+        return _draft(_section(first, first + 1))
+
+    def run(segments=segments, **kwargs):
+        llm = WindowLLM(draft, "not JSON")
+        with pytest.raises(KeyAreasGenerationError):
+            _cached(tmp_path, segments, llm, **kwargs)
+        return len(llm.windows)
+
+    assert run() == 3
+    assert run() == 0
+    assert run(language="ja") == 3
+    assert run(provider="claude_cli") == 3
+    assert run(model="other") == 3
+    assert run(participants=["Mira Bell"]) == 3
+    changed = [*segments[:-1], {**segments[-1], "text": "La " * 1000 + "end."}]
+    assert run(segments=changed) == 3
+    assert run() == 0

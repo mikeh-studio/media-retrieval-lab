@@ -41,6 +41,7 @@
   "GET /v1/sources/<id>/media",
   "GET /v1/stt/capabilities",
   "GET /v1/subscriptions",
+  "GET /v1/summaries/key-areas/jobs/<id>",
   "GET /v1/videos",
   "GET /v1/workspace/settings",
   "POST /v1/answer",
@@ -77,5 +78,6 @@
   "POST /v1/subscriptions/poll-all",
   "POST /v1/summaries/collection",
   "POST /v1/summaries/key-areas",
+  "POST /v1/summaries/key-areas/jobs",
   "POST /v1/summaries/transcript"
 ]

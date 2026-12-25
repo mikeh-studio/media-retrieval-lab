@@ -38,11 +38,14 @@ from evals.video_routing.replay import (
     snapshot_service,
 )
 from local_preview import cli_llm
+from local_preview.ask_telemetry import AskTelemetry
 from local_preview.codex_runner import CodexRunnerError
 from local_preview.cross_source_labels import QUESTION_TYPES, SPLITS
 from local_preview.evidence_selection import EVIDENCE_OPTIONS
+from local_preview.evidence_workspace import EvidenceWorkspace
 from local_preview.label_drafts import LabelDraftError, LabelDraftService
 from local_preview.local_files import json_bytes, write_atomic
+from local_preview.services.search import MAX_ASK_K
 
 
 def _render(result):
@@ -131,6 +134,11 @@ def _parser():
                                  help="Answer chunk limit (required with --library, loopback default 8)")
             command.add_argument("--video-top-k", type=int, default=3)
             command.add_argument("--agentic", action="store_true")
+            command.add_argument(
+                "--answer-path", choices=("ask", "search"), default="ask",
+                help="search answers as the Search page does, from every routed passage "
+                     "(requires --library)",
+            )
             add_retrieval_arguments(command, require_library=False)
 
     predict = commands.add_parser("predict")
@@ -227,10 +235,41 @@ def _llm(args, *, service=None):
     return llm
 
 
+def _search_page_answer(service, question, retrieve, *, provider, model):
+    """Answer as the Search page does when every result stays selected."""
+    with AskTelemetry() as trace:
+        retrieval = retrieve()
+        retrieved_at = time.perf_counter()
+        rows = retrieval["results"]
+        if rows:
+            workspace = EvidenceWorkspace(service)
+            snapshot = workspace.create({
+                "query": question,
+                "video_ids": list(dict.fromkeys(row["video_id"] for row in rows)),
+                "passages": [
+                    {"video_id": row["video_id"], "chunk_index": row["chunk_index"]} for row in rows
+                ],
+            })
+            request = {
+                "snapshot_id": snapshot["snapshot_id"],
+                "passage_ids": [row["id"] for row in snapshot["passages"]],
+                "provider": provider, "model": model,
+            }
+            estimate = workspace.estimate(request)
+            answer = workspace.answer({
+                **request, "estimate_id": estimate["estimate_id"], "cost_acknowledged": True,
+            })
+        else:
+            # The page offers no answer button without results.
+            answer = service.ask_with_sources(question, [], provider=provider, model=model)
+        answer.update(trace.finish(retrieval["details"], retrieved_at))
+    return retrieval, answer
+
+
 def _in_process_ask(
     service, options, translations, question, language, *,
     provider, model, top_k=10, video_routing="multi_vector", video_top_k=None,
-    agentic=False, **retrieval_settings,
+    agentic=False, answer_path="ask", **retrieval_settings,
 ):
     """Run the production retrieval and grounding methods without HTTP."""
     from local_preview.services.ask import answer_retrieval
@@ -250,7 +289,14 @@ def _in_process_ask(
             )["retrieval"]
         return service.retrieve(question, k=top_k, language=language, **retrieval_settings)
 
-    retrieval, answer = answer_retrieval(service, question, retrieve, provider=provider, model=model)
+    if answer_path == "search":
+        retrieval, answer = _search_page_answer(
+            service, question, retrieve, provider=provider, model=model,
+        )
+    else:
+        retrieval, answer = answer_retrieval(
+            service, question, retrieve, provider=provider, model=model,
+        )
     return {
         "ok": True, "question": question, "k": top_k,
         "retrieval_mode": retrieval["retrieval_mode"],
@@ -317,12 +363,14 @@ def _run(args, all_gold, gold, digest, split):
         any(getattr(args, key) is not None for key in EVIDENCE_OPTIONS)
     ):
         raise ContractError("Evidence selection and translation options on run require --library")
+    if args.answer_path == "search" and (not args.library or args.video_routing != "multi_vector"):
+        raise ContractError("--answer-path search requires --library and --video-routing multi_vector")
     if args.library and (
         args.ask_provider is None or not (args.ask_model or "").strip() or args.top_k is None
     ):
         raise ContractError("In-process Ask requires explicit --ask-provider, --ask-model and --top-k")
     top_k = 8 if args.top_k is None else args.top_k
-    if not 1 <= args.port <= 65535 or not 1 <= top_k <= 12 or not 1 <= args.video_top_k <= 10:
+    if not 1 <= args.port <= 65535 or not 1 <= top_k <= MAX_ASK_K or not 1 <= args.video_top_k <= 10:
         raise ContractError("Invalid port, top-k or video-top-k")
     ask_settings = {
         "provider": args.ask_provider or "codex_cli",
@@ -341,6 +389,8 @@ def _run(args, all_gold, gold, digest, split):
         run_repeats,
         all_gold=all_gold, gold=gold, dataset_hash=digest, config=config, out=args.out, paths=paths,
     )
+    if args.answer_path == "search":
+        ask_settings["answer_path"] = "search"
     if args.library is None:
         repeat(
             ask=lambda question, _language: local_ask(args.port, ask_settings, question),

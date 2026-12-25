@@ -384,3 +384,37 @@ def test_router_goes_stale_when_model_revision_changes(tmp_path):
     unpinned = MultiVectorVideoRouter(_RevisionedProcessor(), artifact_dir=str(tmp_path))
     unpinned.build(videos)
     assert unpinned.is_stale(videos) is False
+
+
+def test_rebuild_embeds_only_new_text(tmp_path, monkeypatch):
+    videos = {
+        video_id: make_video(video_id, f"{topic} talk", "Channel", "c1", [topic])
+        for video_id, topic in (("a", "frieren"), ("b", "basketball"))
+    }
+    router = MultiVectorVideoRouter(KeywordProcessor(), data_dir=tmp_path)
+    router.build(videos)
+    stored = dict(zip((r["text"] for r in router.vector_map), router.index.reconstruct_n(0, router.index.ntotal)))
+
+    reloaded = MultiVectorVideoRouter(KeywordProcessor(), data_dir=tmp_path)
+    assert reloaded.load()
+    embedded = []
+    original = reloaded.processor.generate_embeddings
+    monkeypatch.setattr(
+        reloaded.processor, "generate_embeddings",
+        lambda chunks: (embedded.extend(c["embed_text"] for c in chunks), original(chunks))[1],
+    )
+    del videos["a"]
+    reloaded.build(videos)
+    assert not embedded
+    assert set(reloaded.profiles) == {"b"}
+    for index, record in enumerate(reloaded.vector_map):
+        np.testing.assert_allclose(reloaded.index.reconstruct(index), stored[record["text"]], atol=1e-6)
+
+    videos["c"] = make_video("c", "Space talk", "Channel", "c1", ["space"])
+    reloaded.build(videos)
+    assert embedded and not set(embedded) & set(stored)
+
+    # Another model's vectors are never reused.
+    changed = MultiVectorVideoRouter(KeywordProcessor(model="keyword-v2"), data_dir=tmp_path)
+    assert changed.load()
+    assert not changed._stored_vectors()

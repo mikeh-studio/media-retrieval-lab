@@ -25,14 +25,25 @@ async function mockLibrary(page: Page, videos = VIDEOS) {
   }));
 }
 
+const job = (patch: object = {}) => ({
+  job_id: "job1", source_id: "clip0000001", language: "en", provider: "chatgpt", model: "fixture-default",
+  status: "running", stage: "windows", windows_done: 6, windows_total: 19, error: null, result: null,
+  ...patch,
+});
+
+async function mockKeyAreasResult(page: Page, result: object) {
+  await page.route("**/v1/summaries/key-areas/jobs", (route) => route.fulfill({
+    json: { ok: true, job: job({ status: "completed", stage: null, result }) },
+  }));
+}
+
 test("generates key areas with a duration-weighted timeline and cited playback", async ({ page }) => {
   await mockLibrary(page);
   await page.route("https://www.youtube.com/embed/**", (route) => route.fulfill({
     contentType: "text/html", body: "<p>Player fixture</p>",
   }));
   const overview = "<img src=x> Fold the paper before hanging it.";
-  await page.route("**/v1/summaries/key-areas", (route) => route.fulfill({
-    json: {
+  await mockKeyAreasResult(page, {
       ok: true,
       overview: { tldr: overview },
       quality: { citation_validity: 0.75, section_coverage: 1, repaired_boundaries: 2 },
@@ -48,8 +59,7 @@ test("generates key areas with a duration-weighted timeline and cited playback",
           key_points: [{ text: "Leave room for the hook.", start: 32, end: 44, speakers: [] }],
         },
       ],
-    },
-  }));
+  });
 
   await page.goto("/index.html#/study");
   await page.getByRole("tab", { name: "Key areas" }).click();
@@ -59,7 +69,7 @@ test("generates key areas with a duration-weighted timeline and cited playback",
   await page.getByRole("combobox", { name: "Output language", exact: true }).selectOption("ja");
   await page.getByRole("combobox", { name: "Provider", exact: true }).selectOption("claude");
   await page.getByRole("combobox", { name: "Model", exact: true }).selectOption("fixture-model");
-  const request = page.waitForRequest((req) => req.url().endsWith("/v1/summaries/key-areas"));
+  const request = page.waitForRequest((req) => req.url().endsWith("/v1/summaries/key-areas/jobs"));
   await page.getByRole("button", { name: "Generate key areas" }).click();
   expect((await request).postDataJSON()).toEqual({
     source_id: VIDEOS[1].video_id, language: "ja", provider: "claude", model: "fixture-model",
@@ -97,12 +107,10 @@ test("scrolls through 40 episode sections without overflowing on a phone", async
     summary: "Mark the crease lightly before folding the paper.",
     key_points: [],
   }));
-  await page.route("**/v1/summaries/key-areas", (route) => route.fulfill({
-    json: {
-      ok: true, sections, overview: { tldr: "A sequence of folding demonstrations." },
-      quality: { citation_validity: 1, section_coverage: 1, repaired_boundaries: 0 },
-    },
-  }));
+  await mockKeyAreasResult(page, {
+    sections, overview: { tldr: "A sequence of folding demonstrations." },
+    quality: { citation_validity: 1, section_coverage: 1, repaired_boundaries: 0 },
+  });
 
   await page.goto("/index.html#/key-areas");
   await page.getByRole("button", { name: "Generate key areas" }).click();
@@ -251,4 +259,81 @@ test("provides a Library link when the collection route has no selection", async
   await expect(page.getByRole("button", { name: "Generate collection summary" })).toHaveCount(0);
   await page.getByRole("link", { name: "Back to Library" }).click();
   await expect(page).toHaveURL(/#\/ingest$/);
+});
+
+test("reports key areas job progress, tolerates one failed poll, then shows the result", async ({ page }) => {
+  await mockLibrary(page);
+  await mockKeyAreasResult(page, {});
+  await page.route("**/v1/summaries/key-areas/jobs", (route) => route.fulfill({
+    status: 202, json: { ok: true, job: job() },
+  }));
+  const polls = [
+    null,
+    job({ stage: "merge", windows_done: 19 }),
+    job({
+      status: "completed", stage: null,
+      result: {
+        overview: { tldr: "Fold, then hang." }, sections: [],
+        quality: { citation_validity: 1, section_coverage: 1, repaired_boundaries: 0 },
+      },
+    }),
+  ];
+  await page.route("**/v1/summaries/key-areas/jobs/job1", (route) => {
+    const next = polls.shift();
+    return next
+      ? route.fulfill({ json: { ok: true, job: next } })
+      : route.fulfill({ status: 500, json: { error: { message: "Poll failed" } } });
+  });
+  await page.goto("/index.html#/key-areas");
+  await page.getByRole("button", { name: "Generate key areas" }).click();
+  const progress = page.getByRole("progressbar", { name: "Key areas progress" });
+  await expect(page.getByText("Reading part 7 of 19")).toBeVisible();
+  await expect(progress).toHaveAttribute("value", "6");
+  await expect(progress).toHaveAttribute("max", "19");
+  await expect(page.getByText("Combining sections")).toBeVisible();
+  await expect(page.getByText("Fold, then hang.")).toBeVisible();
+  await expect(progress).toHaveCount(0);
+  await expect(page.getByRole("alert")).toHaveCount(0);
+});
+
+test("shows a failed key areas job and stops polling when settings change", async ({ page }) => {
+  await mockLibrary(page);
+  await page.route("**/v1/summaries/key-areas/jobs", (route) => route.fulfill({
+    status: 202, json: { ok: true, job: job() },
+  }));
+  let polls = 0;
+  let status = "failed";
+  await page.route("**/v1/summaries/key-areas/jobs/job1", (route) => {
+    polls += 1;
+    return route.fulfill({
+      json: {
+        ok: true,
+        job: status === "failed"
+          ? job({ status, error: { code: "provider_error", message: "The provider stopped early." } })
+          : job(),
+      },
+    });
+  });
+  await page.goto("/index.html#/key-areas");
+  const generate = page.getByRole("button", { name: "Generate key areas" });
+  await generate.click();
+  await expect(page.getByRole("alert")).toHaveText("The provider stopped early.");
+  await expect(generate).toBeEnabled();
+
+  status = "running";
+  await generate.click();
+  await expect.poll(() => polls).toBe(2);
+  await page.getByRole("combobox", { name: "Output language" }).selectOption("ja");
+  await expect(page.getByRole("progressbar")).toHaveCount(0);
+  await page.waitForTimeout(2500);
+  expect(polls).toBe(2);
+});
+
+test("opens Key areas for the episode chosen in the Library", async ({ page }) => {
+  await mockLibrary(page);
+  await page.goto("/index.html#/ingest");
+  await page.getByRole("row").filter({ hasText: VIDEOS[1].title })
+    .getByRole("button", { name: "Key areas" }).click();
+  await expect(page).toHaveURL(/#\/key-areas$/);
+  await expect(page.getByRole("combobox", { name: "Video", exact: true })).toHaveValue(VIDEOS[1].video_id);
 });
