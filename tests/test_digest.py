@@ -454,6 +454,29 @@ def test_evidence_required_for_every_prior_relation(relation):
     assert result["downgraded"] and not result["prior_passages"]
 
 
+@pytest.mark.parametrize("first", [
+    '{"claims":[{"claim_id":"a","relation":"new","prior":[],"reason":"First."}]}',
+    "not json",
+])
+def test_undecided_claims_are_asked_about_once_more(first):
+    asked = []
+
+    def classify(**request):
+        ids = [row["claim_id"] for row in json.loads(request["user_message"])["claims"]]
+        asked.append(ids)
+        text = first if len(asked) == 1 else json.dumps({"claims": [
+            {"claim_id": claim_id, "relation": "new", "prior": [], "reason": "Second."}
+            for claim_id in ids
+        ]})
+        return {"text": text, "usage": {"input_tokens": 10, "output_tokens": 5}}
+
+    claims = [{"claim_id": claim_id, "text": claim_id} for claim_id in ("a", "b")]
+    result = check_claims(claims, [], None, None, classify)
+    assert [row["claim_id"] for row in result["claims"]] == ["a", "b"]
+    assert asked == [["a", "b"], ["b"] if "claim_id" in first else ["a", "b"]]
+    assert result["usage"] == {"input_tokens": 20, "output_tokens": 10}
+
+
 def test_partial_classifier_result_does_not_publish(app):
     service, _ = app
     service.digests().llm = lambda **_: {"text": '{"claims":[]}'}

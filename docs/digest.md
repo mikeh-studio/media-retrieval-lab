@@ -55,7 +55,8 @@ without a rating otherwise use 1. A hybrid query retrieves five
 results per claim and per translated variant. Translations target languages
 of earlier sources and search within the corresponding earlier sources.
 The classifier receives all claims and their passages in one call per release
-with claims. Earlier source IDs and all retrieved passages are saved with the
+with claims, plus a second call for any claims the first reply left out or got
+wrong. Earlier source IDs and all retrieved passages are saved with the
 claims, including covered claims. Passage IDs are local to a claim. A
 `covered`, `extends`, or `contradicts` prediction with no resolvable passage
 ID becomes `new` and is flagged as `downgraded`. A `new` prediction describes

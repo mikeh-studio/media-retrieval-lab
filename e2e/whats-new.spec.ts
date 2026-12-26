@@ -238,7 +238,7 @@ const release = {
   sections: [{ title: "Folding the bow", summary: "The host folds the bow.", start: 92 }],
   highlights: [{
     claim_id: `${releaseId}:1:1`, text: "One fold holds the bow.", start: 92, end: 98,
-    evidence_lines: [9], relation: "new", prior: [], prior_passages: [], reason: "", score: 3,
+    evidence_lines: [9], relation: "new", prior: [], prior_passages: [], reason: "The passages do not mention it.", score: 3,
   }],
 };
 
@@ -271,6 +271,7 @@ test("opens the newest summary, reads an older one and retries a failure", async
   const newest = episodes.getByRole("article").filter({ hasText: releaseTitle });
   await expect(newest).toContainText("One fold holds the bow.");
   await expect(newest).toContainText("Two folds make a boat.");
+  await expect(newest).not.toContainText("The passages do not mention it.");
   await newest.getByText("What the episode covers").click();
   await expect(newest.getByRole("button", { name: `Play ${releaseTitle}: Folding the bow at 1:32` })).toBeVisible();
   await episodes.getByRole("button", { name: `Close summary of ${releaseTitle}` }).click();

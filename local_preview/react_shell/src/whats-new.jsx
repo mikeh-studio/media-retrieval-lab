@@ -351,7 +351,7 @@ function Highlight({ claim, release, digestId, onPlay }) {
   return (
     <li className="whats-new-highlight">
       <p><strong>{claim.text}</strong></p>
-      {claim.reason ? <p>{claim.reason}</p> : null}
+      {claim.reason && claim.relation !== "new" ? <p>{claim.reason}</p> : null}
       <div className="whats-new-citation">
         <span>New release: {release.title} · lines {claim.evidence_lines.join(", ")}</span>
         <TimestampButton title={release.title} start={claim.start}
