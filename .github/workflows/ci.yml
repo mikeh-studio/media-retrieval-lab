@@ -72,7 +72,9 @@ jobs:
           mrl eval --list
 
       - name: Audit installed Python dependencies
-        run: pip-audit --progress-spinner off
+        # CVE-2026-137940: Pillow has no fixed release yet. It crashes ImageMath division
+        # on crafted TIFFs, and nothing here uses ImageMath. Remove once a fix ships.
+        run: pip-audit --progress-spinner off --ignore-vuln CVE-2026-137940
 
       - name: Run repository test suite
         run: pytest tests/ -q

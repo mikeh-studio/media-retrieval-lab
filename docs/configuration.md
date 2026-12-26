@@ -271,9 +271,9 @@ file alone. YouTube audio is never downloaded.
 
 ## Feed subscriptions
 
-`YT_RAG_FEED_POLL_MINUTES` defaults to `0`. Set it to a positive number
-to poll in the running server after each interval. Manual polls are available
-at any setting.
+The running server polls every feed at startup and then once an hour.
+`YT_RAG_FEED_POLL_MINUTES` changes the interval, and `0` turns automatic polls
+off. Manual polls are available at any setting.
 
 | Route | Request and response |
 | --- | --- |
@@ -290,7 +290,10 @@ the feed URL by default), `language` (`en` by default, or `ja`),
 `auto_ingest` (default `false`), `title_include` and `title_exclude`
 (optional regexes of up to 200 characters, without nested repetition or overlapping
 repeated alternatives, matched against the first 300 title characters), and `min_duration_s` (default `600`,
-`0` disables the duration filter). Changing the URL or kind requires a
+`0` disables the duration filter). `auto_summarize` (default `false`, requires
+`auto_ingest`) [summarizes new episodes](digest.md#new-episode-summaries) with
+`summary_language` (`en` or `ja`), `summary_provider` and `summary_model`
+(`null` uses the default). Changing the URL or kind requires a
 new subscription. Enabling auto-ingest applies to newly discovered items
 and resumes pending items when re-enabled.
 

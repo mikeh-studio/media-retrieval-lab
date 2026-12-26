@@ -326,6 +326,12 @@ def test_unrated_points_are_picked_from_the_whole_episode():
     assert requests[0]["points"][0]["section"] == "Opening"
 
 
+def test_point_selection_is_asked_again_after_invalid_json():
+    replies = iter(["not json", '{"picks":[{"id":2,"importance":3}]}'])
+    claims = extract_claims("episode", _unrated_areas(), 2, llm=lambda **_: {"text": next(replies)})
+    assert [claim["importance"] for claim in claims] == [3]
+
+
 def test_rating_is_skipped_when_it_cannot_change_the_claims():
     def unexpected(**_request):
         raise AssertionError("No rating call is needed")
@@ -452,6 +458,29 @@ def test_evidence_required_for_every_prior_relation(relation):
     )["claims"][0]
     assert result["relation"] == "new" and result["proposed_relation"] == relation
     assert result["downgraded"] and not result["prior_passages"]
+
+
+@pytest.mark.parametrize("first", [
+    '{"claims":[{"claim_id":"a","relation":"new","prior":[],"reason":"First."}]}',
+    "not json",
+])
+def test_undecided_claims_are_asked_about_once_more(first):
+    asked = []
+
+    def classify(**request):
+        ids = [row["claim_id"] for row in json.loads(request["user_message"])["claims"]]
+        asked.append(ids)
+        text = first if len(asked) == 1 else json.dumps({"claims": [
+            {"claim_id": claim_id, "relation": "new", "prior": [], "reason": "Second."}
+            for claim_id in ids
+        ]})
+        return {"text": text, "usage": {"input_tokens": 10, "output_tokens": 5}}
+
+    claims = [{"claim_id": claim_id, "text": claim_id} for claim_id in ("a", "b")]
+    result = check_claims(claims, [], None, None, classify)
+    assert [row["claim_id"] for row in result["claims"]] == ["a", "b"]
+    assert asked == [["a", "b"], ["b"] if "claim_id" in first else ["a", "b"]]
+    assert result["usage"] == {"input_tokens": 20, "output_tokens": 10}
 
 
 def test_partial_classifier_result_does_not_publish(app):

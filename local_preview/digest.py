@@ -126,6 +126,11 @@ class DigestService:
                     ),
                     "published_at": release_date(record).isoformat(),
                     "source_fingerprint": key_areas.get("source_fingerprint"),
+                    "tldr": (key_areas.get("overview") or {}).get("tldr"),
+                    "sections": [
+                        {key: section.get(key) for key in ("title", "summary", "start")}
+                        for section in key_areas["sections"]
+                    ],
                     "prior_scope_ids": scope,
                     "claims": checked["claims"],
                     "highlights": highlights,

@@ -25,7 +25,7 @@ HANDLER_SERVICE_METHODS = frozenset({
     "list_evidence_curation_runs", "list_evidence_inferences", "list_evidence_manifest",
     "list_feedback_videos", "list_ingest_logs", "list_jobs", "list_ocr_jobs",
     "list_search_feedback", "list_videos", "local_video_ocr_summary", "open_source_media",
-    "preview_chunking", "require_ask_history_writable", "retrieve", "retrieve_agentic",
+    "preview_chunking", "release_summaries", "require_ask_history_writable", "retrieve", "retrieve_agentic",
     "retrieve_video_first", "save_ask_history", "save_search_feedback", "search_multimodal",
     "search_with_chunking", "start_audio_ingest", "start_key_areas_job",
     "start_local_video_ocr_job",

@@ -79,6 +79,7 @@ from local_preview.subscription_ingest import (  # noqa: E402
     ingest_youtube,
     podcast_job_outcome,
 )
+from local_preview.release_summaries import ReleaseSummaryService  # noqa: E402
 from local_preview.subscriptions import (  # noqa: E402
     FeedPollError,
     SubscriptionNotFound,
@@ -283,6 +284,7 @@ class LocalRAGService(
         self._eval_generator = None
         self._label_drafts = None
         self._digests = None
+        self._release_summaries = None
         self._evidence_workspace = None
         data_dir = _shared.ROOT_DIR / "data" if data_dir is None else data_dir
         # VideoLibrary's default folder is relative to the working directory, so a
@@ -672,6 +674,18 @@ class LocalRAGService(
                 )
             return self._digests
 
+    def release_summaries(self) -> ReleaseSummaryService:
+        """Return the single queue of new-episode summaries for this server."""
+        with self.lock:
+            if self._release_summaries is None:
+                self._release_summaries = ReleaseSummaryService(
+                    self.paths.runtime_dir,
+                    library=self.engine.library,
+                    subscription_store=self.subscription_store,
+                    build_digest=self.build_digest,
+                )
+            return self._release_summaries
+
 
 SERVICE = (
     None
@@ -836,6 +850,10 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
 
             if path.startswith("/v1/digest/") and (match := re.fullmatch(r"/v1/digest/([^/]+)", path)):
                 self._digest_json("digest", SERVICE.digests().get_digest, unquote(match[1]))
+                return
+
+            if path == "/v1/release-summaries":
+                self._json({"ok": True, "summaries": SERVICE.release_summaries().list()})
                 return
 
             if path == "/v1/subscriptions":
@@ -1402,6 +1420,10 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                     "feedback", SERVICE.digests().save_feedback,
                     unquote(match[1]), body, status=201,
                 )
+                return
+
+            if path == "/v1/release-summaries":
+                self._json({"ok": True, "summary": SERVICE.release_summaries().request(body)}, 202)
                 return
 
             if path == "/v1/subscriptions":
@@ -2196,8 +2218,10 @@ def run_server(host: str, port: int, family: int | None = None) -> int:
             SERVICE = LocalRAGService()
         with server_class((host, port), Handler) as server:
             stop_poller = start_poller(
-                SERVICE.subscription_store, os.environ.get("YT_RAG_FEED_POLL_MINUTES", "0"),
+                SERVICE.subscription_store, os.environ.get("YT_RAG_FEED_POLL_MINUTES", "60"),
             )
+            summaries = SERVICE.release_summaries()
+            summaries.start()
             address = f"[{host}]" if family == socket.AF_INET6 else host
             print(f"Local preview server running at http://{address}:{server.server_port}")
             print("Press Ctrl+C to stop")
@@ -2207,6 +2231,7 @@ def run_server(host: str, port: int, family: int | None = None) -> int:
                 pass
             finally:
                 stop_poller.set()
+                summaries.stop()
     return 0
 
 

@@ -16,6 +16,7 @@ from time import sleep
 
 from local_preview import feeds
 from local_preview.local_files import json_bytes, write_atomic
+from local_preview.services._shared import ASK_PROVIDERS, SUMMARY_LANGUAGES
 from local_preview.subscription_patterns import compile_title_pattern
 from multilingual.youtube_metadata import YOUTUBE_INGEST_PAUSE_SECONDS
 
@@ -26,7 +27,12 @@ RETRY_FOR = timedelta(days=7)
 VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
 EDITABLE = {
     "url", "kind", "language", "auto_ingest", "title_include",
-    "title_exclude", "min_duration_s", "domain_tag",
+    "title_exclude", "min_duration_s", "domain_tag", "auto_summarize",
+    "summary_language", "summary_provider", "summary_model",
+}
+SUMMARY_DEFAULTS = {
+    "auto_summarize": False, "summary_language": "en", "summary_provider": None,
+    "summary_model": None, "summarize_since": None,
 }
 TITLE_FILTERS = ("title_include", "title_exclude")
 
@@ -76,6 +82,7 @@ def _subscription_fields(payload, previous=None):
     fields = {
         "language": "en", "auto_ingest": False, "title_include": None,
         "title_exclude": None, "min_duration_s": 600, "domain_tag": None,
+        **{key: value for key, value in SUMMARY_DEFAULTS.items() if key in EDITABLE},
     }
     if previous:
         fields.update({key: previous[key] for key in EDITABLE if key in previous})
@@ -92,8 +99,17 @@ def _subscription_fields(payload, previous=None):
         if not isinstance(tag, str):
             raise ValueError("domain_tag must be a string or null.")
         fields["domain_tag"] = tag.strip() or None
-    if not isinstance(fields["auto_ingest"], bool):
-        raise ValueError("auto_ingest must be a boolean.")
+    for key in ("auto_ingest", "auto_summarize"):
+        if not isinstance(fields[key], bool):
+            raise ValueError(f"{key} must be a boolean.")
+    if fields["auto_summarize"] and not fields["auto_ingest"]:
+        raise ValueError("auto_summarize requires auto_ingest.")
+    if fields["summary_language"] not in SUMMARY_LANGUAGES:
+        raise ValueError("summary_language must be en or ja.")
+    if fields["summary_provider"] not in (None, *ASK_PROVIDERS):
+        raise ValueError("summary_provider must be a supported provider or null.")
+    if fields["summary_model"] is not None and not isinstance(fields["summary_model"], str):
+        raise ValueError("summary_model must be a string or null.")
     duration = fields["min_duration_s"]
     if type(duration) is not int or duration < 0:
         raise ValueError("min_duration_s must be a non-negative integer.")
@@ -167,7 +183,7 @@ class SubscriptionStore:
 
     def list(self):
         """List subscriptions in creation order."""
-        return [{"domain_tag": None, **row} for row in self._state()["subscriptions"].values()]
+        return [{"domain_tag": None, **SUMMARY_DEFAULTS, **row} for row in self._state()["subscriptions"].values()]
 
     def get(self, subscription_id):
         """Read a subscription by ID."""
@@ -182,6 +198,7 @@ class SubscriptionStore:
             subscription = {
                 **fields, "id": uuid.uuid4().hex, "created_at": now, "updated_at": now,
                 "last_polled_at": None, "etag": None, "last_modified": None,
+                "summarize_since": now if fields["auto_summarize"] else None,
             }
             state["subscriptions"][subscription["id"]] = subscription
             self._save_state(state)
@@ -195,7 +212,11 @@ class SubscriptionStore:
             fields = _subscription_fields(payload, subscription)
             if any(fields[key] != subscription[key] for key in ("url", "kind")):
                 raise ValueError("Create a new subscription to change url or kind.")
-            subscription.update(fields, updated_at=self.clock().isoformat())
+            now = self.clock().isoformat()
+            if fields["auto_summarize"] and not subscription.get("auto_summarize"):
+                # Releases indexed earlier stay unsummarized until asked for.
+                subscription["summarize_since"] = now
+            subscription.update(fields, updated_at=now)
             self._save_state(state)
         return subscription
 
@@ -415,7 +436,7 @@ class SubscriptionStore:
 
 
 def start_poller(get_store, minutes):
-    """Start periodic polling after the first positive interval has elapsed."""
+    """Poll at startup and then after each interval. An interval of 0 turns polling off."""
     try:
         minutes = float(minutes)
     except (ValueError, TypeError) as exc:
@@ -425,7 +446,7 @@ def start_poller(get_store, minutes):
     stop = threading.Event()
     if minutes:
         def run():
-            while not stop.wait(minutes * 60):
+            while not stop.is_set():
                 try:
                     for result in get_store().poll_all():
                         if "error" in result:
@@ -433,6 +454,7 @@ def start_poller(get_store, minutes):
                                             result["subscription_id"], result["error"])
                 except Exception:
                     logging.exception("Feed polling failed")
+                stop.wait(minutes * 60)
 
         threading.Thread(target=run, name="feed-poller", daemon=True).start()
     return stop

@@ -746,3 +746,32 @@ def test_checkpoints_survive_a_failed_merge_and_match_only_the_same_request(tmp_
     changed = [*segments[:-1], {**segments[-1], "text": "La " * 1000 + "end."}]
     assert run(segments=changed) == 3
     assert run() == 0
+
+
+def test_english_request_answered_in_japanese_is_asked_again():
+    japanese = {
+        "overview": {"tldr": "司会が太鼓の練習を振り返る。"},
+        "sections": [{**_section(1, 2, _point([1])), "title": "練習", "summary": "太鼓を練習した。"}],
+    }
+    # Japanese names and quoted words in English prose are fine.
+    english = _draft({**_section(1, 2, _point([1])), "summary": "The hosts explain the word キバ."})
+    llm = FakeLLM(japanese, english)
+    result = _build(_segments(["太鼓を叩く。", "もう一度。"]), llm)
+    assert result["overview"]["tldr"] == "The team rehearsed."
+    assert result["generation_details"]["retries"] == 1
+    assert "in English" in llm.calls[1]["user_message"].splitlines()[-1]
+
+
+def test_later_windows_and_the_merge_see_the_introduction(one_worker):
+    segments = _long_segments(3)
+    segments[0]["text"] = "Welcome Mira Bell to the show. " + segments[0]["text"]
+    llm = FakeLLM(*[_draft(_section(1, 6, _point([1])))] * 3, _draft(_section(1, 6)))
+    _build(segments, llm, source_meta={
+        "source_id": SOURCE_ID, "title": "Mira", "source": {"channel": {"name": "Drum Hour"}},
+    })
+    first, *later = [call["user_message"] for call in llm.calls]
+    assert "never cite it" not in first
+    assert len(later) == 3
+    for message in later:
+        assert message.index("Welcome Mira Bell") < message.index("BEGIN ")
+        assert '"show": "Drum Hour"' in message
