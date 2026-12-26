@@ -326,6 +326,12 @@ def test_unrated_points_are_picked_from_the_whole_episode():
     assert requests[0]["points"][0]["section"] == "Opening"
 
 
+def test_point_selection_is_asked_again_after_invalid_json():
+    replies = iter(["not json", '{"picks":[{"id":2,"importance":3}]}'])
+    claims = extract_claims("episode", _unrated_areas(), 2, llm=lambda **_: {"text": next(replies)})
+    assert [claim["importance"] for claim in claims] == [3]
+
+
 def test_rating_is_skipped_when_it_cannot_change_the_claims():
     def unexpected(**_request):
         raise AssertionError("No rating call is needed")
