@@ -25,9 +25,10 @@ const RELEASE_REASONS = {
   job_lost: "Audio job unavailable. Check again to retry.",
 };
 const HIGHLIGHT_GROUPS = [
-  ["new", "New to you"],
-  ["contradicts", "Disagrees with prior episodes"],
-  ["extends", "Extends"],
+  // On real episodes no "extends" match pointed at a related earlier claim, so
+  // those points are listed without the comparison.
+  [["new", "extends"], "Key points"],
+  [["contradicts"], "Disagrees with prior episodes"],
 ];
 
 const SUMMARIES_SHOWN = 5;
@@ -330,7 +331,8 @@ function Highlight({ claim, release, digestId, onPlay }) {
   const [rating, setRating] = useState("");
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
-  const prior = claim.prior_passages.filter((row) => claim.prior.includes(row.passage_id));
+  const compared = claim.relation === "contradicts";
+  const prior = compared ? claim.prior_passages.filter((row) => claim.prior.includes(row.passage_id)) : [];
 
   async function vote(value) {
     if (value === rating) return;
@@ -351,7 +353,7 @@ function Highlight({ claim, release, digestId, onPlay }) {
   return (
     <li className="whats-new-highlight">
       <p><strong>{claim.text}</strong></p>
-      {claim.reason && claim.relation !== "new" ? <p>{claim.reason}</p> : null}
+      {claim.reason && compared ? <p>{claim.reason}</p> : null}
       <div className="whats-new-citation">
         <span>New release: {release.title} · lines {claim.evidence_lines.join(", ")}</span>
         <TimestampButton title={release.title} start={claim.start}
@@ -453,11 +455,11 @@ function DigestReport({ digest }) {
           ) : null}
           <h4>Highlights</h4>
           {!release.highlights.length ? <p>No highlights for this release.</p> : null}
-          {HIGHLIGHT_GROUPS.map(([relation, label]) => {
-            const claims = release.highlights.filter((claim) => claim.relation === relation);
+          {HIGHLIGHT_GROUPS.map(([relations, label]) => {
+            const claims = release.highlights.filter((claim) => relations.includes(claim.relation));
             if (!claims.length) return null;
             return (
-              <div className="whats-new-group" key={relation}>
+              <div className="whats-new-group" key={label}>
                 <h5>{label}</h5>
                 <ul>
                   {claims.map((claim) => <Highlight key={claim.claim_id} claim={claim} release={release}

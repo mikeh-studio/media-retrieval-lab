@@ -178,7 +178,7 @@ test("builds a dated digest, plays both citations, and saves item feedback", asy
   await digest.getByRole("button", { name: "Build digest" }).click();
 
   const card = digest.getByRole("article");
-  for (const name of [releaseTitle, "Highlights", "New to you", "Disagrees with prior episodes", "Extends"]) {
+  for (const name of [releaseTitle, "Highlights", "Key points", "Disagrees with prior episodes"]) {
     await expect(card.getByRole("heading", { name, exact: true })).toBeVisible();
   }
   await expect(card).toContainText("Covered by prior episodes: 2");
@@ -187,6 +187,8 @@ test("builds a dated digest, plays both citations, and saves item feedback", asy
   await expect(disagreement.getByText(priorQuote, { exact: true })).toBeVisible();
   await expect(disagreement.locator("img")).toHaveCount(0);
   await expect(disagreement).not.toContainText("Discard the scraps.");
+  await expect(card.getByRole("listitem").filter({ hasText: "Press the crease with a spoon." }))
+    .not.toContainText("Prior episode");
 
   const currentCitation = disagreement.getByRole("button", { name: `Play ${releaseTitle} at 1:32` });
   const audioRequest = page.waitForRequest(`**/v1/sources/${releaseId}/media`);

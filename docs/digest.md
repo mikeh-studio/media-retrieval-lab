@@ -10,7 +10,7 @@ subscriptions. Open a citation's timestamp to play the source in the app.
 Choose **Summarize new episodes** on a subscription. While the app is running,
 each episode it indexes from then on is summarized without a further click and
 appears under **New episodes**: the gist, an outline that plays each section,
-and the highlights compared with earlier sources. The provider, model and
+and the key points, with any that disagree with an earlier source set apart. The provider, model and
 language are copied from Settings when you turn the option on, so turn it off
 and on again after changing them. Each summary makes the same model calls as a
 digest of one release.
@@ -64,7 +64,8 @@ the available retrieval evidence. Citation validity measures ID resolution
 and does not measure semantic support.
 
 Highlights rank by importance multiplied by 1.0 for `new` or `contradicts`,
-or 0.6 for `extends`. The release also reports `covered_count` and a
+or 0.6 for `extends`. The page lists `extends` points without their earlier
+passages, because those matches were too loose to help on real episodes. The release also reports `covered_count` and a
 `disagreements` list with the contradiction highlights. Digest quality
 aggregates checked claims, downgraded claims, and the fraction of submitted
 citation IDs that resolve. Repeated IDs receive credit once per claim. The
