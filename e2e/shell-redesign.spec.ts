@@ -199,7 +199,11 @@ for (const width of [1440, 900]) {
       await expect(page.locator(".appbar-nav > .app-nav-link")).toHaveText(
         PRIMARY_LABELS,
       );
-      const layout = await page.evaluate(() => {
+      // The web font swaps in after first paint, and a wider fallback font
+      // leaves no spare room in the 900px bar, so measure the final layout.
+      const layout = await page.evaluate(async () => {
+        document.body.getBoundingClientRect();
+        await document.fonts.ready;
         const brand = document
           .querySelector(".appbar > .brand")!
           .getBoundingClientRect();
