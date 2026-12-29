@@ -5,7 +5,9 @@ import json
 import pytest
 
 from local_preview.speakers.base import SpeakerSpan
-from local_preview.speakers.voices import accept, name_voices, render, voice_lines
+from local_preview.speakers.voices import (
+    NamingError, accept, hide_voice_numbers, name_voices, render, voice_lines,
+)
 
 TEXTS = [
     "Welcome back. Today we have Ada Moss.",
@@ -61,16 +63,61 @@ def test_mismatched_word_timings_are_rejected():
         voice_lines([{"start": 0, "end": 1, "text": "Hello."}], [], [])
 
 
-def test_quoted_evidence_gives_a_name_with_its_time(episode):
-    names, checked = _accept(episode, _voice(2, "Ada Moss", "fact", 4, "i built the first crane"))
+@pytest.mark.parametrize("kind, line, quote, start", [
+    ("introduction", 1, "today we have ada moss", 0),
+    ("addressed", 3, "Ada, how was the harbor project?", 20),
+])
+def test_a_name_needs_a_quote_this_voice_answers(episode, kind, line, quote, start):
+    names, checked = _accept(episode, _voice(2, "Ada Moss", kind, line, quote))
     assert names == {2: "Ada Moss"}
-    assert checked[2]["evidence"][0]["start"] == 30
+    assert checked[2]["evidence"][0]["start"] == start
+
+
+def test_facts_need_two_lines_from_the_voice_itself(episode):
+    item = _voice(2, "Ada Moss", "fact", 4, "I built the first crane")
+    assert _accept(episode, item)[1][2]["problems"] == ["one fact is not enough"]
+    item["evidence"].append({"kind": "fact", "line": 2, "quote": "Thanks for having me"})
+    assert _accept(episode, item)[0] == {2: "Ada Moss"}
+
+
+def test_a_list_of_guests_does_not_show_which_voice_is_whose():
+    texts = ["With us are Ada Moss and Bea Finch.", "Hello.", "Hi.", "Bea, you first.", "Sure."]
+    rows = [[(voice, text)] for voice, text in zip([1, 2, 3, 1, 3], texts)]
+    lines = [{"line": n, "start": n, "end": n + 1, "text": t} for n, t in enumerate(texts, 1)]
+    ada = _voice(2, "Ada Moss", quote="With us are Ada Moss")
+    bea = _voice(3, "Bea Finch", quote="and Bea Finch")
+    names, checked = accept({"voices": [ada, bea]}, lines, rows, "", None)
+    assert names == {}
+    assert checked[2]["problems"][0] == "line 1 names several people"
+    bea["evidence"].append({"kind": "addressed", "line": 4, "quote": "Bea, you first"})
+    assert accept({"voices": [ada, bea]}, lines, rows, "", None)[0] == {3: "Bea Finch"}
+
+
+def test_a_voice_can_say_its_own_name():
+    texts = ["I'm Ada Moss, and this is Quay Talk.", "Hello."]
+    rows = [[(1, texts[0])], [(2, texts[1])]]
+    lines = [{"line": n, "start": n, "end": n + 1, "text": t} for n, t in enumerate(texts, 1)]
+    right = _voice(1, "Ada Moss", "self", 1, "I'm Ada Moss")
+    wrong = _voice(2, "Ada Moss", "self", 1, "I'm Ada Moss")
+    assert accept({"voices": [right]}, lines, rows, "", None)[0] == {1: "Ada Moss"}
+    assert accept({"voices": [wrong]}, lines, rows, "", None)[0] == {}
+
+
+def test_voice_numbers_never_reach_the_finished_text():
+    assert hide_voice_numbers("Voice 2 disagrees. Later Voice 10 agrees.", "en") == (
+        "A speaker disagrees. Later a speaker agrees."
+    )
+    assert hide_voice_numbers("Voice 2が話す。", "ja") == "話者が話す。"
+    assert hide_voice_numbers("She won The Voice 2024.", "en") == "She won The Voice 2024."
 
 
 @pytest.mark.parametrize("item, problem", [
-    (_voice(2, "Ada Moss", quote="Today we have Ada Stone"), "quote not found at line 1"),
+    (_voice(2, "Ada Moss", quote="Today we have Ada Stone"), "quote not found in one voice at line 1"),
     (_voice(2, "Ada Moss", line=99), "bad line or quote"),
     (_voice(1, "Ada Moss", "fact", 4, "I built the first crane"), "line 4 is not this voice"),
+    (_voice(1, "Ada Moss"), "line 1 is not said by another voice"),
+    (_voice(2, "Ada Moss", "addressed", 5, "Great"), "line 5 does not say the name"),
+    (_voice(2, "Ada Moss", "rumour"), "unknown kind of evidence"),
     (_voice(2, "Bea Finch"), "name not in title or transcript"),
     (_voice(2, "Ada Moss", strength="weak"), "weak"),
 ])
@@ -81,7 +128,9 @@ def test_unproven_names_are_refused(episode, item, problem):
 
 
 def test_two_voices_cannot_share_a_name(episode):
-    names, checked = _accept(episode, _voice(1, "Ada"), _voice(2, "Ada Moss"))
+    first = _voice(1, "Ada", "fact", 1, "Welcome back")
+    first["evidence"].append({"kind": "fact", "line": 3, "quote": "how was the harbor project"})
+    names, checked = _accept(episode, first, _voice(2, "Ada Moss"))
     assert names == {}
     assert checked[1]["problems"] == ["same name as voice 2"]
 
@@ -101,5 +150,5 @@ def test_naming_shows_the_labelled_transcript_and_retries_bad_json(episode):
     names, _, retries, _ = name_voices(*episode, "A harbor story", "Quay Talk", llm)
     assert (names, retries) == ({2: "Ada Moss"}, 1)
     assert "[0002] Voice 2: Thanks for having me." in messages[0]
-    with pytest.raises(RuntimeError, match="invalid JSON"):
+    with pytest.raises(NamingError, match="invalid JSON"):
         name_voices(*episode, "A harbor story", "Quay Talk", lambda **_: {"text": "no"})

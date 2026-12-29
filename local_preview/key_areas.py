@@ -17,6 +17,8 @@ from pathlib import Path
 from local_preview.conversation_turns import detect_turns
 from local_preview.local_files import json_bytes, write_atomic
 from local_preview.section_rule import NO_SECTION_TARGET, SECTION_RULE
+from local_preview.speakers.labels import SpeakerLabelsError
+from local_preview.speakers.voices import VOICE_LABEL, hide_voice_numbers
 from local_preview.transcript_lines import (
     fingerprint_lines,
     format_lines,
@@ -241,17 +243,17 @@ def _name_key(value):
     return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
 
 
-def _speakers(candidates, refs, lines, turns):
+def _speakers(candidates, refs, texts, turns):
     evidenced_names = {
         _name_key(turns[ref - 1]["speaker_label"])
         for ref in refs
         if turns[ref - 1]["speaker_label"]
     }
-    evidence_texts = [_name_key(lines[ref - 1]["text"]) for ref in refs]
+    evidence_texts = [_name_key(texts[ref - 1]) for ref in refs]
     speakers = {}
     for candidate in candidates:
         name = _text(candidate)
-        if not name:
+        if not name or VOICE_LABEL.fullmatch(name):
             continue
         key = _name_key(name)
         pattern = re.escape(key)
@@ -623,6 +625,12 @@ def build_key_areas(
     sections, merges = _consolidate(sections, min_section_seconds, max_sections)
 
     turns = detect_turns(lines, language)
+    # A speaker label is evidence of who is talking, like a name in the text.
+    shown_texts = line_labels or [line["text"] for line in lines]
+
+    def clean(text):
+        return text if line_labels is None else hide_voice_numbers(text, language)
+
     if points is None:
         proposed_refs = sum(
             len(_array(point.get("evidence_lines")))
@@ -660,17 +668,19 @@ def build_key_areas(
             start = min(span["start"] for span in spans)
             points.append(
                 {
-                    "text": text,
+                    "text": clean(text),
                     "evidence_lines": refs,
                     "evidence": spans,
                     "speakers": _speakers(
-                        _array(row.get("speakers")), refs, lines, turns
+                        _array(row.get("speakers")), refs, shown_texts, turns
                     ),
                     "start": start,
                     "end": max(span["end"] for span in spans),
                     "url": timestamp_url(source, start) if source_id else "",
                 }
             )
+        section["title"] = clean(section["title"])
+        section["summary"] = clean(section["summary"])
         section["key_points"] = points
 
     return {
@@ -683,7 +693,7 @@ def build_key_areas(
             if response.get("cli_version")
             else {}
         ),
-        "overview": {"tldr": _text(data["overview"]["tldr"])},
+        "overview": {"tldr": clean(_text(data["overview"]["tldr"]))},
         "sections": sections,
         "quality": {
             "citation_validity": valid_refs / proposed_refs if proposed_refs else 0.0,
@@ -725,13 +735,17 @@ def _cache_path(cache_dir, source_id):
     return Path(cache_dir) / f"{source_id}.json"
 
 
-def key_areas_cache_key(segments, *, source_meta, language, provider, model):
+def key_areas_cache_key(
+    segments, *, source_meta, language, provider, model, speakers=None
+):
     """Identify one generation by its options and the transcript it reads."""
     fingerprint = fingerprint_lines(numbered_lines(segments))
     key_fields = [KEY_AREAS_VERSION, language, provider, model, fingerprint]
     source = normalize_source(source_meta["source_id"], source_meta.get("source"))
     if not is_youtube(source):
         key_fields.append(timestamp_url(source, 0))
+    if speakers is not None:
+        key_fields.append(speakers.key)
     return json.dumps(key_fields)
 
 
@@ -750,6 +764,7 @@ def cached_key_areas(
     model,
     participants,
     llm,
+    speakers=None,
     on_progress=None,
 ):
     """Reuse a matching generation and atomically merge cache writes.
@@ -757,6 +772,8 @@ def cached_key_areas(
     ``on_progress(stage, done, total)`` counts finished windows. The stage is
     "windows", then "merge" for long transcripts. It may run on worker threads,
     one call at a time.
+
+    ``speakers`` is an ``EpisodeSpeakers`` when speaker labels are switched on.
     """
     source_id = source_meta["source_id"]
     path = _cache_path(cache_dir, source_id)
@@ -766,11 +783,26 @@ def cached_key_areas(
         language=language,
         provider=provider,
         model=model,
+        speakers=speakers,
     )
     cached = load_key_areas(cache_dir, source_id, key)
     if cached is not None:
         return cached
 
+    line_labels = None
+    if speakers is not None:
+        source = normalize_source(source_id, source_meta.get("source"))
+        try:
+            line_labels = speakers.line_labels(
+                segments,
+                title=source_meta.get("title", ""),
+                show=(source.get("show") or {}).get("name"),
+                llm=llm,
+                provider=provider,
+                model=model,
+            )
+        except SpeakerLabelsError as exc:
+            raise KeyAreasGenerationError(str(exc)) from exc
     checkpoints = _Checkpoints(path.parent / "windows", source_id)
     result = {
         **build_key_areas(
@@ -783,6 +815,7 @@ def cached_key_areas(
             llm=llm,
             checkpoints=checkpoints,
             on_progress=on_progress,
+            line_labels=line_labels,
         ),
         "source_id": source_id,
         "video_id": source_id,

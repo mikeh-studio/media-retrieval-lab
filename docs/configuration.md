@@ -269,6 +269,55 @@ enclosure URL. With retention disabled, RSS citations use the enclosure URL
 and local-file sources have no playback URL. The app leaves the original local
 file alone. YouTube audio is never downloaded.
 
+### Speaker labels
+
+Transcripts do not say who is talking, so summaries of episodes with several
+guests can leave names out or credit the wrong person. Speaker labels separate
+the voices in the audio, match a voice to a name when the transcript proves it,
+and show the result to the model that writes key areas and digests. They are off
+by default and change nothing until switched on.
+
+Labels need a saved audio file and word timings, so they apply to podcasts and
+local files, not YouTube captions. The voices are worked out the first time an
+episode is summarized and saved beside its transcript.
+
+1. Install `pyannote.audio` 4.2, either in the app's environment or in a separate
+   one named by `YT_RAG_SPEAKER_PYTHON`. The separate environment also needs
+   `numpy`.
+2. Accept the conditions on the
+   [model page](https://huggingface.co/pyannote/speaker-diarization-community-1),
+   then download the 32 MB model. The access token is typed at a hidden prompt and
+   is not saved.
+
+   ```bash
+   python -m local_preview.speakers.fetch_pyannote --out data/models/speakers/pyannote
+   ```
+
+3. Set the variables below and restart the app.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `YT_RAG_SPEAKER_LABELS` | `0` | Use `1` to switch speaker labels on. |
+| `YT_RAG_SPEAKER_PYANNOTE_FOLDER` | none | Downloaded model folder, such as `data/models/speakers/pyannote/speaker-diarization-community-1`. Use a full path or one relative to the repository. |
+| `YT_RAG_SPEAKER_DEVICE` | `cpu` | `mps` uses the GPU on Apple silicon and `cuda` an NVIDIA GPU. |
+| `YT_RAG_SPEAKER_PYTHON` | the app's Python | Python program of the environment that has `pyannote.audio`. |
+| `YT_RAG_SPEAKER_CPU_THREADS` | `4` | CPU threads for the model. |
+
+On one Apple silicon Mac, `mps` took about 3.5 minutes per hour of audio and `cpu`
+nearly an hour. The model runs in its own process, one episode at a time, and
+needs several GB of memory. It works offline with its usage reports turned off.
+Naming adds one model call per episode, which sends the transcript to the chosen
+summary provider.
+
+A voice gets a name only when a quote ties the name to that voice: someone else
+introduces or addresses the person and that voice answers, the voice says its own
+name, or it states two facts about itself. Other voices stay unnamed. Names and
+voice changes can still be wrong, most often when people talk over each other.
+
+Switching labels on or off generates key areas again the next time they are used.
+If labelling fails, the summary fails with the reason instead of quietly going
+without labels.
+
 ## Feed subscriptions
 
 The running server polls every feed at startup and then once an hour.

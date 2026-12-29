@@ -7,6 +7,7 @@ from typing import Callable, Optional
 from local_preview import key_areas_jobs
 from local_preview.key_areas import cached_key_areas
 from local_preview.services._shared import DEFAULT_ASK_PROVIDER, SUMMARY_LANGUAGES
+from local_preview.speakers.labels import episode_speakers
 
 
 class DigestServiceMixin:
@@ -54,6 +55,7 @@ class DigestServiceMixin:
             "llm": self._llm_text_response,
             "provider": provider,
             "model": model,
+            "speakers": episode_speakers(self.engine.library, source_id),
         }
 
     def generate_key_areas(

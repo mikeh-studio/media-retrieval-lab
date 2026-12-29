@@ -4,9 +4,7 @@ import os
 from pathlib import Path
 
 from .base import DiarizationResult, number_speakers
-from .wav import read_wav
-
-SAMPLE_RATE = 16000
+from .wav import SAMPLE_RATE, read_wav
 
 
 class PyannoteEngine:

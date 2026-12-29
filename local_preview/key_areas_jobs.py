@@ -72,7 +72,8 @@ def start_job(store: JobStore[KeyAreasJob], request: dict) -> dict:
     options = {name: request[name] for name in ("language", "provider", "model")}
     source_id = request["source_meta"]["source_id"]
     cache_key = key_areas_cache_key(
-        request["segments"], source_meta=request["source_meta"], **options
+        request["segments"], source_meta=request["source_meta"],
+        speakers=request.get("speakers"), **options
     )
     result = load_key_areas(request["cache_dir"], source_id, cache_key)
     created_at = now_iso()
