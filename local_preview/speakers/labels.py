@@ -114,7 +114,7 @@ class EpisodeSpeakers:
         if names is None:
             ask = partial(llm, provider=provider, model=model, max_tokens=4000, temperature=0)
             try:
-                found, _, _, _ = name_voices(lines, rows, title, show, ask)
+                found, _ = name_voices(lines, rows, title, show, ask)
             except NamingError:
                 logger.warning("Could not name the voices in %s", self.audio.stem, exc_info=True)
                 return render(rows, {})

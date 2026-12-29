@@ -131,11 +131,11 @@ def test_voices_and_names_are_saved_and_reused(library, tmp_path):
 
     _generate(tmp_path, llm, _speakers(library, engine_run))
     _generate(tmp_path, llm, _speakers(library, engine_run), language="ja")
-    assert (len(runs), llm.naming) == (1, 1)
+    assert (len(runs), llm.naming) == (1, 2)
     # New audio under the same source starts again.
     library.videos[SOURCE_ID]["source"]["stt"]["audio_sha256"] = "b" * 64
     _generate(tmp_path, llm, _speakers(library, engine_run))
-    assert (len(runs), llm.naming) == (2, 2)
+    assert (len(runs), llm.naming) == (2, 4)
 
 
 def test_unusable_names_leave_voices_unnamed_and_are_asked_again(library, tmp_path):

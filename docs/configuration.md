@@ -273,7 +273,7 @@ file alone. YouTube audio is never downloaded.
 
 Transcripts do not say who is talking, so summaries of episodes with several
 guests can leave names out or credit the wrong person. Speaker labels separate
-the voices in the audio, match a voice to a name when the transcript proves it,
+the voices in the audio, match a voice to a name when the evidence is strong,
 and show the result to the model that writes key areas and digests. They are off
 by default and change nothing until switched on.
 
@@ -306,13 +306,14 @@ episode is summarized and saved beside its transcript.
 On one Apple silicon Mac, `mps` took about 3.5 minutes per hour of audio and `cpu`
 nearly an hour. The model runs in its own process, one episode at a time, and
 needs several GB of memory. It works offline with its usage reports turned off.
-Naming adds one model call per episode, which sends the transcript to the chosen
+Naming adds two model calls per episode, which send the transcript to the chosen
 summary provider.
 
-A voice gets a name only when a quote ties the name to that voice: someone else
-introduces or addresses the person and that voice answers, the voice says its own
-name, or it states two facts about itself. Other voices stay unnamed. Names and
-voice changes can still be wrong, most often when people talk over each other.
+A voice gets a name only when both replies name the same person, call the evidence
+strong and quote a line that is really in the transcript and fits that voice. Other
+voices stay unnamed. The result is saved with the episode. The check cannot tell
+whether a quote truly points to that person, so names can still be wrong. So can
+the voices, most often when people talk over each other.
 
 Switching labels on or off generates key areas again the next time they are used.
 If labelling fails, the summary fails with the reason instead of quietly going
