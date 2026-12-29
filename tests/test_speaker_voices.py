@@ -106,6 +106,29 @@ def test_only_name_words_from_the_episode_are_kept(episode, proposed, title, kep
     assert (row["name"], row["usable"]) == (kept, bool(kept))
 
 
+def test_names_with_a_hyphen_or_number_are_kept():
+    rows = [[(1, "Next is B-52 with Anna-Lee Moss.")], [(2, "Hi.")]]
+    lines = [{"line": n, "start": n, "end": n, "text": r[0][1]} for n, r in enumerate(rows, 1)]
+    for name in ("B-52", "Anna-Lee Moss"):
+        item = _voice(2, name, quote="Next is B-52 with Anna-Lee Moss")
+        row = check_reply({"voices": [item]}, lines, rows, "", None)[2]
+        assert (row["name"], row["usable"]) == (name, True)
+    item = _voice(2, "B-5", quote="Next is B-52")
+    assert not check_reply({"voices": [item]}, lines, rows, "", None)[2]["name"]
+
+
+def test_japanese_names_are_found_without_spaces():
+    rows = [[(1, "今日はミナさんと話します。")], [(2, "こんにちは、港で働いています。")]]
+    lines = [{"line": n, "start": n, "end": n, "text": r[0][1]} for n, r in enumerate(rows, 1)]
+    right = _voice(2, "ミナさん", "introduction", 1, "ミナさんと話します")
+    row = check_reply({"voices": [right]}, lines, rows, "", None)[2]
+    assert (row["name"], row["usable"]) == ("ミナ", True)
+    fact = _voice(2, "ミナ", "fact", 2, "港で働いて")
+    assert check_reply({"voices": [fact]}, lines, rows, "", None)[2]["usable"]
+    wrong = _voice(2, "ハル", "introduction", 1, "ミナさんと話します")
+    assert not check_reply({"voices": [wrong]}, lines, rows, "", None)[2]["usable"]
+
+
 def _names(**voices):
     return {
         int(voice[1:]): {"name": name, "usable": usable}
@@ -153,7 +176,8 @@ def test_unknown_and_unnamed_voices_are_ignored(episode):
 
 def test_naming_asks_twice_in_different_words_and_retries_bad_json(episode):
     good = json.dumps({"voices": [_voice(2, "Ada Moss")]})
-    replies, messages = ["not json", good, good], []
+    padded = good.replace('"line": 1', '"line": 0001')
+    replies, messages = ["not json", good, padded], []
 
     def llm(*, system_prompt, user_message):
         messages.append(user_message)
