@@ -4,6 +4,7 @@ A label of None means "not sure". Two people talking over each other, or no
 detected speech nearby, stays None instead of becoming a guess.
 """
 
+import re
 from bisect import bisect_left
 from collections import defaultdict
 from itertools import accumulate, groupby
@@ -13,6 +14,10 @@ RIVAL_SHARE = 0.5
 # Word and speaker boundaries come from different models, so allow a small gap.
 MAX_GAP_SECONDS = 0.5
 MIN_WINDOW_SECONDS = 0.1
+# Transcribers can store "y'all" as "y" and "'all". Japanese words have no spaces
+# between them, so only these letters show that two pieces are one word.
+_WORD_END = re.compile(r"[A-Za-z0-9\u00c0-\u024f'’]$")
+_WORD_START = re.compile(r"^[A-Za-z0-9\u00c0-\u024f'’]")
 
 
 class SpeakerTimeline:
@@ -79,12 +84,29 @@ def _piece_texts(text, runs):
     return [text[start:end].strip() for start, end in zip(cuts, [*cuts[1:], len(text)])]
 
 
+def _word_labels(text, words, timeline):
+    """Label each word, keeping pieces of one word with the voice that began it."""
+    labels, position = [], 0
+    for word in words:
+        token = word["word"].strip()
+        found = text.find(token, position)
+        if (
+            labels and found == position
+            and _WORD_START.search(token) and _WORD_END.search(text[:position])
+        ):
+            labels.append(labels[-1])
+        else:
+            labels.append(timeline.label(word["start"], word["end"]))
+        position = found + len(token) if found >= 0 else position
+    return labels
+
+
 def _split(segment, words, timeline):
     """Split one segment wherever the word labels change."""
     words = [word for word in words if word["word"].strip()]
     if not words:
         return [{**segment, "speaker": timeline.label(segment["start"], segment["end"])}]
-    labelled = [(timeline.label(word["start"], word["end"]), word) for word in words]
+    labelled = list(zip(_word_labels(segment["text"], words, timeline), words))
     runs = [
         (speaker, [word for _, word in rows])
         for speaker, rows in groupby(labelled, key=lambda row: row[0])

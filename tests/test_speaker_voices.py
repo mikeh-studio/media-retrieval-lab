@@ -58,6 +58,22 @@ def test_lines_keep_their_text_and_show_each_voice(episode):
     assert shown[5] == "?: Mm."
 
 
+def _timed(*words):
+    return [{"words": [{"start": n, "end": n + 1, "word": w} for n, w in enumerate(words)]}]
+
+
+@pytest.mark.parametrize("text, words, runs", [
+    # A voice change inside one word waits for the next word.
+    ("Are y'all here?", (" Are", " y", "'all", " here?"), [(1, "Are y'all"), (2, "here?")]),
+    ("はいそう", ("はい", "は", "そ", "う"), [(None, "はいそう")]),  # Timings from other text.
+    ("はいそう", ("は", "い", "そ", "う"), [(1, "はい"), (2, "そう")]),
+])
+def test_a_voice_change_never_alters_the_words(text, words, runs):
+    segment = {"start": 0, "end": 4, "text": text}
+    spans = [SpeakerSpan(0, 2, 1), SpeakerSpan(2, 4, 2)]
+    assert voice_lines([segment], _timed(*words), spans)[1] == [runs]
+
+
 def test_mismatched_word_timings_are_rejected():
     with pytest.raises(ValueError, match="do not match"):
         voice_lines([{"start": 0, "end": 1, "text": "Hello."}], [], [])

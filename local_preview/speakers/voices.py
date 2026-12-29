@@ -60,10 +60,13 @@ def voice_lines(segments, word_segments, spans):
             (row["speaker"], " ".join(row["text"].split()))
             for row in label_segments([segment], spans, [timed])
         ]
-        rows.append([run for run in runs if run[1]] or [(None, " ".join(segment["text"].split()))])
-    for line, runs in zip(lines, rows):
-        if norm(" ".join(text for _, text in runs)) != norm(line["text"]):
-            raise ValueError(f"Speaker labels changed the text of line {line['line']}.")
+        runs = [run for run in runs if run[1]]
+        text = " ".join(segment["text"].split())
+        # Leave one line unclear rather than change its words or lose the episode.
+        # Spaces do not count: Japanese has none, and a voice change adds one.
+        parts = norm(" ".join(part for _, part in runs)).replace(" ", "")
+        same = parts == norm(text).replace(" ", "")
+        rows.append(runs if runs and same else [(None, text)])
     return lines, rows
 
 

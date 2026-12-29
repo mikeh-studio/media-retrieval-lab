@@ -99,15 +99,17 @@ class EpisodeSpeakers:
         return saved
 
     def line_labels(self, segments, *, title, show, llm, provider, model):
-        """Return each transcript line with its speakers, or None if timings do not match."""
+        """Return each transcript line with its speakers."""
         words = json.loads(self.words_path.read_bytes())["segments"]
         saved = self._voices()
         spans = [SpeakerSpan(**row) for row in saved["spans"]]
         try:
             lines, rows = voice_lines(segments, words, spans)
-        except ValueError:
-            logger.warning("No speaker labels for %s: word timings differ", self.audio.stem)
-            return None
+        except ValueError as exc:
+            raise SpeakerLabelsError(
+                "Speaker labels failed: the word timings do not match the transcript. "
+                "Import the episode again, or switch speaker labels off."
+            ) from exc
         identity = [NAMING_VERSION, provider, model, title, show, fingerprint_lines(lines)]
         name_key = sha256(json_bytes(identity)).hexdigest()
         names = saved["names"].get(name_key)

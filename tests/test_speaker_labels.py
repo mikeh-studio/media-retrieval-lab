@@ -146,12 +146,13 @@ def test_unusable_names_leave_voices_unnamed_and_are_asked_again(library, tmp_pa
     assert saved["names"] == {}
 
 
-def test_changed_word_timings_fall_back_to_the_plain_transcript(library, tmp_path):
+def test_word_timings_from_another_transcript_are_reported(library, tmp_path):
     speakers = _speakers(library)
     speakers.words_path.write_text(json.dumps({"segments": []}))
     llm = LLM()
-    _generate(tmp_path, llm, speakers)
-    assert llm.naming == 0 and "0:10 Thanks for having me." in llm.message
+    with pytest.raises(key_areas.KeyAreasGenerationError, match="Import the episode again"):
+        _generate(tmp_path, llm, speakers)
+    assert llm.naming == llm.drafts == 0
 
 
 def test_a_failed_run_is_reported_and_not_cached(library, tmp_path):
