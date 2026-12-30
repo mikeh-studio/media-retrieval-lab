@@ -27,11 +27,12 @@ class ReleaseSummaryService:
     service. This file holds its ID, status and the text shown before opening it.
     """
 
-    def __init__(self, runtime_dir, *, library, subscription_store, build_digest, clock=None):
+    def __init__(self, runtime_dir, *, library, subscription_store, build_digest, latest_releases=None, clock=None):
         self.path = Path(runtime_dir) / "release_summaries.json"
         self.library = library
         self.subscription_store = subscription_store
         self.build_digest = build_digest
+        self.latest_releases = latest_releases
         self.clock = clock or (lambda: datetime.now(timezone.utc))
         self._lock = threading.Lock()
         self._wake = threading.Event()
@@ -84,7 +85,7 @@ class ReleaseSummaryService:
         )
 
     def request(self, payload):
-        """Queue one source on request. Active and finished summaries are returned as they are."""
+        """Queue one source on request. Active and usable summaries are returned as they are."""
         source_id = payload.get("source_id")
         if not isinstance(source_id, str) or not source_id.strip():
             raise ValueError("source_id is required")
@@ -103,10 +104,12 @@ class ReleaseSummaryService:
             raise ValueError("provider and model must be strings")
         if source_id not in self.library.videos:
             raise KeyError(f"source_id not found: {source_id}")
+        # A finished summary is out of date once its episode is indexed again.
+        outdated = self.latest_releases is not None and source_id not in self.latest_releases()
         with self._lock:
             rows = self._rows()
             row = rows.get(source_id)
-            if row is None or row["status"] == "failed":
+            if row is None or row["status"] == "failed" or (row["status"] == "ready" and outdated):
                 row = rows[source_id] = self._new_row(source_id, **options)
                 self._save(rows)
         self._wake.set()

@@ -215,3 +215,20 @@ def test_requested_summary_uses_the_real_digest_builder(digest_app, monkeypatch)
     digest = _json_request("GET", f"/v1/digest/{row['digest_id']}")[1]["digest"]
     assert [release["source_id"] for release in digest["releases"]] == [RELEASE]
     assert digest["releases"][0]["highlights"]
+
+
+def test_a_finished_summary_is_rebuilt_once_it_is_out_of_date(world):
+    world.library.videos["a"] = {"title": "A", "source": {}}
+    usable = {}
+    service = ReleaseSummaryService(
+        world.path.parent, library=world.library, subscription_store=lambda: world.store,
+        build_digest=world.build, latest_releases=lambda: usable, clock=world.clock,
+    )
+    service.request({"source_id": "a"})
+    service.run_queued()
+    usable["a"] = {}
+    assert service.request({"source_id": "a"})["status"] == "ready"
+    usable.clear()
+    assert service.request({"source_id": "a"})["status"] == "queued"
+    service.run_queued()
+    assert world.build.call_count == 2

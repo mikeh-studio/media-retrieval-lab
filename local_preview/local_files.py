@@ -1,8 +1,12 @@
 """Atomic publication of local evaluation artifacts."""
 
 import json
+import logging
 import tempfile
 from pathlib import Path
+
+
+logger = logging.getLogger(__name__)
 
 
 def json_bytes(payload):
@@ -26,3 +30,25 @@ def write_atomic(path, content, *, overwrite=True):
                 path.hardlink_to(temp_path)
         finally:
             temp_path.unlink(missing_ok=True)
+
+
+def read_rebuildable(path, field, kind):
+    """Return ``field`` of a JSON file that can be rebuilt, or an empty ``kind``.
+
+    A damaged file is moved aside, so that it is kept and no longer blocks its owner.
+    """
+    try:
+        value = json.loads(path.read_bytes())[field]
+        if isinstance(value, kind):
+            return value
+    except FileNotFoundError:
+        return kind()
+    except (KeyError, TypeError, ValueError, RecursionError):
+        pass
+    aside = path.with_name(f"{path.name}.damaged")
+    logger.warning("%s is damaged. Moving it to %s", path.name, aside.name)
+    try:
+        path.replace(aside)
+    except FileNotFoundError:
+        pass
+    return kind()

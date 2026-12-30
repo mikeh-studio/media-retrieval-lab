@@ -37,7 +37,7 @@ each episode's newest saved digest, so an episode takes part once it has been
 summarized. The page lists the others with a **Summarize** button.
 
 You decide which topics count. **Suggest topics** sends up to 100 of your newest
-questions to the provider chosen in Settings and shows each proposed topic with
+questions, and the names of topics you follow, to the provider chosen in Settings and shows each proposed topic with
 the questions behind it, at least two for each. Nothing changes until you follow one. You can also edit,
 type or remove topics. A dismissed or removed topic is not suggested again.
 Questions come from Search, which saves them on this computer from this version
@@ -49,8 +49,8 @@ and a second, stricter one checks them. Each clip appears once, under its best
 topic, with a one-line reason. Clips are ordered by relevance, then importance,
 then date. Highest-rated highlights that match no topic appear under **Other
 highlights**. Results are saved, so only new summaries and new or renamed topics
-are checked later. If a request fails, finished ones are kept and choosing the
-button again continues. A model can judge the same clip differently from one run
+are checked later. Episodes that fail keep their earlier results, and choosing
+**Find clips for my topics** again continues with episodes not checked yet. A model can judge the same clip differently from one run
 to the next, so **Check all clips again** replaces the saved results.
 
 - `GET /v1/topics` returns `items` and `question_count`. `POST /v1/topics`
@@ -60,8 +60,11 @@ to the next, so **Check all clips again** replaces the saved results.
   `POST /v1/shows/{id}/match` checks its clips, all of them with `"recheck": true`. The two calls that use a model
   accept `provider`, `model` and `language`.
 - State is saved in `questions.json`, `topics.json` and `show_matches.json` under
-  `data/runtime/`, readable only by you. Delete `questions.json` to clear the
-  questions saved from Search.
+  `data/runtime/`, readable only by you. To clear the questions saved from Search,
+  delete `questions.json` and dismiss the open suggestions, which quote them.
+- An episode that is indexed again with a different transcript loses its clips until
+  it is summarized again. Shows are told apart by name, so two shows with the same
+  name on one platform share a page.
 
 ## Build a digest
 

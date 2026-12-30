@@ -8,7 +8,7 @@ import unicodedata
 from pathlib import Path
 from uuid import uuid4
 
-from local_preview.local_files import json_bytes, write_atomic
+from local_preview.local_files import json_bytes, read_rebuildable, write_atomic
 from pipelines.export_library import parse_json
 
 
@@ -54,15 +54,19 @@ def ask_json(llm, read, **request):
         reply = llm(temperature=0, max_tokens=8192, **request)
         try:
             return read(parse_json(reply["text"]))
-        except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as exc:
             if attempt == MODEL_ATTEMPTS:
                 raise TopicError("The model returned an unusable reply. Try again.") from exc
 
 
 def text_key(text):
-    """Reduce text to its words for comparing names and questions."""
+    """Reduce text to its words for comparing names and questions.
+
+    Plus and hash signs stay, because they tell names such as C++ and C# apart.
+    """
     text = unicodedata.normalize("NFKC", text).casefold()
-    return " ".join(re.sub(r"[\W_]+", " ", text).split())
+    text = " ".join(re.sub(r"[^\w+#]|_", " ", text).split())
+    return text if re.search(r"\w", text) else ""
 
 
 def _name(value):
@@ -83,16 +87,19 @@ class TopicService:
         self.llm = llm
         self.clock = clock
         self._lock = threading.Lock()
-
-    @staticmethod
-    def _read(path, field):
-        try:
-            return json.loads(path.read_bytes())[field]
-        except FileNotFoundError:
-            return []
+        self._newest_suggestion = 0
 
     def _rows(self):
-        return self._read(self.path, "topics")
+        try:
+            return json.loads(self.path.read_bytes())["topics"]
+        except FileNotFoundError:
+            return []
+        except (KeyError, TypeError, ValueError) as exc:
+            # The owner's choices cannot be rebuilt, so never replace this file.
+            raise TopicError(f"Your saved topics cannot be read. Check {self.path}.") from exc
+
+    def _questions(self):
+        return read_rebuildable(self.questions_path, "questions", list)
 
     def _save(self, rows):
         write_atomic(self.path, json_bytes({"version": 1, "topics": rows}))
@@ -105,7 +112,7 @@ class TopicService:
             if not key:
                 return
             with self._lock:
-                rows = self._read(self.questions_path, "questions")
+                rows = self._questions()
                 if rows and text_key(rows[-1]["text"]) == key:
                     return
                 rows = [row for row in rows if text_key(row["text"]) != key]
@@ -119,7 +126,7 @@ class TopicService:
     def questions(self):
         """Return distinct question texts, newest first."""
         rows = [
-            *self._read(self.questions_path, "questions"),
+            *self._questions(),
             *({"text": text, "asked_at": at} for text, at in self.earlier_questions()),
         ]
         distinct = {}
@@ -158,7 +165,8 @@ class TopicService:
             if row is None and topic_id is not None:
                 raise TopicNotFound("Topic not found")
             if name and any(
-                other is not row and text_key(other["name"]) == text_key(name)
+                (other is not row or (topic_id is None and other["status"] == "approved"))
+                and text_key(other["name"]) == text_key(name)
                 and other["status"] != "dismissed" for other in rows
             ):
                 raise ValueError("You already have a topic with this name.")
@@ -174,6 +182,9 @@ class TopicService:
             row.update(
                 name=name or row["name"], status=status or row["status"], updated_at=now,
             )
+            if row["status"] != "suggested":
+                # The questions only explain a suggestion, so keep no copy after the choice.
+                row["questions"] = []
             self._save(rows)
             return row
 
@@ -183,13 +194,21 @@ class TopicService:
         questions = self.questions()[:QUESTIONS_READ]
         if not questions:
             raise ValueError("There are no saved questions yet. Search for something first.")
-        known = [row["name"] for row in self._rows() if row["status"] != "suggested"]
+        # Dismissed topics are filtered here, so their names are never sent.
+        known = [row["name"] for row in self.approved()]
+        with self._lock:
+            self._newest_suggestion += 1
+            suggestion = self._newest_suggestion
 
         def read(reply):
             names = {row["id"]: " ".join(row["name"].split()) for row in reply["topics"]}
             asked = {row["question"]: row["topic"] for row in reply["questions"]}
             if asked.keys() != set(range(1, len(questions) + 1)):
                 raise ValueError("The reply does not sort every question")
+            if any(type(n) is not int or n < 1 for n in names) or any(
+                type(n) is not int or (n and n not in names) for n in asked.values()
+            ):
+                raise ValueError("The reply uses an unknown topic number")
             found = {}
             for number, text in enumerate(questions, 1):
                 name = names.get(asked[number], "")
@@ -210,12 +229,14 @@ class TopicService:
         with self._lock:
             rows = [row for row in self._rows() if row["status"] != "suggested"]
             taken = {text_key(row["name"]) for row in rows}
-            rows.extend([
+            new = [
                 {
                     "id": f"topic_{uuid4().hex}", "name": name, "status": "suggested",
                     "questions": asked, "created_at": now, "updated_at": now,
                 }
                 for key, (name, asked) in found.items() if key not in taken
-            ][:MAX_SUGGESTIONS])
-            self._save(rows)
+            ][:MAX_SUGGESTIONS]
+            # Keep the open suggestions if nothing new was found or a later request is running.
+            if new and suggestion == self._newest_suggestion:
+                self._save(rows + new)
         return self.list()

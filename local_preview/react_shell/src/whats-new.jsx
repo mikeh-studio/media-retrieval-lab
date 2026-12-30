@@ -50,9 +50,10 @@ export function useRows(path, field, refreshDelay) {
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
-    setError(null);
     apiRequest(path).then((payload) => {
-      if (!cancelled) setRows(Array.isArray(payload[field]) ? payload[field] : []);
+      if (cancelled) return;
+      setRows(Array.isArray(payload[field]) ? payload[field] : []);
+      setError(null);
     }).catch((failure) => {
       if (!cancelled) setError(failure);
     }).finally(() => {
@@ -62,10 +63,10 @@ export function useRows(path, field, refreshDelay) {
   }, [path, field, revision]);
 
   useEffect(() => {
-    if (loading || error || !delay) return;
+    if (loading || !delay) return;
     const timer = setTimeout(() => setRevision((value) => value + 1), delay);
     return () => clearTimeout(timer);
-  }, [delay, rows, loading, error]);
+  }, [delay, rows, loading]);
 
   return { rows, loading, error, refresh: () => setRevision((value) => value + 1) };
 }

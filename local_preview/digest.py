@@ -1,6 +1,7 @@
 """Build and persist release digests and item feedback."""
 
 import json
+import logging
 import re
 import threading
 from collections import Counter
@@ -16,8 +17,10 @@ from local_preview.novelty import (
     source_date,
     translate_claims,
 )
+from local_preview.transcript_lines import fingerprint_lines, numbered_lines
 
 
+logger = logging.getLogger(__name__)
 DIGEST_ID = re.compile(r"digest_[0-9a-f]{32}")
 NOVELTY_WEIGHTS = {"new": 1.0, "contradicts": 1.0, "extends": 0.6}
 REVIEW_RELATIONS = ("new", "contradicts")
@@ -52,6 +55,7 @@ class DigestService:
         self.ingest_log_paths = ingest_log_paths
         self._feedback_lock = threading.Lock()
         self._releases = {}
+        self._transcripts = {}
 
     def build_digest(self, *, window=None, source_ids=None, language, provider, model):
         """Build a release snapshot over exactly one window or source selection."""
@@ -210,21 +214,16 @@ class DigestService:
             reverse=True,
         )
 
-    def latest_releases(self):
-        """Return each source's release from its newest digest, for sources in the library."""
-        # A saved digest never changes, so each file is read once.
-        paths = {
-            path.stem for path in self.directory.glob("digest_*.json")
-            if DIGEST_ID.fullmatch(path.stem)
-        }
-        cache = {name: rows for name, rows in self._releases.items() if name in paths}
-        for name in paths - cache.keys():
-            digest = self.get_digest(name)
-            cache[name] = [
+    def _clips(self, digest_id):
+        """Return what show pages need from one digest, or nothing if its file is damaged."""
+        try:
+            digest = self.get_digest(digest_id)
+            return [
                 {
-                    "key": f"{name}:{release['source_id']}",
-                    "digest_id": name,
+                    "key": f"{digest_id}:{release['source_id']}",
+                    "digest_id": digest_id,
                     "created_at": digest["created_at"],
+                    "source_fingerprint": release.get("source_fingerprint"),
                     **{key: release[key] for key in ("source_id", "title", "published_at")},
                     "highlights": [
                         {
@@ -237,13 +236,42 @@ class DigestService:
                 }
                 for release in digest["releases"]
             ]
+        except (AttributeError, DigestNotFound, KeyError, TypeError, ValueError):
+            logger.warning("Skipping unreadable digest %s", digest_id, exc_info=True)
+            return []
+
+    def _is_current(self, release):
+        """Tell whether a release was summarized from the episode's present transcript."""
+        source_id = release["source_id"]
+        record = self.library.videos.get(source_id)
+        if record is None:
+            return False
+        segments = (record.get("full_transcript") or {}).get("segments")
+        if not segments or not release["source_fingerprint"]:
+            return True
+        # Indexing an episode again replaces the list, so hash each list once.
+        known, fingerprint = self._transcripts.get(source_id, (None, None))
+        if known is not segments:
+            fingerprint = fingerprint_lines(numbered_lines(segments))
+            self._transcripts[source_id] = (segments, fingerprint)
+        return release["source_fingerprint"] == fingerprint
+
+    def latest_releases(self):
+        """Return each source's release from its newest digest of the present transcript."""
+        # A saved digest never changes, so each file is read once.
+        paths = {
+            path.stem for path in self.directory.glob("digest_*.json")
+            if DIGEST_ID.fullmatch(path.stem)
+        }
+        cache = {name: rows for name, rows in self._releases.items() if name in paths}
+        cache.update({name: self._clips(name) for name in paths - cache.keys()})
         self._releases = cache
         latest = {}
         for row in sorted(
             (row for rows in cache.values() for row in rows),
             key=lambda row: (row["created_at"], row["digest_id"]),
         ):
-            if row["source_id"] in self.library.videos:
+            if self._is_current(row):
                 latest[row["source_id"]] = row
         return latest
 

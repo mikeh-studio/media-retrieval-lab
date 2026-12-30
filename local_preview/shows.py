@@ -5,17 +5,21 @@ appears once it has been summarized. A model decides which clips fit a topic.
 """
 
 import json
+import logging
 import threading
 from collections import defaultdict
 from hashlib import sha256
 from pathlib import Path
 
-from local_preview.local_files import json_bytes, write_atomic
+from local_preview.local_files import json_bytes, read_rebuildable, write_atomic
 from local_preview.novelty import release_date
-from local_preview.topics import ask_json
+from local_preview.topics import TopicError, ask_json
 
 
+logger = logging.getLogger(__name__)
 MAX_REASON_CHARS = 300
+# Keeps the reply, with a reason for each pair, well inside the output limit.
+PAIRS_PER_REQUEST = 40
 OTHER_IMPORTANCE = 3
 
 FIND_PROMPT = """Find the topics that each clip from a podcast or video episode may be about.
@@ -86,7 +90,8 @@ class ShowService:
         self.topics = topics
         self.options = options
         self.llm = llm
-        self._match_lock = threading.Lock()
+        self._file_lock = threading.Lock()
+        self._show_locks = {}
 
     def _episodes(self):
         """Group (source ID, record) pairs by show ID, with each show's name."""
@@ -98,10 +103,7 @@ class ShowService:
         return shows, names
 
     def _matches(self):
-        try:
-            return json.loads(self.path.read_bytes())["matches"]
-        except FileNotFoundError:
-            return {}
+        return read_rebuildable(self.path, "matches", dict)
 
     def list(self):
         """List shows, the one with the most episodes first."""
@@ -190,28 +192,45 @@ class ShowService:
             ],
         }
 
+    def _save_match(self, release, found):
+        with self._file_lock:
+            # Keep results for the newest digest of each episode only.
+            current = {row["key"] for row in self.digests().latest_releases().values()}
+            matches = {key: rows for key, rows in self._matches().items() if key in current}
+            matches.setdefault(release["key"], {}).update(found)
+            write_atomic(self.path, json_bytes({"version": 1, "matches": matches}))
+
     def match(self, show_id, payload):
         """Check each summarized episode against the approved topics, saving as it goes.
 
-        Saved results are reused unless the request asks to ``recheck`` them.
+        Saved results are reused unless the request asks to ``recheck`` them. An episode
+        whose replies are unusable keeps its saved results and does not stop the others.
         """
         options = self.options(payload)
         recheck = payload.get("recheck", False)
         if type(recheck) is not bool:
             raise ValueError("recheck must be true or false")
-        with self._match_lock:
-            _, _, releases = self._load(show_id)
-            topics, matches = self.topics().approved(), self._matches()
-            # Keep results for the newest digest of each episode only.
-            current = {row["key"] for row in self.digests().latest_releases().values()}
-            matches = {key: rows for key, rows in matches.items() if key in current}
+        _, _, releases = self._load(show_id)
+        with self._file_lock:
+            show_lock = self._show_locks.setdefault(show_id, threading.Lock())
+        failed = []
+        with show_lock:
             for release in releases:
-                asked = self._missing(release, topics, {} if recheck else matches)
+                # Read the topics each time, so that a removed one is no longer sent.
+                asked = self._missing(
+                    release, self.topics().approved(), {} if recheck else self._matches()
+                )
                 if asked:
-                    matches.setdefault(release["key"], {}).update(
-                        self._ask(release, asked, options)
-                    )
-                    write_atomic(self.path, json_bytes({"version": 1, "matches": matches}))
+                    try:
+                        self._save_match(release, self._ask(release, asked, options))
+                    except TopicError:
+                        logger.warning("Could not match %s", release["key"], exc_info=True)
+                        failed.append(release["title"])
+        if failed:
+            raise TopicError(
+                f"The model returned unusable replies for {len(failed)} of {len(releases)} "
+                f"episodes: {', '.join(failed)}. The others are saved. Try again."
+            )
         return self.get(show_id)
 
     def _ask(self, release, topics, options):
@@ -231,14 +250,16 @@ class ShowService:
             return [numbered[number] for number in range(1, count + 1)]
 
         def read_pairs(reply):
-            return [
-                (highlight, number)
-                for highlight, row in zip(
-                    highlights, rows_by_number(reply["clips"], "clip", len(highlights))
-                )
-                for number in dict.fromkeys(row["topics"])
-                if type(number) is int and 1 <= number <= len(topics)
-            ]
+            pairs = []
+            rows = rows_by_number(reply["clips"], "clip", len(highlights))
+            for highlight, row in zip(highlights, rows):
+                numbers = row["topics"]
+                if not isinstance(numbers, list) or any(
+                    type(number) is not int or not 1 <= number <= len(topics) for number in numbers
+                ):
+                    raise ValueError("The reply uses an unknown topic number")
+                pairs.extend((highlight, number) for number in dict.fromkeys(numbers))
+            return pairs
 
         pairs = ask_json(
             self.llm, read_pairs, system_prompt=FIND_PROMPT, **request,
@@ -249,32 +270,35 @@ class ShowService:
             }, ensure_ascii=False),
         )
         found = {topic["id"]: {"name": topic["name"], "clips": []} for topic in topics}
-        if not pairs:
-            return found
+        for index in range(0, len(pairs), PAIRS_PER_REQUEST):
+            batch = pairs[index:index + PAIRS_PER_REQUEST]
 
-        def read_checks(reply):
-            checked = []
-            for row in rows_by_number(reply["pairs"], "pair", len(pairs)):
-                reason = " ".join((row.get("reason") or "").split())[:MAX_REASON_CHARS]
-                if row["relevance"] not in (0, 2, 3) or (row["relevance"] and not reason):
-                    raise ValueError("The reply has an invalid rating or no reason")
-                checked.append((row["relevance"], reason))
-            return checked
+            def read_checks(reply, count=len(batch)):
+                checks = []
+                for row in rows_by_number(reply["pairs"], "pair", count):
+                    relevance = row["relevance"]
+                    reason = " ".join((row.get("reason") or "").split())[:MAX_REASON_CHARS]
+                    if type(relevance) is not int or relevance not in (0, 2, 3):
+                        raise ValueError("The reply has an invalid rating")
+                    if relevance and not reason:
+                        raise ValueError("The reply has no reason")
+                    checks.append((relevance, reason))
+                return checks
 
-        checks = ask_json(
-            self.llm, read_checks, **request,
-            system_prompt=CHECK_PROMPT.replace("LANGUAGE", LANGUAGE_NAMES[options["language"]]),
-            user_message=json.dumps({
-                "topics": named,
-                "pairs": [
-                    {"id": n, "topic": number, "clip": highlight["text"]}
-                    for n, (highlight, number) in enumerate(pairs, 1)
-                ],
-            }, ensure_ascii=False),
-        )
-        for (highlight, number), (relevance, reason) in zip(pairs, checks):
-            if relevance:
-                found[topics[number - 1]["id"]]["clips"].append({
-                    "claim_id": highlight["claim_id"], "relevance": relevance, "reason": reason,
-                })
+            checks = ask_json(
+                self.llm, read_checks, **request,
+                system_prompt=CHECK_PROMPT.replace("LANGUAGE", LANGUAGE_NAMES[options["language"]]),
+                user_message=json.dumps({
+                    "topics": named,
+                    "pairs": [
+                        {"id": n, "topic": number, "clip": highlight["text"]}
+                        for n, (highlight, number) in enumerate(batch, 1)
+                    ],
+                }, ensure_ascii=False),
+            )
+            for (highlight, number), (relevance, reason) in zip(batch, checks):
+                if relevance:
+                    found[topics[number - 1]["id"]]["clips"].append({
+                        "claim_id": highlight["claim_id"], "relevance": relevance, "reason": reason,
+                    })
         return found

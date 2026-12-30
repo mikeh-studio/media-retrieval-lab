@@ -688,6 +688,7 @@ class LocalRAGService(
                     library=self.engine.library,
                     subscription_store=self.subscription_store,
                     build_digest=self.build_digest,
+                    latest_releases=lambda: self.digests().latest_releases(),
                 )
             return self._release_summaries
 

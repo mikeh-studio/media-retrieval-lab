@@ -16,8 +16,8 @@ const QUESTIONS_SHOWN = 3;
 const QUESTIONS_SENT = 100;
 
 function readShowId() {
-  const match = window.location.hash.match(/^#\/shows\/([^/]+)$/);
-  return match ? decodeURIComponent(match[1]) : null;
+  // Show IDs need no decoding. Any other address opens the list.
+  return window.location.hash.match(/^#\/shows\/(show_[0-9a-f]+)$/)?.[1] || null;
 }
 
 function shortDate(value) {
@@ -31,6 +31,13 @@ function count(number, noun) {
 function Topic({ topic, busy, onSave }) {
   const [editing, setEditing] = useState(false);
   const suggested = topic.status === "suggested";
+  const editButton = useRef(null);
+  const cancelled = useRef(false);
+
+  useEffect(() => {
+    if (!editing && cancelled.current) editButton.current.focus();
+    cancelled.current = false;
+  }, [editing]);
 
   async function rename(event) {
     event.preventDefault();
@@ -44,7 +51,7 @@ function Topic({ topic, busy, onSave }) {
         <form className="shows-inline" onSubmit={rename}>
           <label>Topic name<input name="name" defaultValue={topic.name} maxLength={60} required autoFocus /></label>
           <button className="btn" type="submit" disabled={busy}>{suggested ? "Save and follow" : "Save"}</button>
-          <button className="btn secondary" type="button" onClick={() => setEditing(false)}>Cancel</button>
+          <button className="btn secondary" type="button" onClick={() => { cancelled.current = true; setEditing(false); }}>Cancel</button>
         </form>
       ) : (
         <>
@@ -62,7 +69,7 @@ function Topic({ topic, busy, onSave }) {
               <button className="btn" type="button" disabled={busy} aria-label={`Follow ${topic.name}`}
                 onClick={() => onSave({ id: topic.id, status: "approved" }, `Following “${topic.name}”.`)}>Follow</button>
             ) : null}
-            <button className="btn secondary" type="button" disabled={busy} aria-label={`Edit ${topic.name}`}
+            <button ref={editButton} className="btn secondary" type="button" disabled={busy} aria-label={`Edit ${topic.name}`}
               onClick={() => setEditing(true)}>Edit</button>
             <button className="btn secondary" type="button" disabled={busy}
               aria-label={`${suggested ? "Dismiss" : "Remove"} ${topic.name}`}
@@ -77,11 +84,12 @@ function Topic({ topic, busy, onSave }) {
   );
 }
 
-function Topics({ onChange }) {
+function Topics({ showId, onChange }) {
   const [topics, setTopics] = useState(null);
   const [busy, setBusy] = useState(null);
   const [error, setError] = useState(null);
   const [notice, setNotice] = useState("");
+  const heading = useRef(null);
 
   async function run(state, action, message) {
     setBusy(state);
@@ -101,11 +109,14 @@ function Topics({ onChange }) {
 
   const load = async () => setTopics((await apiRequest("/v1/topics")).topics);
   useEffect(() => { run("loading", load, ""); }, []);
+  useEffect(() => { setNotice(""); }, [showId]);
 
   const save = (body, message) => run("saving", async () => {
     await apiRequest("/v1/topics", { method: "POST", body });
     await load();
     onChange();
+    // A changed topic can move or disappear, and would take the focus with it.
+    if (body.id) heading.current?.focus();
   }, message);
 
   const suggest = () => run("suggesting", async () => {
@@ -132,7 +143,7 @@ function Topics({ onChange }) {
   );
   return (
     <section className="panel" aria-labelledby="shows-topics">
-      <h2 className="section-title" id="shows-topics">Your topics</h2>
+      <h2 className="section-title" id="shows-topics" ref={heading} tabIndex={-1}>Your topics</h2>
       <p className="section-desc">Show pages group clips by the topics you follow. Suggestions come from your past searches and count only once you follow them.</p>
       {topics && !followed.length ? <p>You don't follow any topics yet.</p> : null}
       {followed.length ? list(followed) : null}
@@ -145,7 +156,7 @@ function Topics({ onChange }) {
       {topics ? (
         <p className="lab-hint">
           {topics.question_count
-            ? `Suggesting sends your ${count(Math.min(topics.question_count, QUESTIONS_SENT), "most recent question")} to your provider from Settings.`
+            ? `Suggesting sends your ${count(Math.min(topics.question_count, QUESTIONS_SENT), "most recent question")} and the names of topics you follow to your provider from Settings.`
             : "No saved questions yet. Questions you ask on the Search page are saved on this computer and can then suggest topics."}
         </p>
       ) : null}
@@ -217,20 +228,21 @@ function Episodes({ show, summaries }) {
       <ul className="shows-topics">
         {shown.map((row) => {
           const summary = summaries.rows.find((item) => item.source_id === row.source_id);
-          const pending = summary && summary.status !== "failed";
+          const pending = summary && isActive(summary);
+          const failed = summary?.status === "failed";
           return (
             <li className="shows-topic" key={row.source_id}>
               <div>
                 <strong>{row.title}</strong>
                 <p className="lab-muted">
-                  {[shortDate(row.published_at), summary && SUMMARY_STATUS[summary.status]].filter(Boolean).join(" · ")}
+                  {[shortDate(row.published_at), pending && SUMMARY_STATUS[summary.status]].filter(Boolean).join(" · ")}
                 </p>
-                {summary?.status === "failed" ? <p role="alert">{summary.error?.message}</p> : null}
+                {failed ? <p role="alert">{summary.error?.message}</p> : null}
               </div>
               {pending ? null : (
-                <button className="btn secondary" type="button" aria-label={`Summarize ${row.title}`}
+                <button className="btn secondary" type="button" aria-label={`${failed ? "Try again" : "Summarize"}: ${row.title}`}
                   disabled={Boolean(requesting) || summaries.loading} onClick={() => summarize(row)}>
-                  {requesting === row.source_id ? "Starting…" : summary ? "Try again" : "Summarize"}
+                  {requesting === row.source_id ? "Starting…" : failed ? "Try again" : "Summarize"}
                 </button>
               )}
             </li>
@@ -241,18 +253,19 @@ function Episodes({ show, summaries }) {
         <button className="btn secondary" type="button" onClick={() => setShowAll(true)}>Show {count(waiting.length - shown.length, "more episode")}</button>
       ) : null}
       <FriendlyError error={error} title="Could not start the summary." />
+      <FriendlyError error={summaries.error} title="Could not check summary progress." onRetry={summaries.refresh} />
     </article>
   );
 }
 
-function Show({ showId, topicsRevision }) {
+function Show({ showId, revision, run, onFindClips }) {
   const [show, setShow] = useState(null);
   const [error, setError] = useState(null);
-  const [matching, setMatching] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [playback, setPlayback] = useState(null);
   const trigger = useRef(null);
   const summaries = useRows("/v1/release-summaries", "summaries", (rows) => (rows.some(isActive) ? 3000 : null));
+  const matching = Boolean(run?.busy);
   const ready = summaries.rows.filter((row) => row.status === "ready").length;
   const path = `/v1/shows/${encodeURIComponent(showId)}`;
 
@@ -265,21 +278,10 @@ function Show({ showId, topicsRevision }) {
       if (!cancelled) setError(failure);
     });
     return () => { cancelled = true; };
-  }, [path, topicsRevision, ready, attempt]);
+  }, [path, revision, ready, attempt]);
 
-  async function findClips(recheck) {
-    setMatching(true);
-    setError(null);
-    try {
-      const { provider, model, language } = await summaryOptions(show.episodes[0]?.language === "ja" ? "ja" : "en");
-      await apiRequest(`${path}/match`, { method: "POST", body: { provider, model, language, recheck } });
-      // Topics can change while clips are being found, so load the page again.
-      setAttempt((value) => value + 1);
-    } catch (failure) {
-      setError(failure);
-    } finally {
-      setMatching(false);
-    }
+  function findClips(recheck) {
+    onFindClips(showId, show.episodes[0]?.language === "ja" ? "ja" : "en", recheck);
   }
 
   function play(source, button) {
@@ -320,7 +322,7 @@ function Show({ showId, topicsRevision }) {
         </div>
       ) : null}
       <p className="lab-hint" role="status">{matching ? "Your provider is comparing the clips with your topics. This can take a few minutes." : ""}</p>
-      <FriendlyError error={error} title="Could not update this show." />
+      <FriendlyError error={error || run?.error} title="Could not update this show." />
       {show.topics.map((topic) => (
         <ClipGroup key={topic.id} title={topic.name} clips={topic.clips} onPlay={play}
           empty={show.unchecked_count ? "No clips found yet." : "No clips on this topic in the summarized episodes."} />
@@ -334,7 +336,8 @@ function Show({ showId, topicsRevision }) {
   );
 }
 
-function ShowList({ shows }) {
+function ShowList() {
+  const shows = useRows("/v1/shows", "shows");
   return (
     <section className="panel" aria-labelledby="shows-list">
       <h2 className="section-title" id="shows-list">Choose a show</h2>
@@ -358,8 +361,24 @@ function ShowList({ shows }) {
 
 export function ShowsPage() {
   const [showId, setShowId] = useState(readShowId);
-  const [topicsRevision, setTopicsRevision] = useState(0);
-  const shows = useRows("/v1/shows", "shows");
+  const [revision, setRevision] = useState(0);
+  // Finding clips continues when another show is opened, so its state is kept here.
+  const [runs, setRuns] = useState({});
+  const refresh = () => setRevision((value) => value + 1);
+
+  async function findClips(id, episodeLanguage, recheck) {
+    const setRun = (run) => setRuns((current) => ({ ...current, [id]: run }));
+    setRun({ busy: true });
+    try {
+      const { provider, model, language } = await summaryOptions(episodeLanguage);
+      await apiRequest(`/v1/shows/${id}/match`, { method: "POST", body: { provider, model, language, recheck } });
+      setRun(null);
+    } catch (failure) {
+      setRun({ error: failure });
+    }
+    // Load the page even after a failure, because finished episodes are saved.
+    refresh();
+  }
 
   useEffect(() => {
     const onHashChange = () => setShowId(readShowId());
@@ -373,10 +392,10 @@ export function ShowsPage() {
       {showId ? (
         <>
           <p><button className="btn secondary" type="button" onClick={() => navigate("/shows")}>All shows</button></p>
-          <Show key={showId} showId={showId} topicsRevision={topicsRevision} />
+          <Show key={showId} showId={showId} revision={revision} run={runs[showId]} onFindClips={findClips} />
         </>
-      ) : <ShowList shows={shows} />}
-      <Topics onChange={() => setTopicsRevision((value) => value + 1)} />
+      ) : <ShowList />}
+      <Topics showId={showId} onChange={refresh} />
     </div>
   );
 }

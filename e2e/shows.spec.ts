@@ -106,7 +106,7 @@ test("topics count only once followed, and then shape the show's page", async ({
   await expect(page.locator(".appbar-nav").getByRole("button", { name: "What's new" })).toHaveAttribute("aria-current", "page");
 
   const topics = page.getByRole("region", { name: "Your topics" });
-  await expect(topics).toContainText("sends your 12 most recent questions");
+  await expect(topics).toContainText("sends your 12 most recent questions and the names of topics you follow");
   await topics.getByRole("button", { name: "Suggest topics" }).click();
   await expect(topics).toContainText("You asked: “How do boats fold?”, “Which fold floats best?”");
   await expect(topics).toContainText("You don't follow any topics yet.");
@@ -122,6 +122,7 @@ test("topics count only once followed, and then shape the show's page", async ({
   await topics.getByRole("button", { name: "Save and follow" }).click();
   await topics.getByRole("button", { name: "Dismiss Glue choice" }).click();
   await expect(topics).not.toContainText("You asked");
+  await expect(topics.getByRole("heading", { name: "Your topics" })).toBeFocused();
   expect(state.bodies).toEqual([
     { id: "s1", name: "Folding boats", status: "approved" }, { id: "s2", status: "dismissed" },
   ]);
@@ -129,6 +130,7 @@ test("topics count only once followed, and then shape the show's page", async ({
   state.failMatch = true;
   await show.getByRole("button", { name: "Find clips for my topics" }).click();
   await expect(show.getByRole("alert")).toContainText("Could not update this show.");
+  await expect(show.getByRole("alert")).toContainText("unusable reply");
   await show.getByRole("button", { name: "Find clips for my topics" }).click();
   await expect(show.getByRole("heading", { name: "Folding boats" })).toBeVisible();
   await expect(show.getByText("Why it's here: It compares folds")).toHaveCount(5);
@@ -149,14 +151,55 @@ test("plays a clip and summarizes a waiting episode", async ({ page }) => {
   await show.getByRole("button", { name: /9:00/ }).click();
   await expect(show.locator("audio, video")).toBeVisible();
 
-  await show.getByRole("button", { name: "Summarize Paper Sails" }).click();
-  await expect(show.getByRole("button", { name: "Summarize Paper Sails" })).toHaveCount(0);
+  await show.getByRole("button", { name: "Summarize: Paper Sails" }).click();
+  await expect(show.getByRole("button", { name: "Summarize: Paper Sails" })).toHaveCount(0);
 
   await page.getByRole("button", { name: "All shows" }).click();
   await expect(page.getByRole("heading", { name: "Choose a show" })).toBeVisible();
   await page.getByLabel("Add a topic").fill("Paper sails");
   await page.getByRole("button", { name: "Add", exact: true }).click();
   await expect(page.getByRole("button", { name: "Remove Paper sails" })).toBeVisible();
+});
+
+test("keeps finding clips while another page is open", async ({ page }) => {
+  const state = await mockShows(page);
+  state.topics.push({ id: "t0", name: "Folding boats", status: "approved", questions: [], created_at: date, updated_at: date });
+  let finish = () => {};
+  const waiting = new Promise<void>((resolve) => { finish = resolve; });
+  await page.route(`**/v1/shows/${showId}/match`, async (route) => { await waiting; await route.fallback(); });
+  await page.goto(`/index.html#/shows/${showId}`);
+  await page.getByRole("button", { name: "Find clips for my topics" }).click();
+  await page.getByRole("button", { name: "All shows" }).click();
+  await page.getByRole("link", { name: "Open Paper Radio" }).click();
+  await expect(page.getByRole("button", { name: "Finding clips…" })).toBeDisabled();
+  finish();
+  await expect(page.getByText("Why it's here: It compares folds")).toHaveCount(5);
+});
+
+test("recovers from a failed progress check and a damaged address", async ({ page }) => {
+  const state = await mockShows(page);
+  let status = "running";
+  await page.route("**/v1/release-summaries", (route) => {
+    if (status === "error") return route.fulfill({ status: 500, json: { ok: false, error: { code: "INTERNAL_ERROR", message: "Busy" } } });
+    return route.fulfill({ json: { ok: true, summaries: [{ source_id: "pod_sails", status, title: "Paper Sails", published_at: date, error: { message: "No sails." } }] } });
+  });
+  await page.goto(`/index.html#/shows/${showId}`);
+  await expect(page.getByRole("button", { name: "Find clips for my topics" })).toHaveCount(0);
+  await expect(page.getByText(/In progress|Summarizing|Running/)).toBeVisible();
+  status = "error";
+  await expect(page.getByText("Could not check summary progress.")).toBeVisible();
+  status = "failed";
+  await expect(page.getByRole("button", { name: "Try again: Paper Sails" })).toBeVisible();
+  await expect(page.getByText("Could not check summary progress.")).toHaveCount(0);
+
+  await page.getByRole("button", { name: "Suggest topics" }).click();
+  await page.getByRole("button", { name: "Edit Glue choice" }).click();
+  await page.getByRole("button", { name: "Cancel" }).click();
+  await expect(page.getByRole("button", { name: "Edit Glue choice" })).toBeFocused();
+  expect(state.bodies).toEqual([]);
+
+  await page.goto("/index.html#/shows/%");
+  await expect(page.getByRole("heading", { name: "Choose a show" })).toBeVisible();
 });
 
 test("fits a phone screen", async ({ page }) => {
