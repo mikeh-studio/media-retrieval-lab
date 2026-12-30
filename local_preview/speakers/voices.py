@@ -1,9 +1,11 @@
 """Label transcript lines with voices, and name voices only on quoted evidence."""
 import json
+import logging
 import re
 import unicodedata
 from collections import Counter
 from difflib import SequenceMatcher
+from itertools import combinations
 from typing import NamedTuple
 
 from local_preview.transcript_lines import numbered_lines
@@ -11,7 +13,8 @@ from pipelines.export_library import parse_json
 
 from .align import MAX_GAP_SECONDS, label_segments
 
-NAMING_VERSION = 4
+logger = logging.getLogger(__name__)
+NAMING_VERSION = 5
 VOICE_LABEL = re.compile(r"\bVoice \d{1,3}(?![0-9A-Za-z])", re.IGNORECASE)
 _JAPANESE = re.compile(r"[\u3041-\u30fa\u3400-\u9fff]")
 _HONORIFIC = re.compile(r"(?<=.)(?:さん|ちゃん|くん|さま|様|氏)$")
@@ -44,10 +47,11 @@ transcript's. Say "strong" only if the evidence leaves no other person it could 
 otherwise "weak". Use null for a voice you cannot name. A wrong name is worse than no
 name. Return one strict JSON object, no markdown:
 {"voices":[{"voice":1,"name":"...","strength":"strong","evidence":[{"kind":"addressed","line":12,"quote":"..."}]}]}"""
-# The second question starts elsewhere, so that agreement means more than a repeat.
+# Each question starts elsewhere, so that agreement means more than a repeat.
 NAMING_ORDERS = (
     "Take the voices in order, from the lowest number.",
     "Take the voices from the highest number to the lowest, and judge each one on its own.",
+    "Start with the voices that talk the most, and look for evidence in the whole transcript.",
 )
 
 
@@ -308,29 +312,53 @@ def check_reply(reply, lines, rows, title, show):
     return checked
 
 
-def agree(first, second):
-    """Return the names that two checked replies both give, one person per voice."""
+def _same_person(a, b):
+    """Return whether two names can be one person's, such as AJ and Ajay Mitchell.
+
+    Only a first name written as initials counts as a short form. Ann and Anna Lee
+    can be two people.
+    """
+    if _name_words(a) <= _name_words(b) or _name_words(b) <= _name_words(a):
+        return True
+    a, b = a.replace(".", "").split(), b.replace(".", "").split()
+    short, full = sorted((a, b), key=lambda name: len(name[0]))
+    return (
+        len(short) > 1
+        and norm(" ".join(short[1:])) == norm(" ".join(full[1:]))
+        and re.fullmatch(r"[A-Z]{2,3}", short[0]) is not None
+        and not "".join(short[1:]).isupper()
+        and norm(full[0]).startswith(norm(short[0]))
+    )
+
+
+def agree(*replies):
+    """Return the names that two or more checked replies give and none contradicts."""
+    given = [
+        {voice: row["name"] for voice, row in reply.items() if row["usable"]} for reply in replies
+    ]
     names = {}
-    for voice in first.keys() & second.keys():
-        if first[voice]["usable"] and second[voice]["usable"]:
-            a, b = first[voice]["name"], second[voice]["name"]
-            if _name_words(a) <= _name_words(b) or _name_words(b) <= _name_words(a):
-                names[voice] = max(a, b, key=len)
-    return {
-        voice: name
-        for voice, name in sorted(names.items())
+    for voice in sorted(set().union(*given)):
+        votes = [reply[voice] for reply in given if voice in reply]
+        if len(votes) < 2 or not all(_same_person(a, b) for a, b in combinations(votes, 2)):
+            continue
+        name = max(votes, key=len)
         if not any(
-            other != voice
-            and (_name_words(name) <= _name_words(taken) or _name_words(taken) <= _name_words(name))
-            for other, taken in names.items()
-        )
+            voice not in reply and any(_same_person(name, other) for other in reply.values())
+            for reply in given
+        ):
+            names[voice] = name
+    # One person has one voice.
+    return {
+        voice: name for voice, name in names.items()
+        if not any(other != voice and _same_person(name, taken) for other, taken in names.items())
     }
 
 
 def name_voices(lines, rows, title, show, llm):
     """Ask the model twice and keep the names both replies support.
 
-    Return the names and the two checked replies.
+    Ask a third time when only one reply has a usable name for a voice. Return the
+    names and the checked replies.
     """
     shown = "\n".join(
         f"[{line['line']:04d}] {text}" for line, text in zip(lines, render(rows, {}))
@@ -347,5 +375,12 @@ def name_voices(lines, rows, title, show, llm):
                 continue
         raise NamingError("The naming step returned invalid JSON three times.")
 
-    replies = [ask(order) for order in NAMING_ORDERS]
+    replies = [ask(order) for order in NAMING_ORDERS[:2]]
+    named = [{voice for voice, row in reply.items() if row["usable"]} for reply in replies]
+    if named[0] != named[1]:
+        try:
+            replies.append(ask(NAMING_ORDERS[2]))
+        except Exception:
+            # The names that two replies agree on do not depend on this one.
+            logger.warning("The third naming question failed, so two replies decide", exc_info=True)
     return agree(*replies), replies

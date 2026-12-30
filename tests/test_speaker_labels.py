@@ -269,6 +269,37 @@ def test_part_of_a_name_that_fits_two_people_credits_neither():
     assert key_areas._labelled_speakers(["ada jones", "Jones"], [1, 2], label) == ["Ada Jones"]
 
 
+@pytest.mark.parametrize("long", [False, True])
+def test_labelled_transcripts_get_their_own_naming_rules(library, tmp_path, monkeypatch, long):
+    if long:
+        monkeypatch.setattr(key_areas, "SINGLE_PASS_MAX_CHARS", 10)
+
+    def requests(speakers):
+        """Return the summary requests: one, or a window and the merge for a long episode."""
+        asked = []
+
+        def llm(**request):
+            if "split by voice" not in request["system_prompt"]:
+                asked.append(request)
+            return LLM()(**request)
+
+        _generate(tmp_path, llm, speakers)
+        return asked
+
+    labelled, plain = requests(_speakers(library)), requests(None)
+    assert len(labelled) == len(plain) == 1 + long
+    for request in labelled:
+        assert '"named_voices": ["Ada Moss"]' in request["user_message"]
+        assert key_areas._NAMING_RULE not in request["system_prompt"]
+    for request in plain:
+        assert "named_voices" not in request["user_message"]
+        assert key_areas._NAMING_RULE in request["system_prompt"]
+        assert "Voice N" not in request["system_prompt"]
+    assert key_areas._LABELLED_NAMING_RULE in labelled[0]["system_prompt"]
+    if long:
+        assert key_areas._LABELLED_MERGE_RULE in labelled[1]["system_prompt"]
+
+
 def test_labels_off_leaves_a_transcripts_own_voice_labels_alone():
     lines = [{"text": "Voice 1: Yes."}]
     assert key_areas._speakers(["Voice 1"], [1], lines, [{"speaker_label": None}]) == ["Voice 1"]
