@@ -307,20 +307,20 @@ episode is summarized and saved beside its transcript.
 On one Apple silicon Mac, `mps` took about 3.5 minutes per hour of audio and `cpu`
 nearly an hour. The model runs in its own process, one episode at a time, and
 needs several GB of memory. It works offline with its usage reports turned off.
-The process stops at its time limit, or when the app stops. Naming adds two model
-calls per episode, or up to six when replies are unusable. They send the transcript
-to the chosen summary provider.
+The process stops at its time limit, or when the app stops. Naming adds two or
+three model calls per episode, or up to nine when replies are unusable. They send the
+transcript to the chosen summary provider.
 
-A voice gets a name only when both replies name the same person (AJ and Ajay Mitchell
-count as one), call the evidence
-strong and quote a line that is really in the transcript and fits that voice. A person
-who is introduced or called by name must be the next other voice to talk, within three
-minutes, so guests introduced one after another can stay unnamed. Other voices
-stay unnamed, and only named voices are credited as speakers. With several guests, the
-model is told not to guess who an unnamed voice is. A key point that lists a named person
-whose voice is not on its cited lines is asked for again, then left out if it is still wrong. The result is saved with the episode. The check cannot tell
-whether a quote truly points to that person, so names can still be wrong. So can
-the voices, most often when people talk over each other.
+A voice gets a name only when two replies name the same person (AJ and Ajay Mitchell
+count as one) and no other reply contradicts them. Both must call the evidence strong and
+quote a line that is really in the transcript and fits that voice. A third reply is asked
+for only when one of the first two could not name a voice that the other did. A person who
+is introduced or called by name must be the next other voice to talk, within three
+minutes, so guests introduced one after another can stay unnamed. Other voices stay
+unnamed, and only named voices are credited as speakers. With several guests, the model is
+told not to guess who an unnamed voice is. The result is saved with the episode. The check
+cannot tell whether a quote truly points to that person, so names can still be wrong. So
+can the voices, most often when people talk over each other.
 
 Labelled and unlabelled key areas are saved apart, so switching labels on or off
 generates key areas again unless that version was saved before. With labels on, a new

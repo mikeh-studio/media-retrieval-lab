@@ -282,6 +282,16 @@ def test_a_short_first_name_is_the_same_person_but_a_similar_one_is_not():
     assert agree(two_voices, two_voices) == {}
 
 
+def test_a_third_reply_settles_a_voice_unless_another_contradicts_it():
+    ada, other = _names(v1=("Ada Moss", True)), _names(v2=("Ada Moss", True))
+    unsure = _names(v1=("Bea Cole", False))
+    assert agree(ada, unsure) == {}
+    assert agree(ada, unsure, ada) == agree(unsure, ada, ada) == {1: "Ada Moss"}
+    # The same person on another voice, or another person on this voice.
+    assert agree(ada, other, ada) == {}
+    assert agree(ada, _names(v1=("Bea Cole", True)), ada) == {}
+
+
 def test_voice_numbers_never_reach_the_finished_text():
     assert hide_voice_numbers("Voice 2 disagrees. Later Voice 10 agrees.", "en") == (
         "A speaker disagrees. Later a speaker agrees."
@@ -325,3 +335,23 @@ def test_naming_asks_twice_in_different_words_and_retries_bad_json(episode):
     assert messages[0] == messages[1] != messages[2]
     with pytest.raises(NamingError, match="invalid JSON"):
         name_voices(*episode, "A harbor story", "Quay Talk", lambda **_: {"text": "no"})
+
+
+@pytest.mark.parametrize("second, third, asked, names", [
+    ([_voice(2, "Ada Moss")], None, 2, {2: "Ada Moss"}),
+    ([_voice(2, None)], [_voice(2, "Ada Moss")], 3, {2: "Ada Moss"}),
+    ([_voice(2, "Ada Moss", strength="weak")], [_voice(2, None)], 3, {}),
+    ([_voice(2, None)], None, 5, {}),
+])
+def test_a_third_reply_is_asked_for_only_when_it_can_help(episode, second, third, asked, names):
+    replies = [[_voice(2, "Ada Moss")], second, third]
+    messages = []
+
+    def llm(*, system_prompt, user_message):
+        messages.append(user_message)
+        voices = replies[len(dict.fromkeys(messages)) - 1]
+        return {"text": "not json" if voices is None else json.dumps({"voices": voices})}
+
+    found, _ = name_voices(*episode, "A harbor story", "Quay Talk", llm)
+    assert found == names and len(messages) == asked
+    assert len(set(messages)) == min(asked, 3)

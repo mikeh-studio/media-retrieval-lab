@@ -269,72 +269,23 @@ def test_part_of_a_name_that_fits_two_people_credits_neither():
     assert key_areas._labelled_speakers(["ada jones", "Jones"], [1, 2], label) == ["Ada Jones"]
 
 
-def _credit(line, speaker, text="It is busy."):
-    """Return a draft with one good point and one that credits this speaker for this line."""
-    section = DRAFT["sections"][0]
-    points = [{"text": "She is glad to be here.", "evidence_lines": [2], "speakers": ["Ada Moss"]},
-              {"text": text, "evidence_lines": [line], "speakers": [speaker]}]
-    return {**DRAFT, "sections": [{**section, "key_points": points}]}
-
-
-class DraftLLM(LLM):
-    """Answer with these drafts in turn, repeating the last."""
-
-    def __init__(self, *drafts):
-        super().__init__()
-        self.replies, self.messages, self.prompts = list(drafts), [], []
-
-    def __call__(self, *, system_prompt, user_message, **options):
-        if "split by voice" in system_prompt:
-            return super().__call__(system_prompt=system_prompt, user_message=user_message)
-        self.messages.append(user_message)
-        self.prompts.append(system_prompt)
-        return {"text": json.dumps(self.replies.pop(0) if len(self.replies) > 1 else self.replies[0])}
-
-
-def _points(result):
-    return [(row["text"], row["speakers"]) for row in result["sections"][0]["key_points"]]
-
-
-GOOD = ("She is glad to be here.", ["Ada Moss"])
-
-
-def test_a_point_that_credits_another_voice_is_asked_for_again(library, tmp_path):
-    llm = DraftLLM(_credit(3, "Ada", "Ada asks about it."), _credit(3, "", "A host asks about it."))
-    result = _generate(tmp_path, llm, _speakers(library))
-    assert _points(result) == [GOOD, ("A host asks about it.", [])]
-    assert len(llm.messages) == 2 and '"wrong_speaker": "Ada Moss"' in llm.messages[1]
-    assert "Ada asks about it." in llm.messages[1] and result["generation_details"]["retries"] == 1
-
-
-def test_a_point_that_still_credits_another_voice_is_left_out(library, tmp_path):
-    llm = DraftLLM(_credit(3, "Ada Moss", "Ada asks about it."))
-    assert _points(_generate(tmp_path, llm, _speakers(library))) == [GOOD]
-    assert len(llm.messages) == 2
-
-
-@pytest.mark.parametrize("line, speaker", [(4, "Ada"), (1, "Ada Moss"), (3, "Bea Finch"), (99, "Ada Moss")])
-def test_right_mentioned_and_unknown_people_are_not_asked_for_again(library, tmp_path, line, speaker):
-    llm = DraftLLM(_credit(line, speaker))
-    _generate(tmp_path, llm, _speakers(library))
-    assert len(llm.messages) == 1
-
-
-def test_long_episodes_check_credits_in_each_window(library, tmp_path, monkeypatch):
-    monkeypatch.setattr(key_areas, "SINGLE_PASS_MAX_CHARS", 10)
-    llm = DraftLLM(_credit(3, "Ada Moss", "Ada asks about it."))
-    assert _points(_generate(tmp_path, llm, _speakers(library))) == [GOOD]
-    # One window, its second try and the merge.
-    assert len(llm.messages) == 3
-
-
 def test_the_model_is_told_which_voices_have_names_only_with_labels(library, tmp_path):
-    llm = DraftLLM(_credit(4, "Ada Moss"))
+    requests = []
+
+    def llm(**request):
+        requests.append(request)
+        return LLM()(**request)
+
     _generate(tmp_path, llm, _speakers(library))
+    labelled = requests[-1]
     _generate(tmp_path, llm, None)
-    assert '"named_voices": ["Ada Moss"]' in llm.messages[0] and "named_voices" not in llm.messages[1]
-    assert "Voice N" in llm.prompts[0] and "Most transcripts do not say" not in llm.prompts[0]
-    assert "Voice N" not in llm.prompts[1] and "Most transcripts do not say" in llm.prompts[1]
+    plain = requests[-1]
+    assert '"named_voices": ["Ada Moss"]' in labelled["user_message"]
+    assert "named_voices" not in plain["user_message"]
+    assert "Voice N" in labelled["system_prompt"]
+    assert "Most transcripts do not say" not in labelled["system_prompt"]
+    assert "Voice N" not in plain["system_prompt"]
+    assert "Most transcripts do not say" in plain["system_prompt"]
 
 
 def test_labels_off_leaves_a_transcripts_own_voice_labels_alone():
