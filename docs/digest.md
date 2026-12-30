@@ -44,7 +44,8 @@ Questions come from Search, which saves them on this computer from this version
 on, from Ask about a single episode, and from search feedback.
 
 **Find clips for my topics** sends the highlights and your topics to the same
-provider, one request per summarized episode. Each clip appears once, under its best
+provider. For each summarized episode, one request proposes clips for your topics
+and a second, stricter one checks them. Each clip appears once, under its best
 topic, with a one-line reason. Clips are ordered by relevance, then importance,
 then date. Highest-rated highlights that match no topic appear under **Other
 highlights**. Results are saved, so only new summaries and new or renamed topics

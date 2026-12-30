@@ -168,10 +168,14 @@ def _model_reply(*, provider, model, user_message, **kwargs):
             {"claim_id": row["claim_id"], "relation": "new", "prior": [], "reason": QUERY}
             for row in json.loads(user_message)["claims"]
         ]}
+    elif '"pairs"' in user_message:
+        result = {"pairs": [
+            {"pair": row["id"], "subject": QUERY, "relevance": 3, "reason": QUERY}
+            for row in json.loads(user_message)["pairs"]
+        ]}
     elif '"clips"' in user_message:
         result = {"clips": [
-            {"clip": row["id"], "matches": [{"topic": 1, "relevance": 3, "reason": QUERY}]}
-            for row in json.loads(user_message)["clips"]
+            {"clip": row["id"], "topics": [1]} for row in json.loads(user_message)["clips"]
         ]}
     elif '"questions"' in user_message:
         result = {"topics": [{"name": "Paper boats", "questions": [1]}]}
