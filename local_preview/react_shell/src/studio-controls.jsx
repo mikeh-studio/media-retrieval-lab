@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { apiRequest, formatSeconds } from "./lab.jsx";
+import { apiRequest, formatSeconds, YOUTUBE_ID_PATTERN } from "./lab.jsx";
 import { audioPlayback, remoteTimingNote } from "../../web/audio-playback.js";
 
 const FALLBACK_LLM_PROVIDER_OPTIONS = {
@@ -107,9 +107,13 @@ export function PlayerPanel({ videoId, startSeconds, title, video }) {
       start={seconds} title={title || videoId} />;
   }
 
-  const safeVideoId = encodeURIComponent(videoId);
+  // Without its library record, an audio source looks like a video. Never send its ID to YouTube.
+  if (!YOUTUBE_ID_PATTERN.test(videoId)) {
+    return <section className="panel"><p role="status">This source is no longer available to play.</p></section>;
+  }
+
   const start = Math.floor(seconds);
-  const src = `https://www.youtube.com/embed/${safeVideoId}?start=${start}&autoplay=1&rel=0&modestbranding=1&playsinline=1`;
+  const src = `https://www.youtube.com/embed/${videoId}?start=${start}&autoplay=1&rel=0&modestbranding=1&playsinline=1`;
 
   return (
     <section className="panel">
@@ -124,6 +128,8 @@ export function PlayerPanel({ videoId, startSeconds, title, video }) {
           className="player-frame"
           title="YouTube player"
           src={src}
+          // YouTube refuses to play (error 153) without the origin, which the app's pages withhold.
+          referrerPolicy="strict-origin-when-cross-origin"
           allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
           allowFullScreen
         />

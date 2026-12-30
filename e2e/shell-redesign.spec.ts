@@ -181,6 +181,41 @@ test("shows supported speaker context on generated study flashcards", async ({
   await expect(speaker).toContainText("Supported by section context");
 });
 
+test("never sends the ID of a deleted audio source to YouTube", async ({ page }) => {
+  const youtube: string[] = [];
+  await page.route("https://www.youtube.com/**", (route) => {
+    youtube.push(route.request().url());
+    return route.fulfill({ body: "" });
+  });
+  await page.addInitScript(() => {
+    localStorage.setItem("yt_rag_ingest_unlocked", "1");
+    sessionStorage.setItem("yt_rag_intro_seen", "1");
+  });
+  await page.route("**/v1/llm-options", (route) => route.fulfill({ json: { providers: [] } }));
+  let videos = [{ video_id: "aud_0123456789abcdef", title: "Paper Boats", language: "en", num_chunks: 1, source_type: "local_audio" }];
+  await page.route("**/v1/videos", (route) => route.fulfill({ json: { videos } }));
+  await page.route("**/v1/study/generate", (route) => route.fulfill({
+    json: {
+      mode: "flashcards", video_id: "aud_0123456789abcdef", video_title: "Paper Boats", provider: "local",
+      model: "deterministic-learning-cards", source: { segment_count: 1, chunk_count: 1 },
+      evidence_pack: { section_count: 1, selected_section_count: 1, selected_sections: [] },
+      deck: { cards: [{
+        card_type: "recall", question: "How do boats fold?", answer: "Twice.", tags: [],
+        evidence: { video_id: "aud_0123456789abcdef", video_title: "Paper Boats", start: 5, timestamp: "0:05" },
+      }] },
+    },
+  }));
+  await page.goto("/index.html#/study");
+  await page.getByRole("button", { name: "Generate Flashcards" }).click();
+  await expect(page.getByText("How do boats fold?").first()).toBeVisible();
+
+  videos = [];
+  await page.reload();
+  await page.locator(".study-history-item").first().click();
+  await expect(page.getByText("This source is no longer available to play.")).toBeVisible();
+  expect(youtube).toEqual([]);
+});
+
 for (const width of [1440, 900]) {
   test(`keeps Library and Search anchored beside the brand at ${width}px`, async ({
     page,

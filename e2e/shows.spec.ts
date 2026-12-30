@@ -203,6 +203,26 @@ test("recovers from a failed progress check and a damaged address", async ({ pag
   await expect(page.getByRole("heading", { name: "Choose a show" })).toBeVisible();
 });
 
+test("tells YouTube only the app's address, so that clips play", async ({ page }) => {
+  await mockShows(page);
+  // The app serves its pages with this header, unlike the test server.
+  await page.route("**/index.html", async (route) => {
+    const response = await route.fetch();
+    await route.fulfill({ response, headers: { ...response.headers(), "referrer-policy": "no-referrer" } });
+  });
+  await page.route(`**/v1/shows/${showId}`, (route) => route.fulfill({
+    json: { ok: true, show: {
+      show_id: showId, name: "Paper Radio", topics: [], unchecked_count: 0, episodes: [],
+      other_clips: [{ ...clip(9, null), source_id: "abcdef12345" }],
+    } },
+  }));
+  const embed = page.waitForRequest("https://www.youtube.com/embed/**");
+  const response = await page.goto(`/index.html#/shows/${showId}`);
+  expect(response.headers()["referrer-policy"]).toBe("no-referrer");
+  await page.getByRole("button", { name: /9:00/ }).click();
+  expect((await (await embed).allHeaders()).referer).toBe(`${new URL(page.url()).origin}/`);
+});
+
 test("fits a phone screen", async ({ page }) => {
   const state = await mockShows(page);
   state.matched = true;
