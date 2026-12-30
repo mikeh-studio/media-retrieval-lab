@@ -267,12 +267,12 @@ function Show({ showId, topicsRevision }) {
     return () => { cancelled = true; };
   }, [path, topicsRevision, ready, attempt]);
 
-  async function findClips() {
+  async function findClips(recheck) {
     setMatching(true);
     setError(null);
     try {
       const { provider, model, language } = await summaryOptions(show.episodes[0]?.language === "ja" ? "ja" : "en");
-      await apiRequest(`${path}/match`, { method: "POST", body: { provider, model, language } });
+      await apiRequest(`${path}/match`, { method: "POST", body: { provider, model, language, recheck } });
       // Topics can change while clips are being found, so load the page again.
       setAttempt((value) => value + 1);
     } catch (failure) {
@@ -308,8 +308,14 @@ function Show({ showId, topicsRevision }) {
       {show.unchecked_count ? (
         <div className="shows-inline">
           <p>{count(show.unchecked_count, "episode")} not yet checked for your topics.</p>
-          <button className="btn" type="button" disabled={matching} onClick={findClips}>
+          <button className="btn" type="button" disabled={matching} onClick={() => findClips(false)}>
             {matching ? "Finding clips…" : "Find clips for my topics"}
+          </button>
+        </div>
+      ) : show.topics.length && summarized ? (
+        <div>
+          <button className="btn secondary" type="button" disabled={matching} onClick={() => findClips(true)}>
+            {matching ? "Checking again…" : "Check all clips again"}
           </button>
         </div>
       ) : null}

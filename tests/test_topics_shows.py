@@ -71,8 +71,14 @@ def world(tmp_path):
     return state
 
 
-def _match(clip, topic=1, relevance=3, reason="It explains the fold."):
-    return {"clip": clip, "topic": topic, "relevance": relevance, "reason": reason}
+def _reply(*clips):
+    """Build a reply from one list of (topic, relevance) or (topic, relevance, reason) per clip."""
+    return {"clips": [
+        {"clip": number, "matches": [
+            dict(zip(("topic", "relevance", "reason"), (*match, "It explains the fold.")[:3])) for match in matches
+        ]}
+        for number, matches in enumerate(clips, 1)
+    ]}
 
 
 def _names(world, status):
@@ -208,10 +214,10 @@ def test_clips_rank_under_their_best_topic_and_are_matched_once(world):
     world.topics().save({"name": "Glue"})
     show_id = _show_id(world)
     assert world.shows().get(show_id)["unchecked_count"] == 2
-    world.replies = [{"matches": [
-        _match(1), _match(2, 1, 2), _match(2, 2), _match(5), _match(6),
-        _match(5, reason="A repeat"), _match(99), _match(1, 9), _match(4, 1, 1), _match(3, 1, 3, " "),
-    ]}]
+    world.replies = [
+        _reply([(1, 3), (9, 3)], [(1, 2), (2, 3)], [(1, 3, " ")], [(1, 1), (True, 3)]),
+        _reply([(1, 3), (1, 3, "A repeat")], [(1, 3)]),
+    ]
     page = world.shows().match(show_id, {})
     assert [(t["name"], [c["text"] for c in t["clips"]]) for t in page["topics"]] == [
         ("Folding", ["Fold slowly", "Fold twice", "Fold the bow"]), ("Glue", ["Glue the hull"]),
@@ -222,7 +228,7 @@ def test_clips_rank_under_their_best_topic_and_are_matched_once(world):
 
     # Nothing is sent again until an episode, a digest or a topic changes.
     assert world.shows().match(show_id, {}) == page
-    assert len(world.requests) == 1
+    assert len(world.requests) == 2
 
 
 def test_only_changed_topics_and_new_episodes_are_checked_again(world):
@@ -230,45 +236,45 @@ def test_only_changed_topics_and_new_episodes_are_checked_again(world):
     folding = world.topics().save({"name": "Folding"})
     world.topics().save({"name": "Glue"})
     show_id = _show_id(world)
-    world.replies = [{"matches": [_match(1)]}]
+    world.replies = [_reply([(1, 3)])]
     world.shows().match(show_id, {})
     world.topics().save({"id": folding["id"], "name": "Bow folds"})
     page = world.shows().get(show_id)
     assert page["unchecked_count"] == 1 and page["topics"][0]["clips"] == []
 
     world.episode("b", ("Fold twice", 2))
-    world.replies = [{"matches": []}, {"matches": []}]
+    world.replies = [_reply([]), _reply([])]
     world.shows().match(show_id, {})
     sent = [([t["name"] for t in r["topics"]], [c["text"] for c in r["clips"]]) for r in world.requests[1:]]
     assert sent == [(["Bow folds"], ["Fold the bow"]), (["Bow folds", "Glue"], ["Fold twice"])]
 
 
 def test_a_failed_request_keeps_finished_ones_and_a_retry_continues(world):
-    for number in range(7):
+    for number in range(3):
         world.episode(f"e{number}", (f"Point {number}", 2), day=number + 1)
     world.topics().save({"name": "Folding"})
     show_id = _show_id(world)
-    world.replies = [{"matches": [_match(1)]}, "not json", {"matches": None}]
+    world.replies = [_reply([(1, 3)]), "not json", {"clips": None}]
     with pytest.raises(TopicError):
         world.shows().match(show_id, {})
     page = world.shows().get(show_id)
     assert page["unchecked_count"] == 2
     assert [clip["text"] for clip in page["topics"][0]["clips"]] == ["Point 0"]
-    world.replies = [{"matches": []}]
+    world.replies = [_reply([]), _reply([])]
     assert world.shows().match(show_id, {})["unchecked_count"] == 0
-    assert len(world.requests[-1]["clips"]) == 2
+    assert len(world.requests) == 5
 
 
 def test_removed_topics_and_replaced_digests_leave_the_page(world):
     world.episode("a", ("Fold the bow", 2))
     topic = world.topics().save({"name": "Folding"})
     show_id = _show_id(world)
-    world.replies = [{"matches": [_match(1)]}]
+    world.replies = [_reply([(1, 3)])]
     world.shows().match(show_id, {})
     world.episode("a", ("Fold it again", 2))
     page = world.shows().get(show_id)
     assert page["unchecked_count"] == 1 and page["topics"][0]["clips"] == []
-    world.replies = [{"matches": [_match(1)]}]
+    world.replies = [_reply([(1, 3)])]
     world.shows().match(show_id, {})
     assert len(json.loads((world.root / "show_matches.json").read_text())["matches"]) == 1
     world.topics().save({"id": topic["id"], "status": "dismissed"})
@@ -285,7 +291,7 @@ def test_simultaneous_requests_ask_the_model_once(world):
     def slow(_request):
         started.set()
         assert release.wait(5)
-        return {"matches": [_match(1)]}
+        return _reply([(1, 3)])
 
     world.replies = [slow]
     threads = [threading.Thread(target=shows.match, args=(show_id, {})) for _ in range(2)]
@@ -299,3 +305,34 @@ def test_simultaneous_requests_ask_the_model_once(world):
         thread.join(5)
     assert len(world.requests) == 1
     assert shows.get(show_id)["unchecked_count"] == 0
+
+
+@pytest.mark.parametrize("partial", [_reply([(1, 3)]), _reply([(1, 3)], [], []), {"clips": []}])
+def test_a_reply_must_judge_every_clip(world, partial):
+    world.episode("a", ("Fold the bow", 2), ("Fold twice", 2))
+    world.topics().save({"name": "Folding"})
+    show_id = _show_id(world)
+    world.replies = [partial, partial]
+    with pytest.raises(TopicError):
+        world.shows().match(show_id, {})
+    assert world.shows().get(show_id)["unchecked_count"] == 1
+    world.replies = [partial, _reply([], [(1, 2)])]
+    page = world.shows().match(show_id, {})
+    assert [clip["text"] for clip in page["topics"][0]["clips"]] == ["Fold twice"]
+
+
+def test_checking_again_replaces_results_and_a_failure_keeps_them(world):
+    world.episode("a", ("Fold the bow", 2))
+    world.topics().save({"name": "Folding"})
+    show_id = _show_id(world)
+    world.replies = [_reply([])]
+    assert world.shows().match(show_id, {})["topics"][0]["clips"] == []
+    world.replies = [_reply([(1, 3)])]
+    found = world.shows().match(show_id, {"recheck": True})
+    assert len(found["topics"][0]["clips"]) == 1
+    world.replies = ["not json", "not json"]
+    with pytest.raises(TopicError):
+        world.shows().match(show_id, {"recheck": True})
+    assert world.shows().get(show_id) == found
+    with pytest.raises(ValueError, match="recheck"):
+        world.shows().match(show_id, {"recheck": "yes"})

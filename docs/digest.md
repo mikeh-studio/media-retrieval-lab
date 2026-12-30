@@ -44,18 +44,19 @@ Questions come from Search, which saves them on this computer from this version
 on, from Ask about a single episode, and from search feedback.
 
 **Find clips for my topics** sends the highlights and your topics to the same
-provider, five episodes in each request. Each clip appears once, under its best
+provider, one request per summarized episode. Each clip appears once, under its best
 topic, with a one-line reason. Clips are ordered by relevance, then importance,
 then date. Highest-rated highlights that match no topic appear under **Other
 highlights**. Results are saved, so only new summaries and new or renamed topics
 are checked later. If a request fails, finished ones are kept and choosing the
-button again continues.
+button again continues. A model can judge the same clip differently from one run
+to the next, so **Check all clips again** replaces the saved results.
 
 - `GET /v1/topics` returns `items` and `question_count`. `POST /v1/topics`
   accepts `name` to add a topic, or `id` with `name`, `status` (`approved` or
   `dismissed`) or both. `POST /v1/topics/suggest` replaces open suggestions.
 - `GET /v1/shows` lists shows. `GET /v1/shows/{id}` returns one page and
-  `POST /v1/shows/{id}/match` checks its clips. The two calls that use a model
+  `POST /v1/shows/{id}/match` checks its clips, all of them with `"recheck": true`. The two calls that use a model
   accept `provider`, `model` and `language`.
 - State is saved in `questions.json`, `topics.json` and `show_matches.json` under
   `data/runtime/`, readable only by you. Delete `questions.json` to clear the

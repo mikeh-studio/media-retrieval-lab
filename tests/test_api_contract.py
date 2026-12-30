@@ -169,7 +169,10 @@ def _model_reply(*, provider, model, user_message, **kwargs):
             for row in json.loads(user_message)["claims"]
         ]}
     elif '"clips"' in user_message:
-        result = {"matches": [{"clip": 1, "topic": 1, "relevance": 3, "reason": QUERY}]}
+        result = {"clips": [
+            {"clip": row["id"], "matches": [{"topic": 1, "relevance": 3, "reason": QUERY}]}
+            for row in json.loads(user_message)["clips"]
+        ]}
     elif '"questions"' in user_message:
         result = {"topics": [{"name": "Paper boats", "questions": [1]}]}
     elif '"candidates"' in user_message:

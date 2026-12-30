@@ -136,6 +136,10 @@ test("topics count only once followed, and then shape the show's page", async ({
   await show.getByRole("button", { name: "Show 2 more for Folding boats" }).click();
   await expect(show.getByText("Why it's here: It compares folds")).toHaveCount(7);
   await expect(show.getByRole("alert")).toHaveCount(0);
+
+  const again = page.waitForRequest(`**/v1/shows/${showId}/match`);
+  await show.getByRole("button", { name: "Check all clips again" }).click();
+  expect((await again).postDataJSON().recheck).toBe(true);
 });
 
 test("plays a clip and summarizes a waiting episode", async ({ page }) => {
