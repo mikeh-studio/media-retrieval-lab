@@ -54,9 +54,11 @@ are checked later. Episodes that fail keep their earlier results, and choosing
 to the next, so **Check all clips again** replaces the saved results.
 
 Vote on a clip to overrule the model. 👎 hides it under that topic, or everywhere if it
-was outside your topics, and **Hidden by your votes** brings it back. 👍 keeps it at the
-top of its topic, even if a later check would drop it. Votes in What's new count as votes
-outside topics. Votes are not sent to the model and do not change how other clips are
+was outside your topics. A clip that also fits another topic moves there. **Hidden by your
+votes** lists each 👎 with its own undo. 👍 keeps a clip at the top, even if a later check
+would drop it from its topic. Votes in What's new count as votes
+outside topics. When votes on a clip disagree, the newest counts. Renaming a topic drops
+its votes. Votes are not sent to the model and do not change how other clips are
 picked. They belong to one summary, so they no longer hide or keep a clip after its
 episode is summarized again.
 
@@ -67,7 +69,8 @@ episode is summarized again.
   `POST /v1/shows/{id}/match` checks its clips, all of them with `"recheck": true`. The two calls that use a model
   accept `provider`, `model` and `language`.
 - `POST /v1/shows/{id}/votes` accepts `digest_id`, `claim_id`, `rating` (`up`, `down` or
-  `null` to clear it) and optional `topic_id`, and returns the page.
+  `null` to clear it) and optional `topic_id`, and returns the page. On the page,
+  `vote_topic_id` says which topic a clip's `rating` belongs to.
 - State is saved in `questions.json`, `topics.json`, `show_matches.json` and
   `clip_votes.json` under
   `data/runtime/`, readable only by you. To clear the questions saved from Search,

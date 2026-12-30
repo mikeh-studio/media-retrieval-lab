@@ -330,7 +330,7 @@ class DigestService:
         return row
 
     def latest_ratings(self):
-        """Return the newest rating of each voted highlight, by digest and claim ID."""
+        """Return each voted highlight's newest (rating, time), by digest and claim ID."""
         ratings = {}
         try:
             lines = self.feedback_path.read_bytes().splitlines()
@@ -339,8 +339,11 @@ class DigestService:
         for line in lines:
             try:
                 row = json.loads(line)
-                ratings[row["digest_id"], row["item_id"]] = row["rating"]
-            except (KeyError, TypeError, ValueError):
+                key, rating, voted_at = (row["digest_id"], row["item_id"]), row["rating"], row["created_at"]
+                if rating not in ("up", "down") or not isinstance(voted_at, str):
+                    raise ValueError("unknown rating or time")
+                ratings[key] = rating, voted_at
+            except (KeyError, RecursionError, TypeError, ValueError):
                 logger.warning("Skipping an unreadable feedback row")
         return ratings
 

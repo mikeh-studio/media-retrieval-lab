@@ -2911,7 +2911,8 @@
                       "source_id": "string",
                       "start": "number",
                       "text": "string",
-                      "title": "string"
+                      "title": "string",
+                      "vote_topic_id": "null"
                     }
                   ]
                 },
@@ -10507,7 +10508,8 @@
                       "source_id": "string",
                       "start": "number",
                       "text": "string",
-                      "title": "string"
+                      "title": "string",
+                      "vote_topic_id": "null"
                     }
                   ]
                 },
@@ -10600,7 +10602,8 @@
                       "source_id": "string",
                       "start": "number",
                       "text": "string",
-                      "title": "string"
+                      "title": "string",
+                      "vote_topic_id": "null"
                     }
                   ]
                 },
@@ -10736,7 +10739,7 @@
                 "start": "number",
                 "text": "string",
                 "title": "string",
-                "topic_id": "null"
+                "vote_topic_id": "null"
               }
             ]
           },

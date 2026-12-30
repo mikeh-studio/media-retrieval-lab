@@ -20,7 +20,7 @@ def _options(payload):
 @pytest.fixture
 def world(tmp_path):
     """Topics and shows over one library, with a scripted model."""
-    state = SimpleNamespace(tick=0, earlier=[], replies=[], requests=[])
+    state = SimpleNamespace(tick=0, earlier=[], replies=[], requests=[], prompts=[])
     library = SimpleNamespace(videos={})
 
     def clock():
@@ -29,6 +29,7 @@ def world(tmp_path):
 
     def llm(**request):
         state.requests.append(json.loads(request["user_message"]))
+        state.prompts.append(request["system_prompt"])
         reply = state.replies.pop(0)
         reply = reply(state.requests[-1]) if callable(reply) else reply
         return {"text": reply if isinstance(reply, str) else json.dumps(reply)}
@@ -662,7 +663,7 @@ def test_votes_keep_or_hide_a_clip_and_can_be_undone(world):
     assert [(clip["text"], clip["rating"]) for clip in page["topics"][0]["clips"]] == [("Fold twice", "up"), ("Fold the bow", None)]
     page = _vote(world, bow, "down", topic)
     assert [clip["text"] for clip in page["topics"][0]["clips"]] == ["Fold twice"]
-    assert [(clip["text"], clip["topic_id"]) for clip in page["hidden_clips"]] == [("Fold the bow", topic)]
+    assert [(clip["text"], clip["vote_topic_id"]) for clip in page["hidden_clips"]] == [("Fold the bow", topic)]
 
     # A liked clip stays even if the model changes its mind.
     world.replies = [_found([1], [], [])] + [_checked(3)]
@@ -673,18 +674,97 @@ def test_votes_keep_or_hide_a_clip_and_can_be_undone(world):
     assert page["hidden_clips"] == []
 
     page = _vote(world, page["other_clips"][0], "down")
-    assert page["other_clips"] == [] and page["hidden_clips"][0]["topic_id"] is None
+    assert page["other_clips"] == [] and page["hidden_clips"][0]["vote_topic_id"] is None
 
 
-def test_a_disliked_clip_moves_to_another_topic_that_fits(world):
+def _placed(page):
+    """Return where a page's only clip is: its topic, "other" or None, its rating, and the topics it is hidden from."""
+    places = [(topic["name"], clip) for topic in page["topics"] for clip in topic["clips"]]
+    places += [("other", clip) for clip in page["other_clips"]]
+    assert len(places) < 2
+    hidden = [clip["vote_topic_id"] for clip in page["hidden_clips"]]
+    return (places[0][0], places[0][1]["rating"], hidden) if places else (None, None, hidden)
+
+
+@pytest.fixture
+def glued(world):
+    """One clip that fits two topics, best the first."""
     world.episode("a", ("Glue the fold", 3))
-    first = world.topics().save({"name": "Folding"})["id"]
-    world.topics().save({"name": "Glue"})
+    world.first = world.topics().save({"name": "Folding"})["id"]
+    world.second = world.topics().save({"name": "Glue"})["id"]
     world.replies = [_found([1, 2]), _checked(3, 2)]
-    clip = world.shows().match(_show_id(world), {})["topics"][0]["clips"][0]
-    page = _vote(world, clip, "down", first)
-    assert [len(topic["clips"]) for topic in page["topics"]] == [0, 1]
-    assert page["hidden_clips"] == []
+    world.clip = world.shows().match(_show_id(world), {})["topics"][0]["clips"][0]
+    return world
+
+
+def _whats_new_vote(world, clip, rating):
+    world.digests.save_feedback(clip["digest_id"], {"item_id": clip["claim_id"], "rating": rating})
+
+
+def test_every_dislike_of_a_clip_can_be_undone(glued):
+    first, second, clip = glued.first, glued.second, glued.clip
+    assert _placed(_vote(glued, clip, "down", first)) == ("Glue", None, [first])
+    assert _placed(_vote(glued, clip, "down", second)) == (None, None, [first, second])
+    assert _placed(_vote(glued, clip, None, second)) == ("Glue", None, [first])
+    assert _placed(_vote(glued, clip, None, first)) == ("Folding", None, [])
+
+
+def test_the_newest_of_two_opposite_votes_counts(glued):
+    first, clip = glued.first, glued.clip
+    assert _placed(_vote(glued, clip, "up", first)) == ("Folding", "up", [])
+    assert _placed(_vote(glued, clip, "down")) == (None, None, [None])
+    assert _placed(_vote(glued, clip, "up", first)) == ("Folding", "up", [])
+    _whats_new_vote(glued, clip, "down")
+    page = glued.shows().get(_show_id(glued))
+    assert _placed(page) == (None, None, [None])
+    # Undoing it here outlasts the older vote in What's new, but not a later one.
+    assert _placed(_vote(glued, clip, None)) == ("Folding", "up", [])
+    _vote(glued, clip, None, first)
+    _whats_new_vote(glued, clip, "up")
+    page = glued.shows().get(_show_id(glued))
+    assert _placed(page) == ("Folding", "up", [])
+    assert page["topics"][0]["clips"][0]["vote_topic_id"] is None
+    # Hiding it from a topic is newer than liking it in general.
+    assert _placed(_vote(glued, clip, "down", first)) == ("Glue", None, [first])
+    assert _placed(_vote(glued, clip, "down", glued.second)) == (None, None, [first, glued.second])
+
+
+def test_a_dislike_stops_counting_when_the_clip_no_longer_fits(glued):
+    _vote(glued, glued.clip, "down", glued.first)
+    glued.replies = [_found([])]
+    page = glued.shows().match(_show_id(glued), {"recheck": True})
+    assert _placed(page) == ("other", None, [])
+
+
+def test_votes_do_not_carry_over_to_a_renamed_topic(glued):
+    first, clip = glued.first, glued.clip
+    _vote(glued, clip, "down", first)
+    glued.topics().save({"id": first, "name": "Cooking"})
+    glued.replies = [_found([1]), _checked(3)]
+    show_id = _show_id(glued)
+    assert _placed(glued.shows().match(show_id, {})) == ("Cooking", None, [])
+    assert _placed(_vote(glued, clip, "down", first)) == ("Glue", None, [first])
+
+
+def test_votes_saved_at_the_same_time_are_all_kept(world):
+    world.episode("a", ("Fold the bow", 3), ("Weather", 3))
+    show_id, service = _show_id(world), world.shows()
+    bow, weather = service.get(show_id)["other_clips"]
+    clock, others = service.clock, []
+
+    def slow_clock():
+        if not others:
+            others.append(threading.Thread(target=service.vote, args=(show_id, {
+                "digest_id": weather["digest_id"], "claim_id": weather["claim_id"], "rating": "down",
+            })))
+            others[0].start()
+            others[0].join(0.5)
+        return clock()
+
+    service.clock = slow_clock
+    service.vote(show_id, {"digest_id": bow["digest_id"], "claim_id": bow["claim_id"], "rating": "down"})
+    others[0].join()
+    assert len(service.get(show_id)["hidden_clips"]) == 2
 
 
 def test_votes_from_whats_new_count_until_the_clip_is_rated_here(world):
@@ -695,7 +775,8 @@ def test_votes_from_whats_new_count_until_the_clip_is_rated_here(world):
     world.digests.save_feedback(weather["digest_id"], {"item_id": "claim_1", "rating": "down"})
     world.digests.save_feedback(weather["digest_id"], {"item_id": "claim_0", "rating": "up"})
     with world.digests.feedback_path.open("a") as file:
-        file.write("not json\n")
+        file.write("not json\n" + "[" * 100_000 + "\n")
+        file.write(json.dumps({"digest_id": weather["digest_id"], "item_id": "claim_1", "rating": "best", "created_at": "2027"}) + "\n")
     page = world.shows().get(show_id)
     assert [clip["text"] for clip in page["other_clips"]] == ["Fold the bow"]
     assert [clip["text"] for clip in page["hidden_clips"]] == ["Weather"]
@@ -708,12 +789,13 @@ def test_votes_are_not_sent_to_the_model(world):
     world.replies = [*ONE_CLIP]
     show_id = _show_id(world)
     clip = world.shows().match(show_id, {})["topics"][0]["clips"][0]
-    before = list(world.requests)
+    before, prompts = list(world.requests), list(world.prompts)
     _vote(world, clip, "down", topic)
     assert world.requests == before
     world.replies = [*ONE_CLIP]
     world.shows().match(show_id, {"recheck": True})
     assert world.requests[len(before):] == before
+    assert world.prompts[len(prompts):] == prompts
 
 
 def test_invalid_votes_are_refused_and_damaged_ones_skipped(world):
@@ -722,17 +804,23 @@ def test_invalid_votes_are_refused_and_damaged_ones_skipped(world):
     show_id = _show_id(world)
     clip = world.shows().get(show_id)["other_clips"][0]
     good = {"digest_id": clip["digest_id"], "claim_id": clip["claim_id"], "rating": "up"}
-    for change in ({"rating": "best"}, {"claim_id": "x"}, {"digest_id": None}, {"topic_id": "x"}, {"topic_id": ["x"]}):
+    for change in ({"rating": "best"}, {"claim_id": "x"}, {"digest_id": None}, {"topic_id": "x"}, {"topic_id": ["x"]}, {"topic_id": []}, {"topic_id": False}, {"topic_id": ""}):
         with pytest.raises(ValueError):
             world.shows().vote(show_id, {**good, **change})
+    with pytest.raises(ValueError):
+        world.shows().vote(show_id, {key: good[key] for key in ("digest_id", "claim_id")})
     with pytest.raises(ShowNotFound):
         world.shows().vote("missing", good)
     path = world.root / "clip_votes.json"
     assert not path.exists()
-    path.write_text(json.dumps({"votes": {
-        f"{clip['digest_id']}:{clip['claim_id']}": {topic: {"rating": "best"}, "": None}, "x": [],
-    }}))
+    key = f"{clip['digest_id']}:{clip['claim_id']}"
+    damaged = {topic: {"rating": "best", "voted_at": "2026"}, "gone": {"voted_at": "2026"}, "": {"rating": "down"}}
+    path.write_text(json.dumps({"votes": {key: damaged, "x": []}}))
     assert len(world.shows().get(show_id)["other_clips"]) == 1
+    # Voting leaves damaged rows in the file, since they cannot be rebuilt.
+    world.shows().vote(show_id, good)
+    saved = json.loads(path.read_text())["votes"]
+    assert saved["x"] == [] and saved[key][topic] == damaged[topic] and saved[key][""]["rating"] == "up"
     path.write_text("[")
     assert world.shows().vote(show_id, good)["other_clips"][0]["rating"] == "up"
     assert len(list(world.root.glob("clip_votes.json.damaged-*"))) == 1

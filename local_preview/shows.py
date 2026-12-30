@@ -130,25 +130,27 @@ class ShowService:
             if isinstance(topics, dict)
         }
 
-    def _votes(self, **options):
+    def _votes(self):
         """Return votes as {clip: {topic ID: vote}}, without rows that are damaged."""
         return {
             clip: {
                 topic_id: vote for topic_id, vote in votes.items()
-                if isinstance(vote, dict) and vote.get("rating") in ("up", "down", None)
+                if isinstance(vote, dict) and vote.get("rating", "") in ("up", "down", None)
+                and isinstance(vote.get("voted_at"), str)
             }
-            for clip, votes in read_rebuildable(self.votes_path, "votes", dict, **options).items()
+            for clip, votes in read_rebuildable(self.votes_path, "votes", dict).items()
             if isinstance(votes, dict)
         }
 
     def vote(self, show_id, payload):
         """Rate a clip up or down under a topic, or outside topics, or clear its rating."""
         _, _, releases = self._load(show_id)
-        rating, topic_id = payload.get("rating"), payload.get("topic_id") or NO_TOPIC
+        rating, topic_id = payload.get("rating", ""), payload.get("topic_id")
         if rating not in ("up", "down", None):
             raise ValueError("rating must be up, down or null")
-        if topic_id != NO_TOPIC and all(row["id"] != topic_id for row in self.topics().approved()):
-            raise ValueError("topic_id must be a topic you follow")
+        names = {None: None, **{row["id"]: row["name"] for row in self.topics().approved()}}
+        if not isinstance(topic_id, (str, type(None))) or topic_id not in names:
+            raise ValueError("topic_id must be null or a topic you follow")
         found = next((
             (release, row) for release in releases if release["digest_id"] == payload.get("digest_id")
             for row in release["highlights"] if row["claim_id"] == payload.get("claim_id")
@@ -156,15 +158,45 @@ class ShowService:
         if found is None:
             raise ValueError("This clip is no longer on the page. Reload it and try again.")
         release, highlight = found
+        key = _clip_key(release, highlight)
         with self._votes_lock:
-            votes = self._votes(set_aside=True)
-            # Only the rating is used. The rest keeps a vote readable once its digest is gone.
-            votes.setdefault(_clip_key(release, highlight), {})[topic_id] = {
-                "rating": rating, "text": highlight["text"], "source_id": release["source_id"],
-                "voted_at": self.clock(),
+            # Votes cannot be rebuilt, so rows that cannot be read are kept as they are.
+            votes = read_rebuildable(self.votes_path, "votes", dict, set_aside=True)
+            if not isinstance(votes.get(key), dict):
+                votes[key] = {}
+            # The text and source keep a vote readable once its digest is gone.
+            votes[key][topic_id or NO_TOPIC] = {
+                "rating": rating, "topic": names[topic_id], "text": highlight["text"],
+                "source_id": release["source_id"], "voted_at": self.clock(),
             }
             write_atomic(self.votes_path, json_bytes({"version": 1, "votes": votes}))
         return self.get(show_id)
+
+    @staticmethod
+    def _standing(votes, whats_new, topics, fits):
+        """Settle one clip's votes, where the newest wins if two of them disagree.
+
+        Returns the topics it was liked under, the matching topics it was disliked under
+        and its rating outside topics, which a vote in What's new also sets.
+        """
+        rated = {
+            topic["id"]: (votes[topic["id"]]["rating"], votes[topic["id"]]["voted_at"])
+            for topic in topics
+            # A renamed topic may mean something else, so its votes no longer count.
+            if topic["id"] in votes and votes[topic["id"]].get("topic") == topic["name"]
+        }
+        overall = [(votes[NO_TOPIC]["rating"], votes[NO_TOPIC]["voted_at"])] if NO_TOPIC in votes else []
+        general, general_at = max(
+            [*overall, *([whats_new] if whats_new else [])], key=lambda row: row[1], default=(None, ""),
+        )
+        liked = {key: at for key, (rating, at) in rated.items() if rating == "up"}
+        disliked = {key: at for key, (rating, at) in rated.items() if rating == "down" and key in fits}
+        if general == "down":
+            liked = {key: at for key, at in liked.items() if at > general_at}
+            general = None if liked else general
+        elif general == "up" and any(at > general_at for at in disliked.values()):
+            general = None
+        return list(liked), list(disliked), general
 
     def list(self):
         """List shows, the one with the most episodes first."""
@@ -215,32 +247,33 @@ class ShowService:
                     for row in matches.get(release["key"], {}).get(topic["id"], {}).get("clips", []):
                         found[row["claim_id"]][topic["id"]] = row
             for highlight in release["highlights"]:
-                clip = {**_clip(release, highlight), "relevance": None, "reason": None, "rating": None}
-                vote = votes.get(_clip_key(release, highlight), {})
-                rated = {topic_id: row["rating"] for topic_id, row in vote.items()}
-                # A vote in What's new counts until the clip is rated here.
-                general = rated.get(
-                    NO_TOPIC, ratings.get((release["digest_id"], highlight["claim_id"]))
-                )
+                # vote_topic_id is the topic that the shown rating was given under, if any.
+                clip = {
+                    **_clip(release, highlight), "relevance": None, "reason": None,
+                    "rating": None, "vote_topic_id": None,
+                }
                 fits = found[highlight["claim_id"]]
-                liked = [topic["id"] for topic in topics if rated.get(topic["id"]) == "up"]
-                disliked = [topic["id"] for topic in topics if rated.get(topic["id"]) == "down"]
+                liked, disliked, general = self._standing(
+                    votes.get(_clip_key(release, highlight), {}),
+                    ratings.get((release["digest_id"], highlight["claim_id"])), topics, fits,
+                )
+                if general == "down":
+                    hidden.append({**clip, "rating": "down"})
+                    continue
+                hidden += [{**clip, "rating": "down", "vote_topic_id": topic_id} for topic_id in disliked]
                 # The owner's choice of topic stands, even if the model no longer agrees.
                 open_topics = liked or [topic_id for topic_id in fits if topic_id not in disliked]
-                if general == "down" and not liked:
-                    hidden.append({**clip, "topic_id": None, "rating": "down"})
-                elif open_topics:
+                clip["rating"] = "up" if liked else general
+                if open_topics:
                     topic_id = max(open_topics, key=lambda key: fits.get(key, {}).get("relevance", 0))
                     row = fits.get(topic_id, {})
                     clip.update(
                         relevance=row.get("relevance"), reason=row.get("reason"),
-                        rating="up" if liked else None,
+                        vote_topic_id=topic_id if liked else None,
                     )
                     groups[topic_id].append(clip)
-                elif disliked:
-                    hidden.append({**clip, "topic_id": disliked[0], "rating": "down"})
-                elif highlight["importance"] >= OTHER_IMPORTANCE or general == "up":
-                    other.append({**clip, "rating": general})
+                elif general == "up" or (highlight["importance"] >= OTHER_IMPORTANCE and not disliked):
+                    other.append(clip)
 
         # Sort by date first, so that newer episodes lead among equally good clips.
         def ranked(clips):

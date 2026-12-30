@@ -207,7 +207,7 @@ function Clip({ clip, topicId, voting, onVote, onPlay }) {
         {[["up", "👍", "Keep at the top"], ["down", "👎", "Hide"]].map(([rating, icon, label]) => (
           <button type="button" className="btn secondary" key={rating} aria-label={`${label}: ${clip.text}`} title={label}
             aria-pressed={clip.rating === rating} disabled={voting}
-            onClick={(event) => onVote(clip, topicId, clip.rating === rating ? null : rating, event.currentTarget)}>
+            onClick={(event) => onVote(clip, ...(clip.rating === rating ? [clip.vote_topic_id, null] : [topicId, rating]), event.currentTarget)}>
             <span aria-hidden="true">{icon}</span>
           </button>
         ))}
@@ -242,13 +242,14 @@ function HiddenClips({ show, voting, onVote }) {
       <summary>Hidden by your votes ({show.hidden_clips.length})</summary>
       <ul className="shows-topics">
         {show.hidden_clips.map((clip) => (
-          <li className="shows-topic" key={`${clip.digest_id}:${clip.claim_id}`}>
+          <li className="shows-topic" key={`${clip.digest_id}:${clip.claim_id}:${clip.vote_topic_id}`}>
             <div>
               {clip.text}
-              <p className="lab-muted">{[clip.title, names[clip.topic_id]].filter(Boolean).join(" · ")}</p>
+              <p className="lab-muted">{[clip.title, names[clip.vote_topic_id]].filter(Boolean).join(" · ")}</p>
             </div>
-            <button className="btn secondary" type="button" disabled={voting} aria-label={`Show again: ${clip.text}`}
-              onClick={(event) => onVote(clip, clip.topic_id, null, event.currentTarget)}>Show again</button>
+            <button className="btn secondary" type="button" disabled={voting}
+              aria-label={`Undo 👎${clip.vote_topic_id ? ` for ${names[clip.vote_topic_id]}` : ""}: ${clip.text}`}
+              onClick={(event) => onVote(clip, clip.vote_topic_id, null, event.currentTarget)}>Undo 👎</button>
           </li>
         ))}
       </ul>
@@ -314,6 +315,20 @@ function Episodes({ show, summaries }) {
   );
 }
 
+function voteNotice(show, clip, rating) {
+  const has = (clips) => clips.some((row) => row.digest_id === clip.digest_id && row.claim_id === clip.claim_id);
+  const topic = show.topics.find((row) => has(row.clips));
+  const visible = topic || has(show.other_clips);
+  if (rating === "up") return "Kept at the top.";
+  if (rating === "down") {
+    return `${visible ? `Moved to ${topic?.name || "Other highlights"}.` : "Hidden."} You can undo this under Hidden by your votes.`;
+  }
+  if (visible) return "Vote removed.";
+  return has(show.hidden_clips)
+    ? "Vote removed. Another 👎 still hides this clip."
+    : "Vote removed. This clip fits none of your topics and isn't among its episode's strongest points, so it isn't shown.";
+}
+
 function Show({ showId, revision }) {
   const run = useSyncExternalStore(subscribeToRuns, () => runs[showId]);
   const [show, setShow] = useState(null);
@@ -324,6 +339,8 @@ function Show({ showId, revision }) {
   const [notice, setNotice] = useState("");
   const heading = useRef(null);
   const trigger = useRef(null);
+  // A page requested before a vote was saved must not replace the one that includes it.
+  const votes = useRef({ changes: 0, pending: false, reload: false });
   const summaries = useRows("/v1/release-summaries", "summaries", (rows) => (rows.some(isActive) ? 3000 : null));
   const matching = Boolean(run?.busy);
   const ready = summaries.rows.filter((row) => row.status === "ready").map((row) => row.digest_id).join();
@@ -331,9 +348,13 @@ function Show({ showId, revision }) {
 
   useEffect(() => {
     let cancelled = false;
+    const { changes } = votes.current;
     setError(null);
     apiRequest(path).then((payload) => {
-      if (!cancelled) setShow(payload.show);
+      if (cancelled) return;
+      if (votes.current.pending) votes.current.reload = true;
+      else if (votes.current.changes !== changes) setAttempt((value) => value + 1);
+      else setShow(payload.show);
     }).catch((failure) => {
       if (!cancelled) setError(failure);
     });
@@ -343,6 +364,7 @@ function Show({ showId, revision }) {
   const startFinding = (recheck) => findClips(showId, show.episodes[0]?.language === "ja" ? "ja" : "en", recheck);
 
   async function vote(clip, topicId, rating, button) {
+    votes.current.pending = true;
     setVoting(true);
     setNotice("");
     setError(null);
@@ -350,13 +372,20 @@ function Show({ showId, revision }) {
       const { digest_id, claim_id } = clip;
       const payload = await apiRequest(`${path}/votes`, { method: "POST", body: { digest_id, claim_id, topic_id: topicId, rating } });
       setShow(payload.show);
-      setNotice({ up: "Kept at the top.", down: "Hidden. You can undo this under Hidden by your votes." }[rating] || "Vote removed.");
+      setNotice(voteNotice(payload.show, clip, rating));
     } catch (failure) {
       setError(failure);
     } finally {
+      const { changes, reload } = votes.current;
+      votes.current = { changes: changes + 1, pending: false, reload: false };
+      if (reload) setAttempt((value) => value + 1);
       setVoting(false);
-      // A clip that moved or left the page takes the focused button with it.
-      requestAnimationFrame(() => (button.isConnected ? button : heading.current)?.focus());
+      // The button was disabled, and may have moved or left the page. Leave focus alone if it is elsewhere.
+      requestAnimationFrame(() => {
+        if ([null, document.body, button].includes(document.activeElement)) {
+          (button.isConnected ? button : heading.current)?.focus();
+        }
+      });
     }
   }
 

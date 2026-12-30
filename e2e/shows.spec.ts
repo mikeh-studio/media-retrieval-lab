@@ -11,7 +11,7 @@ function clip(n: number, reason: string | null) {
   return {
     digest_id: digestId, claim_id: `claim_${n}`, source_id: sourceId, title: "Paper Boat Workshop",
     published_at: date, text: `Point ${n}: two even folds keep the hull level. <img src=x>`, start: 60 * n, end: 60 * n + 8,
-    evidence_lines: [n], importance: 3, relevance: reason ? 3 : null, reason, rating: null as string | null,
+    evidence_lines: [n], importance: 3, relevance: reason ? 3 : null, reason, rating: null as string | null, vote_topic_id: null as string | null,
   };
 }
 
@@ -172,7 +172,7 @@ test("votes keep a clip, hide it and bring it back", async ({ page }) => {
     const clips = [1, 2].map((n) => ({ ...clip(n, null), rating: ratings[`claim_${n}`] ?? null }));
     return {
       ...base, other_clips: clips.filter((row) => row.rating !== "down"),
-      hidden_clips: clips.filter((row) => row.rating === "down").map((row) => ({ ...row, topic_id: null })),
+      hidden_clips: clips.filter((row) => row.rating === "down"),
     };
   };
   await page.route(`**/v1/shows/${showId}`, (route) => route.fulfill({ json: { ok: true, show: show() } }));
@@ -192,7 +192,7 @@ test("votes keep a clip, hide it and bring it back", async ({ page }) => {
   await expect(page.getByRole("button", { name: /^Hide: Point 2/ })).toHaveCount(0);
   await expect(page.getByRole("heading", { name: "Paper Radio" })).toBeFocused();
   await page.getByText("Hidden by your votes (1)").click();
-  await page.getByRole("button", { name: /^Show again: Point 2/ }).click();
+  await page.getByRole("button", { name: /^Undo 👎: Point 2/ }).click();
   await expect(page.getByRole("button", { name: /^Hide: Point 2/ })).toBeVisible();
   await keep.click();
   await expect(keep).toHaveAttribute("aria-pressed", "false");
@@ -202,6 +202,85 @@ test("votes keep a clip, hide it and bring it back", async ({ page }) => {
   fail = true;
   await keep.click();
   await expect(page.getByRole("alert")).toContainText("no longer on the page");
+});
+
+test("votes under topics move a clip, undo one by one and outlast older page loads", async ({ page }) => {
+  const state = await mockShows(page);
+  const topics = [{ id: "t0", name: "Folding" }, { id: "t1", name: "Glue" }];
+  const bodies: object[] = [];
+  let disliked: string[] = [];
+  let general: string | null = "up";
+  const show = () => {
+    const home = topics.find((topic) => !disliked.includes(topic.id));
+    return {
+      show_id: showId, name: "Paper Radio", unchecked_count: 0, episodes: [], other_clips: [],
+      topics: topics.map((topic) => ({ ...topic, clips: topic === home ? [{ ...clip(1, "It fits."), rating: general }] : [] })),
+      hidden_clips: disliked.map((id) => ({ ...clip(1, null), rating: "down", vote_topic_id: id })),
+    };
+  };
+  let hold: Promise<void> | null = null;
+  let loads = 0;
+  await page.route(`**/v1/shows/${showId}`, async (route) => {
+    loads += 1;
+    const json = { ok: true, show: show() };
+    await hold;
+    await route.fulfill({ json });
+  });
+  await page.route(`**/v1/shows/${showId}/votes`, async (route) => {
+    const { topic_id, rating } = route.request().postDataJSON();
+    bodies.push({ topic_id, rating });
+    if (topic_id === null) general = rating;
+    else disliked = rating === "down" ? [...disliked, topic_id] : disliked.filter((id) => id !== topic_id);
+    await route.fulfill({ json: { ok: true, show: show() } });
+  });
+  await page.goto(`/index.html#/shows/${showId}`);
+  const region = page.getByRole("region", { name: "Paper Radio" });
+  const status = region.getByRole("status");
+  // A like from outside topics is cleared outside topics.
+  await region.getByRole("button", { name: /^Keep at the top/ }).click();
+  await expect(status).toHaveText("Vote removed.");
+
+  // Start a page load that is answered only after the next vote.
+  let release = () => {};
+  hold = new Promise<void>((resolve) => { release = resolve; });
+  const before = loads;
+  state.topics.push({ id: "t0", name: "Folding", status: "approved", questions: [], created_at: date, updated_at: date });
+  await page.getByLabel("Add a topic").fill("Sails");
+  await page.getByRole("button", { name: "Add", exact: true }).click();
+  await expect.poll(() => loads).toBe(before + 1);
+  await region.getByRole("button", { name: /^Hide/ }).click();
+  await expect(status).toHaveText("Moved to Glue. You can undo this under Hidden by your votes.");
+  hold = null;
+  release();
+  await expect.poll(() => loads).toBe(before + 2);
+  await expect(region.getByText("Hidden by your votes (1)")).toBeVisible();
+
+  await region.getByRole("button", { name: /^Hide/ }).click();
+  await expect(status).toHaveText("Hidden. You can undo this under Hidden by your votes.");
+  await region.getByText("Hidden by your votes (2)").click();
+  await region.getByRole("button", { name: /^Undo 👎 for Glue/ }).click();
+  await expect(region.getByRole("button", { name: /^Undo 👎/ })).toHaveCount(1);
+  expect(bodies).toEqual([
+    { topic_id: null, rating: null }, { topic_id: "t0", rating: "down" },
+    { topic_id: "t1", rating: "down" }, { topic_id: "t1", rating: null },
+  ]);
+});
+
+test("a slow vote leaves the focus where the reader moved it", async ({ page }) => {
+  await mockShows(page);
+  let finish = () => {};
+  const waiting = new Promise<void>((resolve) => { finish = resolve; });
+  await page.route(`**/v1/shows/${showId}/votes`, async (route) => {
+    await waiting;
+    await route.fulfill({ status: 400, json: { ok: false, error: { code: "INVALID_INPUT", message: "Try again." } } });
+  });
+  await page.goto(`/index.html#/shows/${showId}`);
+  await page.getByRole("button", { name: /^Hide: Point 9/ }).click();
+  await page.getByLabel("Add a topic").fill("Sails");
+  finish();
+  await expect(page.getByRole("alert")).toContainText("Try again.");
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  await expect(page.getByLabel("Add a topic")).toBeFocused();
 });
 
 test("keeps finding clips while another page is open", async ({ page }) => {
