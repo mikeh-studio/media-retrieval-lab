@@ -34,6 +34,13 @@ async function mockShows(page) {
       }],
     },
   }));
+  // One second of silence, so that the player has something to load.
+  const wav = Buffer.alloc(8044);
+  wav.write("RIFF", 0); wav.writeUInt32LE(8036, 4); wav.write("WAVEfmt ", 8);
+  wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(8000, 24); wav.writeUInt32LE(8000, 28); wav.writeUInt16LE(1, 32); wav.writeUInt16LE(8, 34);
+  wav.write("data", 36); wav.writeUInt32LE(8000, 40); wav.fill(128, 44);
+  await page.route("**/v1/sources/*/media", (route) => route.fulfill({ contentType: "audio/wav", body: wav }));
   await page.route("**/v1/release-summaries", (route) => {
     if (route.request().method() === "POST") {
       const { source_id } = route.request().postDataJSON();
