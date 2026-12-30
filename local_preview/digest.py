@@ -329,6 +329,24 @@ class DigestService:
             write_atomic(self.feedback_path, existing + json_bytes(row))
         return row
 
+    def latest_ratings(self):
+        """Return each voted highlight's newest (rating, time), by digest and claim ID."""
+        ratings = {}
+        try:
+            lines = self.feedback_path.read_bytes().splitlines()
+        except FileNotFoundError:
+            return ratings
+        for line in lines:
+            try:
+                row = json.loads(line)
+                key, rating, voted_at = (row["digest_id"], row["item_id"]), row["rating"], row["created_at"]
+                if rating not in ("up", "down") or not isinstance(voted_at, str):
+                    raise ValueError("unknown rating or time")
+                ratings[key] = rating, voted_at
+            except (KeyError, RecursionError, TypeError, ValueError):
+                logger.warning("Skipping an unreadable feedback row")
+        return ratings
+
 
 def _window_bound(value):
     parsed = source_date(value, require_timezone=True)

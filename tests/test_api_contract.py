@@ -526,6 +526,13 @@ def examples(seed=_blocked):
     get("topics", setup=lambda: seed("topics/suggest"))
     get("shows", setup=digest)
     post("shows/<id>/match", {}, resource=show, missing="missing")
+    def shown():
+        page = seed("shows/<id>/match")["show"]
+        return page["topics"][0]["clips"][0]
+
+    post("shows/<id>/votes",
+         lambda: {key: shown()[key] for key in ("digest_id", "claim_id")} | {"rating": "down"},
+         resource=show, missing="missing", unknown={"claim_id": "missing"})
     get("shows/<id>", resource=lambda: seed("shows/<id>/match")["show"]["show_id"], missing="missing")
 
     for path in ("chunking/preview", "chunking/search"):

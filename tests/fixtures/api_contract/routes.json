@@ -78,6 +78,7 @@
   "POST /v1/search",
   "POST /v1/search-multimodal",
   "POST /v1/shows/<id>/match",
+  "POST /v1/shows/<id>/votes",
   "POST /v1/study/generate",
   "POST /v1/subscriptions",
   "POST /v1/subscriptions/<id>/poll",

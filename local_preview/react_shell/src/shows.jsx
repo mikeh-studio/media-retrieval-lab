@@ -193,7 +193,7 @@ function Topics({ showId, onChange }) {
   );
 }
 
-function Clip({ clip, onPlay }) {
+function Clip({ clip, topicId, voting, onVote, onPlay }) {
   return (
     <li className="whats-new-highlight">
       <p><strong>{clip.text}</strong></p>
@@ -203,11 +203,20 @@ function Clip({ clip, onPlay }) {
         <TimestampButton title={clip.title} start={clip.start}
           onPlay={(button) => onPlay({ id: clip.source_id, title: clip.title, start: clip.start }, button)} />
       </div>
+      <div className="whats-new-feedback">
+        {[["up", "👍", "Keep at the top"], ["down", "👎", "Hide"]].map(([rating, icon, label]) => (
+          <button type="button" className="btn secondary" key={rating} aria-label={`${label}: ${clip.text}`} title={label}
+            aria-pressed={clip.rating === rating} disabled={voting}
+            onClick={(event) => onVote(clip, ...(clip.rating === rating ? [clip.vote_topic_id, null] : [topicId, rating]), event.currentTarget)}>
+            <span aria-hidden="true">{icon}</span>
+          </button>
+        ))}
+      </div>
     </li>
   );
 }
 
-function ClipGroup({ title, note, clips, empty, onPlay }) {
+function ClipGroup({ title, note, clips, empty, topicId = null, ...clipProps }) {
   const [showAll, setShowAll] = useState(false);
   const shown = showAll ? clips : clips.slice(0, CLIPS_SHOWN);
   return (
@@ -215,13 +224,36 @@ function ClipGroup({ title, note, clips, empty, onPlay }) {
       <h3>{title}</h3>
       {note ? <p className="lab-muted">{note}</p> : null}
       {clips.length ? (
-        <ul>{shown.map((clip) => <Clip key={`${clip.digest_id}:${clip.claim_id}`} clip={clip} onPlay={onPlay} />)}</ul>
+        <ul>{shown.map((clip) => <Clip key={`${clip.digest_id}:${clip.claim_id}`} clip={clip} topicId={topicId} {...clipProps} />)}</ul>
       ) : <p>{empty}</p>}
       {clips.length > shown.length ? (
         <button className="btn secondary" type="button" aria-label={`Show ${clips.length - shown.length} more for ${title}`}
           onClick={() => setShowAll(true)}>Show {clips.length - shown.length} more</button>
       ) : null}
     </article>
+  );
+}
+
+function HiddenClips({ show, voting, onVote }) {
+  if (!show.hidden_clips.length) return null;
+  const names = Object.fromEntries(show.topics.map((topic) => [topic.id, topic.name]));
+  return (
+    <details className="whats-new-release">
+      <summary>Hidden by your votes ({show.hidden_clips.length})</summary>
+      <ul className="shows-topics">
+        {show.hidden_clips.map((clip) => (
+          <li className="shows-topic" key={`${clip.digest_id}:${clip.claim_id}:${clip.vote_topic_id}`}>
+            <div>
+              {clip.text}
+              <p className="lab-muted">{[clip.title, names[clip.vote_topic_id]].filter(Boolean).join(" · ")}</p>
+            </div>
+            <button className="btn secondary" type="button" disabled={voting}
+              aria-label={`Undo 👎${clip.vote_topic_id ? ` for ${names[clip.vote_topic_id]}` : ""}: ${clip.text}`}
+              onClick={(event) => onVote(clip, clip.vote_topic_id, null, event.currentTarget)}>Undo 👎</button>
+          </li>
+        ))}
+      </ul>
+    </details>
   );
 }
 
@@ -283,13 +315,32 @@ function Episodes({ show, summaries }) {
   );
 }
 
+function voteNotice(show, clip, rating) {
+  const has = (clips) => clips.some((row) => row.digest_id === clip.digest_id && row.claim_id === clip.claim_id);
+  const topic = show.topics.find((row) => has(row.clips));
+  const visible = topic || has(show.other_clips);
+  if (rating === "up") return "Kept at the top.";
+  if (rating === "down") {
+    return `${visible ? `Moved to ${topic?.name || "Other highlights"}.` : "Hidden."} You can undo this under Hidden by your votes.`;
+  }
+  if (visible) return "Vote removed.";
+  return has(show.hidden_clips)
+    ? "Vote removed. Another 👎 still hides this clip."
+    : "Vote removed. This clip fits none of your topics and isn't among its episode's strongest points, so it isn't shown.";
+}
+
 function Show({ showId, revision }) {
   const run = useSyncExternalStore(subscribeToRuns, () => runs[showId]);
   const [show, setShow] = useState(null);
   const [error, setError] = useState(null);
   const [attempt, setAttempt] = useState(0);
   const [playback, setPlayback] = useState(null);
+  const [voting, setVoting] = useState(false);
+  const [notice, setNotice] = useState("");
+  const heading = useRef(null);
   const trigger = useRef(null);
+  // A page requested before a vote was saved must not replace the one that includes it.
+  const votes = useRef({ changes: 0, pending: false, reload: false });
   const summaries = useRows("/v1/release-summaries", "summaries", (rows) => (rows.some(isActive) ? 3000 : null));
   const matching = Boolean(run?.busy);
   const ready = summaries.rows.filter((row) => row.status === "ready").map((row) => row.digest_id).join();
@@ -297,9 +348,13 @@ function Show({ showId, revision }) {
 
   useEffect(() => {
     let cancelled = false;
+    const { changes } = votes.current;
     setError(null);
     apiRequest(path).then((payload) => {
-      if (!cancelled) setShow(payload.show);
+      if (cancelled) return;
+      if (votes.current.pending) votes.current.reload = true;
+      else if (votes.current.changes !== changes) setAttempt((value) => value + 1);
+      else setShow(payload.show);
     }).catch((failure) => {
       if (!cancelled) setError(failure);
     });
@@ -307,6 +362,32 @@ function Show({ showId, revision }) {
   }, [path, revision, ready, attempt, matching]);
 
   const startFinding = (recheck) => findClips(showId, show.episodes[0]?.language === "ja" ? "ja" : "en", recheck);
+
+  async function vote(clip, topicId, rating, button) {
+    votes.current.pending = true;
+    setVoting(true);
+    setNotice("");
+    setError(null);
+    try {
+      const { digest_id, claim_id } = clip;
+      const payload = await apiRequest(`${path}/votes`, { method: "POST", body: { digest_id, claim_id, topic_id: topicId, rating } });
+      setShow(payload.show);
+      setNotice(voteNotice(payload.show, clip, rating));
+    } catch (failure) {
+      setError(failure);
+    } finally {
+      const { changes, reload } = votes.current;
+      votes.current = { changes: changes + 1, pending: false, reload: false };
+      if (reload) setAttempt((value) => value + 1);
+      setVoting(false);
+      // The button was disabled, and may have moved or left the page. Leave focus alone if it is elsewhere.
+      requestAnimationFrame(() => {
+        if ([null, document.body, button].includes(document.activeElement)) {
+          (button.isConnected ? button : heading.current)?.focus();
+        }
+      });
+    }
+  }
 
   function play(source, button) {
     trigger.current = button;
@@ -327,7 +408,7 @@ function Show({ showId, revision }) {
   return (
     <section className="panel whats-new-results" aria-labelledby="show-name">
       <div>
-        <h2 className="section-title" id="show-name">{show.name}</h2>
+        <h2 className="section-title" id="show-name" ref={heading} tabIndex={-1}>{show.name}</h2>
         <p className="lab-muted">{summarized} of {count(show.episodes.length, "episode")} summarized</p>
       </div>
       {playback ? <DigestPlayer key={playback.id} playback={playback} onClose={closePlayer} /> : null}
@@ -345,16 +426,17 @@ function Show({ showId, revision }) {
           </button>
         </div>
       ) : null}
-      <p className="lab-hint" role="status">{matching ? "Your provider is comparing the clips with your topics. This can take a few minutes." : ""}</p>
+      <p className="lab-hint" role="status">{matching ? "Your provider is comparing the clips with your topics. This can take a few minutes." : notice}</p>
       <FriendlyError error={error || run?.error} title="Could not update this show." />
       {show.topics.map((topic) => (
-        <ClipGroup key={topic.id} title={topic.name} clips={topic.clips} onPlay={play}
+        <ClipGroup key={topic.id} title={topic.name} clips={topic.clips} topicId={topic.id} voting={voting} onVote={vote} onPlay={play}
           empty={show.unchecked_count ? "No clips found yet." : "No clips on this topic in the summarized episodes."} />
       ))}
       {show.other_clips.length ? (
-        <ClipGroup title={show.topics.length ? "Other highlights" : "Highlights"} clips={show.other_clips} onPlay={play}
+        <ClipGroup title={show.topics.length ? "Other highlights" : "Highlights"} clips={show.other_clips} voting={voting} onVote={vote} onPlay={play}
           note="Rated among the strongest points of their episodes." />
       ) : null}
+      <HiddenClips show={show} voting={voting} onVote={vote} />
       <Episodes show={show} summaries={summaries} />
     </section>
   );
