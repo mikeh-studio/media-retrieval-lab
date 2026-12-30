@@ -6,7 +6,7 @@ import pytest
 
 from local_preview.speakers.base import SpeakerSpan
 from local_preview.speakers.voices import (
-    NamingError, agree, check_reply, hide_voice_numbers, name_voices, render, voice_lines,
+    NamingError, agree, check_reply, hide_voice_numbers, line_labels, name_voices, render, voice_lines,
 )
 
 TEXTS = [
@@ -28,8 +28,8 @@ def episode():
         {"start": index * 10, "end": index * 10 + 10, "text": text}
         for index, text in enumerate(TEXTS)
     ]
-    words = [{"words": []} for _ in TEXTS[:-1]]
-    words.append({"words": [
+    words = [{**segment, "words": []} for segment in segments[:-1]]
+    words.append({**segments[-1], "words": [
         {"start": 40, "end": 43, "word": " Great."},
         {"start": 45, "end": 47, "word": " Same"},
         {"start": 47, "end": 49, "word": " here."},
@@ -56,16 +56,19 @@ def test_lines_keep_their_text_and_show_each_voice(episode):
     assert shown[1] == "Ada Moss: Thanks for having me."
     assert shown[4] == "Voice 1: Great. / Ada Moss: Same here."
     assert shown[5] == "?: Mm."
+    assert [label.names for label in line_labels(rows, {2: "Ada Moss"})] == [
+        (), ("Ada Moss",), (), ("Ada Moss",), ("Ada Moss",),
+    ]
 
 
 def _timed(*words):
-    return [{"words": [{"start": n, "end": n + 1, "word": w} for n, w in enumerate(words)]}]
+    timed = [{"start": n, "end": n + 1, "word": w} for n, w in enumerate(words)]
+    return [{"start": 0, "end": 4, "words": timed}]
 
 
 @pytest.mark.parametrize("text, words, runs", [
     # A voice change inside one word waits for the next word.
     ("Are y'all here?", (" Are", " y", "'all", " here?"), [(1, "Are y'all"), (2, "here?")]),
-    ("はいそう", ("はい", "は", "そ", "う"), [(None, "はいそう")]),  # Timings from other text.
     ("はいそう", ("は", "い", "そ", "う"), [(1, "はい"), (2, "そう")]),
 ])
 def test_a_voice_change_never_alters_the_words(text, words, runs):
@@ -74,9 +77,74 @@ def test_a_voice_change_never_alters_the_words(text, words, runs):
     assert voice_lines([segment], _timed(*words), spans)[1] == [runs]
 
 
-def test_mismatched_word_timings_are_rejected():
+def test_one_line_with_other_words_stays_unclear():
+    segments = [{"start": n * 4, "end": n * 4 + 4, "text": "One two three four"} for n in range(3)]
+    words = [{**segment, "words": []} for segment in segments]
+    for index, text in ((0, "One two three four"), (1, "One two three more")):
+        words[index]["words"] = [
+            {"start": index * 4 + n, "end": index * 4 + n + 1, "word": f" {word}"}
+            for n, word in enumerate(text.split())
+        ]
+    spans = [SpeakerSpan(0, 2, 1), SpeakerSpan(2, 6, 2), SpeakerSpan(6, 12, 1)]
+    assert voice_lines(segments, words, spans)[1] == [
+        [(1, "One two"), (2, "three four")], [(None, "One two three four")],
+        [(1, "One two three four")],
+    ]
+
+
+@pytest.mark.parametrize("timings", [
+    [],
+    [{"start": 0, "end": 2, "words": []}],
+    [{"start": 0, "end": 1, "words": [{"start": 0, "end": 1, "word": " Goodbye."}]}],
+])
+def test_word_timings_from_another_transcript_are_rejected(timings):
+    segment = {"start": 0, "end": 1, "text": "Hello."}
     with pytest.raises(ValueError, match="do not match"):
-        voice_lines([{"start": 0, "end": 1, "text": "Hello."}], [], [])
+        voice_lines([segment], timings, [SpeakerSpan(0, 1, 1)])
+
+
+def _rows(*runs):
+    rows = [[run] for run in runs]
+    lines = [{"line": n, "start": n, "end": n, "text": run[1]} for n, run in enumerate(runs, 1)]
+    return lines, rows
+
+
+def _problems(episode, item, title=""):
+    row = check_reply({"voices": [item]}, *episode, title, None)[item["voice"]]
+    return row["problems"]
+
+
+def test_an_introduction_names_the_next_other_person_to_talk():
+    episode = _rows(
+        (1, "Welcome Ada Moss."), (1, "It is a cold day."), (None, "Mm."),
+        (2, "Thanks for having me."), (1, "Now another subject."), (3, "See you tomorrow."),
+    )
+    for kind in ("introduction", "addressed"):
+        item = _voice(2, "Ada Moss", kind, 1, "Welcome Ada Moss")
+        assert _problems(episode, item) == []
+        assert "this voice does not answer line 1" in _problems(episode, {**item, "voice": 3})
+    unclear = _rows((None, "Welcome Ada Moss."), (2, "Thanks for having me."))
+    item = _voice(2, "Ada Moss", quote="Welcome Ada Moss")
+    assert "this voice does not answer line 1" in _problems(unclear, item)
+
+
+@pytest.mark.parametrize("quote, name, someone_else", [
+    ("Welcome Ada Moss", "Ada Jones", True),
+    ("Please welcome Bea Moss", "Ada Moss", True),
+    ("Please welcome Coach Moss", "Ada Moss", False),
+    ("Welcome Ada Mosse", "Ada Moss", False),   # The transcript spells it differently.
+    ("Here is Ada and Ada I missed you", "Ada Moss", False),
+    ("Ada Moss's boat is here", "Ada Moss", False),
+])
+def test_a_shared_name_word_does_not_name_someone_else(quote, name, someone_else):
+    episode = _rows((1, quote), (2, "Thanks for having me."))
+    problems = _problems(episode, _voice(2, name, quote=quote), title=name)
+    assert problems[:1] == (["line 1 names someone else"] if someone_else else [])
+
+
+@pytest.mark.parametrize("voice", [True, 1.0, "1"])
+def test_only_whole_numbers_are_voice_numbers(episode, voice):
+    assert _check(episode, _voice(voice, "Ada Moss", "fact", 1, "Welcome back")) == {}
 
 
 @pytest.mark.parametrize("kind, line, quote, start", [
@@ -151,6 +219,7 @@ def test_voice_numbers_never_reach_the_finished_text():
     assert hide_voice_numbers("Voice 2 disagrees. Later Voice 10 agrees.", "en") == (
         "A speaker disagrees. Later a speaker agrees."
     )
+    assert hide_voice_numbers("Then voice 1 agrees.", "en") == "Then a speaker agrees."
     assert hide_voice_numbers("Voice 2が話す。", "ja") == "話者が話す。"
     assert hide_voice_numbers("She won The Voice 2024.", "en") == "She won The Voice 2024."
 

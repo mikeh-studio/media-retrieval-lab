@@ -302,20 +302,25 @@ episode is summarized and saved beside its transcript.
 | `YT_RAG_SPEAKER_DEVICE` | `cpu` | `mps` uses the GPU on Apple silicon and `cuda` an NVIDIA GPU. |
 | `YT_RAG_SPEAKER_PYTHON` | the app's Python | Python program of the environment that has `pyannote.audio`. |
 | `YT_RAG_SPEAKER_CPU_THREADS` | `4` | CPU threads for the model. |
+| `YT_RAG_SPEAKER_TIMEOUT_MINUTES` | three times the audio length, plus 10 minutes | Longest time to separate the voices in one episode. |
 
 On one Apple silicon Mac, `mps` took about 3.5 minutes per hour of audio and `cpu`
 nearly an hour. The model runs in its own process, one episode at a time, and
 needs several GB of memory. It works offline with its usage reports turned off.
-Naming adds two model calls per episode, which send the transcript to the chosen
-summary provider.
+The process stops at its time limit, or when the app stops. Naming adds two model
+calls per episode, or up to six when replies are unusable. They send the transcript
+to the chosen summary provider.
 
 A voice gets a name only when both replies name the same person, call the evidence
-strong and quote a line that is really in the transcript and fits that voice. Other
-voices stay unnamed. The result is saved with the episode. The check cannot tell
+strong and quote a line that is really in the transcript and fits that voice. A person
+who is introduced or called by name must be the next other voice to talk. Other voices
+stay unnamed, and only named voices are credited as speakers. The result is saved with the episode. The check cannot tell
 whether a quote truly points to that person, so names can still be wrong. So can
 the voices, most often when people talk over each other.
 
-Switching labels on or off generates key areas again the next time they are used.
+Labelled and unlabelled key areas are saved apart, so switching labels on or off
+generates key areas again unless that version was saved before. With labels on, a new
+title, show, audio file, word timing or speaker model also generates them again.
 If labelling fails, the summary fails with the reason instead of quietly going
 without labels.
 

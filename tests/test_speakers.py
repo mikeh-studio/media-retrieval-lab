@@ -4,7 +4,7 @@ import os
 import sys
 import wave
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 import pytest
 
@@ -52,8 +52,17 @@ def test_words_without_spaces_or_punctuation_still_cut_the_original_text():
     words = [_words((0, 1, "How"), (1, 1.5, "are"), (1.5, 2, "you"), (2, 3, "Fine"), (3, 4, "thanks"))]
     spans = [SpeakerSpan(0, 2, 1), SpeakerSpan(2, 4, 2)]
     assert [row["text"] for row in label_segments(segments, spans, words)] == ["How are you?", "Fine, thanks."]
-    segments[0]["text"] = "Something else"
-    assert [row["text"] for row in label_segments(segments, spans, words)] == ["Howareyou", "Finethanks"]
+    # Other words are never swapped in. The line stays whole, with no speaker.
+    for text in ("Something else", "How are you? Not fine, thanks.", "How are you? Fine, thanks. Bye."):
+        segments[0]["text"] = text
+        assert label_segments(segments, spans, words) == [{**segments[0], "speaker": None}]
+
+
+def test_an_opening_mark_stays_with_its_word():
+    segments = [{"start": 0, "end": 4, "text": "It cost $100. Really?"}]
+    spans = [SpeakerSpan(0, 2, 1), SpeakerSpan(2, 4, 2)]
+    words = [_words((0, 1, "It"), (1, 2, "cost"), (2, 3, "100"), (3, 4, "Really"))]
+    assert [row["text"] for row in label_segments(segments, spans, words)] == ["It cost", "$100. Really?"]
 
 
 def test_word_times_outside_the_segment_keep_pieces_in_order():
@@ -140,6 +149,21 @@ def test_pyannote_adapter_maps_spans_and_stays_offline(pyannote, tmp_path):
     assert pyannote.call_args.kwargs == {"num_speakers": 2}
     assert os.environ["PYANNOTE_METRICS_ENABLED"] == "0"
     assert os.environ["HF_HUB_OFFLINE"] == "1"
+
+
+def test_short_audio_is_retried_without_the_failing_cpu_backend(pyannote, monkeypatch, tmp_path):
+    output, error = pyannote.return_value, RuntimeError("could not create a primitive")
+    sys.modules["torch"].backends.mkldnn.flags.return_value = MagicMock()
+    pyannote.side_effect = [error, output]
+    assert len(get_engine().diarize(_wav(tmp_path / "a.wav")).spans) == 2
+    sys.modules["torch"].backends.mkldnn.flags.assert_called_once_with(enabled=False)
+    pyannote.side_effect = [RuntimeError("out of memory"), output]
+    with pytest.raises(RuntimeError, match="out of memory"):
+        get_engine().diarize(tmp_path / "a.wav")
+    monkeypatch.setenv("YT_RAG_SPEAKER_DEVICE", "mps")
+    pyannote.side_effect = [error, output]
+    with pytest.raises(RuntimeError, match="primitive"):
+        get_engine().diarize(tmp_path / "a.wav")
 
 
 def test_pyannote_adapter_reports_setup_problems(pyannote, monkeypatch, tmp_path):

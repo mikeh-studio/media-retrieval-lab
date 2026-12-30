@@ -1,8 +1,13 @@
 """Offline tests for the speaker-label option. All dialogue is made up."""
 
 import json
+import os
+import subprocess
 import sys
+import threading
+import time
 import wave
+from hashlib import sha256
 from types import SimpleNamespace
 
 import numpy as np
@@ -48,7 +53,7 @@ def library(tmp_path, monkeypatch):
     record.with_name("stt_words.json").write_text(json.dumps(words))
     source = {
         "platform": "local_audio", "local_media_path": f"media/{media.name}",
-        "stt": {"audio_sha256": "a" * 64},
+        "stt": {"audio_sha256": sha256(b"audio").hexdigest()},
     }
     return SimpleNamespace(
         data_dir=tmp_path, videos={SOURCE_ID: {"source": source}},
@@ -133,23 +138,104 @@ def test_voices_and_names_are_saved_and_reused(library, tmp_path):
     _generate(tmp_path, llm, _speakers(library, engine_run), language="ja")
     assert (len(runs), llm.naming) == (1, 2)
     # New audio under the same source starts again.
-    library.videos[SOURCE_ID]["source"]["stt"]["audio_sha256"] = "b" * 64
+    library.videos[SOURCE_ID]["source"]["stt"]["audio_sha256"] = sha256(b"new").hexdigest()
+    with pytest.raises(key_areas.KeyAreasGenerationError, match="audio has changed"):
+        _generate(tmp_path, llm, _speakers(library, engine_run))
+    _speakers(library).audio.write_bytes(b"new")
     _generate(tmp_path, llm, _speakers(library, engine_run))
     assert (len(runs), llm.naming) == (2, 4)
 
 
-def test_unusable_names_leave_voices_unnamed_and_are_asked_again(library, tmp_path):
+def test_failed_naming_is_reported_and_the_next_request_recovers(library, tmp_path):
     llm = LLM(names="nonsense")
+    with pytest.raises(key_areas.KeyAreasGenerationError, match="naming step"):
+        _generate(tmp_path, llm, _speakers(library))
+    assert (llm.naming, llm.drafts) == (3, 0)
+    llm.names = NAMES
+    assert not _generate(tmp_path, llm, _speakers(library))["cached"]
+    assert (llm.naming, llm.drafts) == (5, 1) and "Ada Moss: Thanks" in llm.message
+
+
+def test_valid_replies_without_names_are_a_result(library, tmp_path):
+    llm = LLM(names={"voices": []})
     _generate(tmp_path, llm, _speakers(library))
-    assert llm.naming == 3 and "Voice 2: Thanks" in llm.message
-    saved = json.loads(labels.episode_speakers(library, SOURCE_ID).saved_path.read_text())
-    assert saved["names"] == {}
+    assert "Voice 2: Thanks" in llm.message
+    assert _generate(tmp_path, llm, _speakers(library))["cached"] and llm.naming == 2
+
+
+def test_everything_that_decides_the_names_is_in_the_cache_key(library, tmp_path, monkeypatch):
+    runs, llm = [], LLM()
+
+    def generate(**options):
+        def engine_run(audio):
+            runs.append(audio)
+            return RESULT
+        return _generate(tmp_path, llm, _speakers(library, engine_run), **options)["cached"]
+
+    assert not generate() and generate()
+    # A new title asks for names again, but keeps the voices.
+    retitled = {"source_meta": {"source_id": SOURCE_ID, "title": "Harbor, part two"}}
+    assert not generate(**retitled) and generate(**retitled)
+    assert (len(runs), llm.naming) == (1, 4)
+    # So do timings that move a word to the other voice.
+    path = labels.episode_speakers(library, SOURCE_ID).words_path
+    timed = json.loads(path.read_text())
+    timed["segments"][3]["words"] = [{"start": 25, "end": 26, "word": " Busy."}]
+    path.write_text(json.dumps(timed))
+    assert not generate() and "0:30 Voice 1: Busy." in llm.message
+    assert (len(runs), llm.naming) == (1, 6)
+    # Another model separates the voices again.
+    monkeypatch.setenv("YT_RAG_SPEAKER_PYANNOTE_FOLDER", str(tmp_path / "other-model"))
+    assert not generate() and len(runs) == 2
+
+
+def test_two_requests_at_once_get_the_same_names(library, tmp_path):
+    replies = [NAMES, NAMES, {"voices": []}, {"voices": []}]
+    shown = []
+
+    def llm(*, system_prompt, user_message, **_):
+        time.sleep(0.05)
+        return {"text": json.dumps(replies.pop(0))}
+
+    def label():
+        shown.append(_speakers(library).line_labels(
+            SEGMENTS, title="Harbor", show=None, llm=llm, provider="p", model="m",
+        ))
+
+    threads = [threading.Thread(target=label) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert shown[0] == shown[1] and shown[0][1].names == ("Ada Moss",) and len(replies) == 2
+
+
+def test_names_are_not_saved_over_a_newer_import(library):
+    speakers = _speakers(library)
+    newer = json.dumps({"audio_sha256": "newer"})
+
+    def llm(**_):
+        speakers.saved_path.write_text(newer)
+        return {"text": json.dumps(NAMES)}
+
+    speakers.line_labels(SEGMENTS, title="Harbor", show=None, llm=llm, provider="p", model="m")
+    assert speakers.saved_path.read_text() == newer
+
+
+def test_people_who_are_only_mentioned_get_no_credit():
+    label = labels.line_labels([[(1, "I called Ada.")], [(2, "Hello.")]], {2: "Ada Moss"})
+    assert key_areas._labelled_speakers(["Ada", "voice 1"], [1], label) == []
+    assert key_areas._labelled_speakers(["Ada"], [1, 2], label) == ["Ada Moss"]
+
+
+def test_labels_off_leaves_a_transcripts_own_voice_labels_alone():
+    lines = [{"text": "Voice 1: Yes."}]
+    assert key_areas._speakers(["Voice 1"], [1], lines, [{"speaker_label": None}]) == ["Voice 1"]
 
 
 def test_word_timings_from_another_transcript_are_reported(library, tmp_path):
-    speakers = _speakers(library)
-    speakers.words_path.write_text(json.dumps({"segments": []}))
-    llm = LLM()
+    _speakers(library).words_path.write_text(json.dumps({"segments": []}))
+    speakers, llm = _speakers(library), LLM()
     with pytest.raises(key_areas.KeyAreasGenerationError, match="Import the episode again"):
         _generate(tmp_path, llm, speakers)
     assert llm.naming == llm.drafts == 0
@@ -173,16 +259,79 @@ def test_the_engine_runs_in_its_own_process(tmp_path, monkeypatch):
     with pytest.raises(labels.SpeakerLabelsError, match="downloaded pyannote pipeline"):
         labels.separate(tmp_path / "episode.mp3")
 
-    stand_in = tmp_path / "python"
-    stand_in.write_text(
-        f"#!{sys.executable}\nimport json, sys\n"
+    _stand_in(tmp_path, monkeypatch, (
+        "import json, sys\n"
         "out = sys.argv[sys.argv.index('--out') + 1]\n"
         "json.dump({'spans': [{'start': 0, 'end': 2, 'speaker': 1}], 'duration': 2,"
         " 'engine': 'x', 'model': 'y'}, open(out, 'w'))\n"
-    )
-    stand_in.chmod(0o755)
-    monkeypatch.setenv("YT_RAG_SPEAKER_PYTHON", str(stand_in))
+    ))
     assert labels.separate(tmp_path / "episode.mp3").spans == [SpeakerSpan(0, 2, 1)]
+
+
+def _stand_in(tmp_path, monkeypatch, body):
+    script = tmp_path / "stand-in"
+    script.write_text(f"#!{sys.executable}\n{body}")
+    script.chmod(0o755)
+    monkeypatch.setenv("YT_RAG_SPEAKER_PYTHON", str(script))
+
+
+def test_a_run_that_takes_too_long_is_stopped(tmp_path, monkeypatch):
+    monkeypatch.setattr(labels, "decode_wav", lambda source, out, rate: out.write_bytes(b""))
+    monkeypatch.setattr(labels, "_time_limit", lambda wav: 0.5)
+    monkeypatch.setattr(labels.tempfile, "tempdir", str(tmp_path))
+    _stand_in(tmp_path, monkeypatch, "import time\ntime.sleep(60)\n")
+    started = time.monotonic()
+    with pytest.raises(labels.SpeakerLabelsError, match="took over"):
+        labels.separate(tmp_path / "episode.mp3")
+    assert time.monotonic() - started < 20
+    assert not list(tmp_path.glob("yt-rag-speakers-*"))
+
+
+def test_the_time_limit_follows_the_audio_unless_set(tmp_path, monkeypatch):
+    wav = tmp_path / "a.wav"
+    wav.write_bytes(b"\0" * SAMPLE_RATE * 2 * 60)
+    monkeypatch.delenv("YT_RAG_SPEAKER_TIMEOUT_MINUTES", raising=False)
+    assert labels._time_limit(wav) == 600 + 180
+    monkeypatch.setenv("YT_RAG_SPEAKER_TIMEOUT_MINUTES", "5")
+    assert labels._time_limit(wav) == 300
+    for value in ("0", "-1", "soon"):
+        monkeypatch.setenv("YT_RAG_SPEAKER_TIMEOUT_MINUTES", value)
+        with pytest.raises(ValueError, match="TIMEOUT_MINUTES"):
+            labels._time_limit(wav)
+
+
+def test_abandoned_folders_are_removed_after_a_day(tmp_path, monkeypatch):
+    monkeypatch.setattr(labels.tempfile, "tempdir", str(tmp_path))
+    old, recent, other = (tmp_path / name for name in ("yt-rag-speakers-a", "yt-rag-speakers-b", "c"))
+    for folder in (old, recent, other):
+        folder.mkdir()
+    for folder in (old, other):
+        os.utime(folder, (0, 0))
+    labels._remove_abandoned()
+    assert not old.exists() and recent.exists() and other.exists()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Sends SIGKILL")
+def test_the_process_and_its_audio_go_when_the_app_is_killed(tmp_path):
+    folder = tmp_path / "run"
+    folder.mkdir()
+    (folder / "audio.wav").write_bytes(b"audio")
+    worker = (
+        "import os, time; from local_preview.speakers.run import stop_with_parent;"
+        f"stop_with_parent({str(folder)!r}); print(os.getpid(), flush=True); time.sleep(60)"
+    )
+    app = subprocess.Popen([sys.executable, "-c", (
+        "import os, subprocess, sys, time\ntheirs, ours = os.pipe()\n"
+        f"subprocess.Popen([sys.executable, '-c', {worker!r}], stdin=theirs)\ntime.sleep(60)"
+    )], stdout=subprocess.PIPE, text=True, cwd=labels._ROOT)
+    try:
+        assert int(app.stdout.readline()) and folder.exists()
+    finally:
+        app.kill()
+    # The worker holds this pipe too, so it closes only once both have gone.
+    assert app.stdout.read() == ""
+    app.wait()
+    assert not folder.exists()
 
 
 def test_the_process_writes_what_the_engine_returns(tmp_path):
@@ -204,3 +353,14 @@ def test_episode_audio_becomes_mono_16_khz(tmp_path):
     samples = read_wav(out, SAMPLE_RATE)
     assert abs(len(samples) - SAMPLE_RATE) < 50
     assert 0.2 < np.abs(samples).max() < 0.3
+
+
+def test_episode_audio_cannot_point_to_another_file(tmp_path):
+    pytest.importorskip("av")
+    with wave.open(str(tmp_path / "other.wav"), "wb") as audio:
+        audio.setparams((1, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
+        audio.writeframes(b"\0\0" * SAMPLE_RATE)
+    playlist = tmp_path / "episode.mp3"
+    playlist.write_text("ffconcat version 1.0\nfile 'other.wav'\n")
+    with pytest.raises((OSError, ValueError)):
+        decode_wav(playlist, tmp_path / "out.wav", SAMPLE_RATE)

@@ -31,10 +31,15 @@ class PyannoteEngine:
         samples = read_wav(path, SAMPLE_RATE)
         pipeline = Pipeline.from_pretrained(folder)
         pipeline.to(torch.device(self.device))
-        output = pipeline(
-            {"waveform": torch.from_numpy(samples)[None], "sample_rate": SAMPLE_RATE},
-            num_speakers=num_speakers,
-        )
+        audio = {"waveform": torch.from_numpy(samples)[None], "sample_rate": SAMPLE_RATE}
+        try:
+            output = pipeline(audio, num_speakers=num_speakers)
+        except RuntimeError as exc:
+            # Torch's oneDNN backend can fail on a few seconds of audio on the CPU.
+            if self.device != "cpu" or "could not create a primitive" not in str(exc):
+                raise
+            with torch.backends.mkldnn.flags(enabled=False):
+                output = pipeline(audio, num_speakers=num_speakers)
         # The exclusive version has one voice at a time, which is what a transcript needs.
         turns = output.exclusive_speaker_diarization.itertracks(yield_label=True)
         return DiarizationResult(

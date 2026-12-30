@@ -18,7 +18,7 @@ from local_preview.conversation_turns import detect_turns
 from local_preview.local_files import json_bytes, write_atomic
 from local_preview.section_rule import NO_SECTION_TARGET, SECTION_RULE
 from local_preview.speakers.labels import SpeakerLabelsError
-from local_preview.speakers.voices import VOICE_LABEL, hide_voice_numbers
+from local_preview.speakers.voices import hide_voice_numbers
 from local_preview.transcript_lines import (
     fingerprint_lines,
     format_lines,
@@ -243,17 +243,17 @@ def _name_key(value):
     return " ".join(unicodedata.normalize("NFKC", value).casefold().split())
 
 
-def _speakers(candidates, refs, texts, turns):
+def _speakers(candidates, refs, lines, turns):
     evidenced_names = {
         _name_key(turns[ref - 1]["speaker_label"])
         for ref in refs
         if turns[ref - 1]["speaker_label"]
     }
-    evidence_texts = [_name_key(texts[ref - 1]) for ref in refs]
+    evidence_texts = [_name_key(lines[ref - 1]["text"]) for ref in refs]
     speakers = {}
     for candidate in candidates:
         name = _text(candidate)
-        if not name or VOICE_LABEL.fullmatch(name):
+        if not name:
             continue
         key = _name_key(name)
         pattern = re.escape(key)
@@ -264,6 +264,16 @@ def _speakers(candidates, refs, texts, turns):
         ):
             speakers.setdefault(key, name)
     return list(speakers.values())
+
+
+def _labelled_speakers(candidates, refs, line_labels):
+    """Keep the credited people whose voice is on a cited line."""
+    heard = dict.fromkeys(name for ref in refs for name in line_labels[ref - 1].names)
+    credited = [set(_name_key(_text(candidate)).split()) for candidate in candidates]
+    return [
+        name for name in heard
+        if any(words and words <= set(_name_key(name).split()) for words in credited)
+    ]
 
 
 def _repair_sections(raw_sections, line_count):
@@ -464,8 +474,7 @@ def build_key_areas(
 ):
     """Generate contiguous line ranges and resolve all citations locally.
 
-    ``line_labels`` holds each line's text with its speaker labels. Only the
-    prompts use it, so windows, line IDs and citations stay the same.
+    ``line_labels`` holds a ``LineLabel`` for each line when voices were separated.
     """
     lines = numbered_lines(segments)
     if not lines:
@@ -494,15 +503,6 @@ def build_key_areas(
     if line_labels is not None:
         guidance += f"\n{_LABEL_RULE}"
     system = f"{_SYSTEM_PROMPT}\n{guidance}"
-
-    def labelled(text):
-        if line_labels is None:
-            return text
-        rows = (row.split(" ", 2) for row in text.splitlines())
-        return "\n".join(
-            f"{label} {timestamp} {line_labels[int(label[1:-1]) - 1]}"
-            for label, timestamp, _ in rows
-        )
 
     def report(stage, done, total):
         if on_progress is not None:
@@ -534,27 +534,24 @@ def build_key_areas(
                     f"array. {_language_rule(language)}"
                 )
 
-    rendered = format_lines(lines)
+    # The model reads labelled text. Times, line IDs and citations use the plain lines.
+    shown_lines = lines if line_labels is None else [
+        {**line, "text": label.text} for line, label in zip(lines, line_labels, strict=True)
+    ]
+    rendered = format_lines(shown_lines)
     window_count = 1
     points = None
     if len(rendered) <= SINGLE_PASS_MAX_CHARS:
         report("windows", 0, 1)
         data, response, retries = request(
-            f"Metadata: {context}\nBEGIN TRANSCRIPT\n{labelled(rendered)}\nEND TRANSCRIPT"
+            f"Metadata: {context}\nBEGIN TRANSCRIPT\n{rendered}\nEND TRANSCRIPT"
         )
         report("windows", 1, 1)
     else:
         windows = list(_windows(rendered))
         window_count = len(windows)
         # Later windows never see the introductions, so repeat them for names.
-        opening = " ".join(line["text"] for line in lines)[:OPENING_MAX_CHARS]
-        if line_labels is not None:
-            shown = next(
-                index for index in range(1, len(lines) + 1)
-                if index == len(lines)
-                or len(" ".join(line["text"] for line in lines[:index])) >= OPENING_MAX_CHARS
-            )
-            opening = " ".join(line_labels[:shown])
+        opening = " ".join(line["text"] for line in shown_lines)[:OPENING_MAX_CHARS]
         introduction = (
             "The episode opens like this. Use it only to learn who is on the episode, "
             f"and never cite it: {json.dumps(opening, ensure_ascii=False)}\n"
@@ -565,7 +562,7 @@ def build_key_areas(
             f"{WINDOW_EDGE_RULE} If the window "
             "starts with an ad read, note its global line range in the draft overview. "
             f"Metadata: {context}\n{introduction if index else ''}"
-            f"BEGIN TRANSCRIPT\n{labelled(window)}\nEND TRANSCRIPT"
+            f"BEGIN TRANSCRIPT\n{window}\nEND TRANSCRIPT"
             for index, window in enumerate(windows)
         ]
         fingerprint = fingerprint_lines(lines)
@@ -625,8 +622,6 @@ def build_key_areas(
     sections, merges = _consolidate(sections, min_section_seconds, max_sections)
 
     turns = detect_turns(lines, language)
-    # A speaker label is evidence of who is talking, like a name in the text.
-    shown_texts = line_labels or [line["text"] for line in lines]
 
     def clean(text):
         return text if line_labels is None else hide_voice_numbers(text, language)
@@ -671,8 +666,10 @@ def build_key_areas(
                     "text": clean(text),
                     "evidence_lines": refs,
                     "evidence": spans,
-                    "speakers": _speakers(
-                        _array(row.get("speakers")), refs, shown_texts, turns
+                    "speakers": (
+                        _speakers(_array(row.get("speakers")), refs, lines, turns)
+                        if line_labels is None
+                        else _labelled_speakers(_array(row.get("speakers")), refs, line_labels)
                     ),
                     "start": start,
                     "end": max(span["end"] for span in spans),
@@ -745,7 +742,9 @@ def key_areas_cache_key(
     if not is_youtube(source):
         key_fields.append(timestamp_url(source, 0))
     if speakers is not None:
-        key_fields.append(speakers.key)
+        # Names are worked out from the title and show as well as the audio.
+        show = (source.get("show") or {}).get("name")
+        key_fields.extend([speakers.key, source_meta.get("title", ""), show])
     return json.dumps(key_fields)
 
 

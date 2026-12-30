@@ -17,6 +17,7 @@ MIN_WINDOW_SECONDS = 0.1
 # Transcribers can store "y'all" as "y" and "'all". Japanese words have no spaces
 # between them, so only these letters show that two pieces are one word.
 _WORD_END = re.compile(r"[A-Za-z0-9\u00c0-\u024f'’]$")
+_LETTER = re.compile(r"\w")
 _WORD_START = re.compile(r"^[A-Za-z0-9\u00c0-\u024f'’]")
 
 
@@ -69,17 +70,22 @@ class SpeakerTimeline:
 
 
 def _piece_texts(text, runs):
-    """Cut the original text where each run begins, keeping its spaces and punctuation."""
+    """Cut the original text where each run begins, or return None if its words differ."""
     cuts, position = [], 0
     for run in runs:
         for index, word in enumerate(run):
             token = word["word"].strip()
             found = text.find(token, position)
-            if found < 0:
-                return ["".join(word["word"] for word in run).strip() for run in runs]
+            gap = text[position:found]
+            if found < 0 or _LETTER.search(gap):
+                return None
             if index == 0:
-                cuts.append(found)
+                # Keep an opening mark, such as the $ of "$100", with its own word.
+                marks = re.search(r"\s(\S*)$", gap)
+                cuts.append(found - len(marks.group(1)) if marks else found)
             position = found + len(token)
+    if _LETTER.search(text[position:]):
+        return None
     cuts[0] = 0
     return [text[start:end].strip() for start, end in zip(cuts, [*cuts[1:], len(text)])]
 
@@ -113,12 +119,15 @@ def _split(segment, words, timeline):
     ]
     if len(runs) == 1:
         return [{**segment, "speaker": runs[0][0]}]
+    texts = _piece_texts(segment["text"], [run for _, run in runs])
+    if texts is None:
+        # Leave the line unclear rather than show words the transcript does not have.
+        return [{**segment, "speaker": None}]
     # Pieces meet where the next one starts, so they cover the segment without gaps.
     cuts = [segment["start"]]
     for _, run in runs[1:]:
         cuts.append(min(max(run[0]["start"], cuts[-1]), segment["end"]))
     cuts.append(segment["end"])
-    texts = _piece_texts(segment["text"], [run for _, run in runs])
     return [
         {
             **segment,

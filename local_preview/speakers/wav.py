@@ -4,6 +4,8 @@ import wave
 
 import numpy as np
 
+from local_preview.stt.audio_input import open_audio
+
 SAMPLE_RATE = 16000
 
 
@@ -18,14 +20,7 @@ def read_wav(path, sample_rate):
 
 def decode_wav(source, destination, sample_rate):
     """Write any supported audio or video file as mono 16-bit WAV."""
-    try:
-        import av
-    except ImportError as exc:
-        raise RuntimeError("Install requirements-audio.txt to read episode audio.") from exc
-
-    with av.open(str(source)) as media, wave.open(str(destination), "wb") as output:
-        if not media.streams.audio:
-            raise ValueError("The file has no audio.")
+    with open_audio(source) as (av, media), wave.open(str(destination), "wb") as output:
         output.setnchannels(1)
         output.setsampwidth(2)
         output.setframerate(sample_rate)

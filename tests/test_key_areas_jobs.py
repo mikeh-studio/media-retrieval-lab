@@ -157,6 +157,23 @@ def test_one_job_runs_at_a_time_in_order_and_repeats_join_the_active_job(tmp_pat
     assert started == ["a", "b", "c", "a"]
 
 
+def test_a_changed_transcript_does_not_join_the_active_job(tmp_path):
+    release = threading.Event()
+
+    def llm(**kwargs):
+        assert release.wait(5)
+        return _answer(**kwargs)
+
+    host = Host(tmp_path, llm)
+    first = _start(host)
+    host.engine.library.videos["short-a"] = _video(2)
+    second = _start(host)
+    assert second["job_id"] != first["job_id"]
+    release.set()
+    for job in (first, second):
+        assert _wait(host, job["job_id"])["status"] == "completed"
+
+
 def test_concurrent_starts_share_one_job(tmp_path):
     release = threading.Event()
 

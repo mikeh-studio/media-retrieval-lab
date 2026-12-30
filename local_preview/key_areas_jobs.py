@@ -89,7 +89,7 @@ def start_job(store: JobStore[KeyAreasJob], request: dict) -> dict:
     if result is not None:
         return _payload(store.put(job), result)
 
-    same = {"source_id": source_id, **options}
+    same = {"source_id": source_id, "cache_key": cache_key, **options}
     with _START_LOCK:
         for active in store.list():
             if active.status in _ACTIVE and all(
