@@ -55,11 +55,10 @@ to the next, so **Check all clips again** replaces the saved results.
 
 Vote on a clip to overrule the model. 👎 hides it under that topic, or everywhere if it
 was outside your topics, and **Hidden by your votes** brings it back. 👍 keeps it at the
-top of its topic, even if a later check would drop it. The newest four clips of each kind
-that you voted on under a topic are sent as examples the next time clips are picked for
-that topic, in any show. Votes in What's new count as votes outside topics. Votes belong
-to one summary, so they no longer hide or keep a clip after its episode is summarized
-again, but still serve as examples.
+top of its topic, even if a later check would drop it. Votes in What's new count as votes
+outside topics. Votes are not sent to the model and do not change how other clips are
+picked. They belong to one summary, so they no longer hide or keep a clip after its
+episode is summarized again.
 
 - `GET /v1/topics` returns `items` and `question_count`. `POST /v1/topics`
   accepts `name` to add a topic, or `id` with `name`, `status` (`approved` or

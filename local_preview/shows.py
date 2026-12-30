@@ -2,7 +2,7 @@
 
 Clips are the highlights of each episode's newest saved digest, so an episode
 appears once it has been summarized. A model decides which clips fit a topic. The
-owner's votes overrule it, and are shown to it as examples for later decisions.
+owner's votes overrule it, but are not sent to it.
 """
 
 import json
@@ -23,7 +23,6 @@ MAX_REASON_CHARS = 300
 PAIRS_PER_REQUEST = 40
 MAX_FAILURES_IN_A_ROW = 3
 TITLES_IN_ERROR = 3
-EXAMPLES_PER_RATING = 4
 # Votes on a clip outside any topic are saved under this topic ID.
 NO_TOPIC = ""
 OTHER_IMPORTANCE = 3
@@ -46,16 +45,12 @@ whether that subject is an example, a cause or a consequence of the topic.
   clip about the price of gas does not.
 - Sharing a word, a person, an organization or a broad field is not enough.
 - Do not assume facts that would make the clip fit. Judge only what it says.
-EXAMPLESRate the pair 3 if the topic is what the clip is mainly about, 2 if the topic is a clear
+Rate the pair 3 if the topic is what the clip is mainly about, 2 if the topic is a clear
 part of what it says, and 0 if it does not belong. For 2 and 3, give the
 reason in one short sentence, in LANGUAGE, saying what the clip adds on the topic, using
 only facts in its text. For 0, leave the reason empty.
 Return a row for every pair, as JSON only:
 {"pairs":[{"pair":1,"subject":"...","relevance":3,"reason":"..."}]}"""
-EXAMPLES_RULE = """- Some topics have clips the listener judged: "belongs" and "does_not_belong". Use them to
-  learn what the listener means by the topic, and treat similar clips the same way. They
-  are examples, not a complete list, so a different clip can still belong.
-"""
 LANGUAGE_NAMES = {"en": "English", "ja": "Japanese"}
 
 
@@ -141,7 +136,6 @@ class ShowService:
             clip: {
                 topic_id: vote for topic_id, vote in votes.items()
                 if isinstance(vote, dict) and vote.get("rating") in ("up", "down", None)
-                and all(isinstance(vote.get(key), str) for key in ("text", "source_id", "voted_at"))
             }
             for clip, votes in read_rebuildable(self.votes_path, "votes", dict, **options).items()
             if isinstance(votes, dict)
@@ -164,26 +158,13 @@ class ShowService:
         release, highlight = found
         with self._votes_lock:
             votes = self._votes(set_aside=True)
+            # Only the rating is used. The rest keeps a vote readable once its digest is gone.
             votes.setdefault(_clip_key(release, highlight), {})[topic_id] = {
                 "rating": rating, "text": highlight["text"], "source_id": release["source_id"],
                 "voted_at": self.clock(),
             }
             write_atomic(self.votes_path, json_bytes({"version": 1, "votes": votes}))
         return self.get(show_id)
-
-    def _examples(self, topic_id, asked):
-        """Return the newest clips judged for a topic, leaving out those being asked about."""
-        votes = [
-            vote[topic_id] for clip, vote in self._votes().items()
-            if topic_id in vote and clip not in asked
-            and vote[topic_id]["source_id"] in self.library.videos
-        ]
-        votes.sort(key=lambda vote: vote["voted_at"], reverse=True)
-        examples = {
-            name: [vote["text"] for vote in votes if vote["rating"] == rating][:EXAMPLES_PER_RATING]
-            for name, rating in (("belongs", "up"), ("does_not_belong", "down"))
-        }
-        return {name: texts for name, texts in examples.items() if texts}
 
     def list(self):
         """List shows, the one with the most episodes first."""
@@ -365,15 +346,7 @@ class ShowService:
         """
         highlights = release["highlights"]
         named = [{"id": n, "name": row["name"]} for n, row in enumerate(topics, 1)]
-        clip_keys = {_clip_key(release, row) for row in highlights}
-        judged = [
-            {**row, **self._examples(topic["id"], clip_keys)} for row, topic in zip(named, topics)
-        ]
         request = {"provider": options["provider"], "model": options["model"]}
-
-        has_examples = any(len(row) > len(plain) for row, plain in zip(judged, named))
-        check_prompt = CHECK_PROMPT.replace("EXAMPLES", EXAMPLES_RULE if has_examples else "")
-        check_prompt = check_prompt.replace("LANGUAGE", LANGUAGE_NAMES[options["language"]])
 
         def still_followed():
             self.topics().check_followed(topics)
@@ -424,9 +397,9 @@ class ShowService:
 
             checks = ask_json(
                 self.llm, read_checks, still_followed, **request,
-                system_prompt=check_prompt,
+                system_prompt=CHECK_PROMPT.replace("LANGUAGE", LANGUAGE_NAMES[options["language"]]),
                 user_message=json.dumps({
-                    "topics": judged,
+                    "topics": named,
                     "pairs": [
                         {"id": n, "topic": number, "clip": highlight["text"]}
                         for n, (highlight, number) in enumerate(batch, 1)

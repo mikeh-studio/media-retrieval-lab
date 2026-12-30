@@ -702,31 +702,18 @@ def test_votes_from_whats_new_count_until_the_clip_is_rated_here(world):
     assert [clip["text"] for clip in _vote(world, weather, None)["other_clips"]] == ["Fold the bow", "Weather"]
 
 
-def test_votes_become_examples_for_other_episodes(world):
-    world.episode("a", ("Fold the bow", 2), ("Weather", 2))
+def test_votes_are_not_sent_to_the_model(world):
+    world.episode("a", ("Fold the bow", 2))
     topic = world.topics().save({"name": "Folding"})["id"]
-    world.replies = [_found([1], [1]), _checked(3, 3)]
+    world.replies = [*ONE_CLIP]
     show_id = _show_id(world)
-    bow, weather = world.shows().match(show_id, {})["topics"][0]["clips"]
-    assert "belongs" not in world.requests[-1]["topics"][0]
-    _vote(world, bow, "up", topic)
-    _vote(world, weather, "down", topic)
-    world.episode("b", ("Fold twice", 2))
-    world.replies = [*ONE_CLIP]
-    world.shows().match(show_id, {})
-    assert "belongs" not in world.requests[-2]["topics"][0]
-    assert world.requests[-1]["topics"] == [
-        {"id": 1, "name": "Folding", "belongs": ["Fold the bow"], "does_not_belong": ["Weather"]},
-    ]
-
-    # An episode's own clips are judged without its votes, and deleted sources are not sent.
-    world.replies = [_found([1], [1]), _checked(3, 3), *ONE_CLIP]
-    world.shows().match(show_id, {"recheck": True})
-    assert "belongs" not in world.requests[-3]["topics"][0]
-    del world.library.videos["a"]
+    clip = world.shows().match(show_id, {})["topics"][0]["clips"][0]
+    before = list(world.requests)
+    _vote(world, clip, "down", topic)
+    assert world.requests == before
     world.replies = [*ONE_CLIP]
     world.shows().match(show_id, {"recheck": True})
-    assert "belongs" not in world.requests[-1]["topics"][0]
+    assert world.requests[len(before):] == before
 
 
 def test_invalid_votes_are_refused_and_damaged_ones_skipped(world):
@@ -743,7 +730,7 @@ def test_invalid_votes_are_refused_and_damaged_ones_skipped(world):
     path = world.root / "clip_votes.json"
     assert not path.exists()
     path.write_text(json.dumps({"votes": {
-        f"{clip['digest_id']}:{clip['claim_id']}": {topic: {"rating": "down"}, "": None}, "x": [],
+        f"{clip['digest_id']}:{clip['claim_id']}": {topic: {"rating": "best"}, "": None}, "x": [],
     }}))
     assert len(world.shows().get(show_id)["other_clips"]) == 1
     path.write_text("[")

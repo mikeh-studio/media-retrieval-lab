@@ -395,7 +395,6 @@ function Show({ showId, revision }) {
           <button className="btn secondary" type="button" disabled={matching} onClick={() => startFinding(true)}>
             {matching ? "Checking again…" : "Check all clips again"}
           </button>
-          <p className="lab-hint">Your 👍 and 👎 on a topic's clips are sent as examples the next time clips are picked for it.</p>
         </div>
       ) : null}
       <p className="lab-hint" role="status">{matching ? "Your provider is comparing the clips with your topics. This can take a few minutes." : notice}</p>
