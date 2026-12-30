@@ -124,6 +124,8 @@ export function PlayerPanel({ videoId, startSeconds, title, video }) {
           className="player-frame"
           title="YouTube player"
           src={src}
+          // YouTube refuses to play (error 153) without the origin, which the app's pages withhold.
+          referrerPolicy="strict-origin-when-cross-origin"
           allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
           allowFullScreen
         />
