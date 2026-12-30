@@ -80,6 +80,7 @@ from local_preview.subscription_ingest import (  # noqa: E402
     podcast_job_outcome,
 )
 from local_preview.release_summaries import ReleaseSummaryService  # noqa: E402
+from local_preview.shows import ShowNotFound, ShowService  # noqa: E402
 from local_preview.subscriptions import (  # noqa: E402
     FeedPollError,
     SubscriptionNotFound,
@@ -87,6 +88,8 @@ from local_preview.subscriptions import (  # noqa: E402
     library_writer,
     start_poller,
 )
+
+from local_preview.topics import TopicError, TopicNotFound, TopicService  # noqa: E402
 
 from multilingual.rag_engine import RAGEngine  # noqa: E402
 from multilingual.video_library import VideoLibrary  # noqa: E402
@@ -285,6 +288,8 @@ class LocalRAGService(
         self._label_drafts = None
         self._digests = None
         self._release_summaries = None
+        self._topics = None
+        self._shows = None
         self._evidence_workspace = None
         data_dir = _shared.ROOT_DIR / "data" if data_dir is None else data_dir
         # VideoLibrary's default folder is relative to the working directory, so a
@@ -686,6 +691,33 @@ class LocalRAGService(
                 )
             return self._release_summaries
 
+    def topics(self) -> TopicService:
+        """Return the owner's topics and saved questions."""
+        with self.lock:
+            if self._topics is None:
+                self._topics = TopicService(
+                    self.paths.runtime_dir,
+                    earlier_questions=self._earlier_questions,
+                    options=self._model_options,
+                    llm=self._llm_text_response,
+                    clock=now_iso,
+                )
+            return self._topics
+
+    def shows(self) -> ShowService:
+        """Return the show pages, built from saved digests and approved topics."""
+        with self.lock:
+            if self._shows is None:
+                self._shows = ShowService(
+                    self.paths.runtime_dir,
+                    library=self.engine.library,
+                    digests=self.digests,
+                    topics=self.topics,
+                    options=self._model_options,
+                    llm=self._llm_text_response,
+                )
+            return self._shows
+
 
 SERVICE = (
     None
@@ -765,6 +797,10 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
             self._json({"ok": False, "error": {"code": "DIGEST_NOT_FOUND", "message": str(exc)}}, 404)
         except (NoveltyError, KeyAreasGenerationError) as exc:
             self._json({"ok": False, "error": {"code": "DIGEST_GENERATION_FAILED", "message": str(exc)}}, 502)
+        except (ShowNotFound, TopicNotFound) as exc:
+            self._json({"ok": False, "error": {"code": "NOT_FOUND", "message": str(exc)}}, 404)
+        except TopicError as exc:
+            self._json({"ok": False, "error": {"code": "TOPIC_GENERATION_FAILED", "message": str(exc)}}, 502)
         except CodexRunnerError as exc:
             self._json({"ok": False, "error": {"code": exc.code, "message": str(exc)}}, exc.status)
         else:
@@ -850,6 +886,18 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
 
             if path.startswith("/v1/digest/") and (match := re.fullmatch(r"/v1/digest/([^/]+)", path)):
                 self._digest_json("digest", SERVICE.digests().get_digest, unquote(match[1]))
+                return
+
+            if path == "/v1/topics":
+                self._digest_json("topics", SERVICE.topics().list)
+                return
+
+            if path == "/v1/shows":
+                self._digest_json("shows", SERVICE.shows().list)
+                return
+
+            if path.startswith("/v1/shows/") and (match := re.fullmatch(r"/v1/shows/([^/]+)", path)):
+                self._digest_json("show", SERVICE.shows().get, unquote(match[1]))
                 return
 
             if path == "/v1/release-summaries":
@@ -1422,6 +1470,18 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                 )
                 return
 
+            if path == "/v1/topics":
+                self._digest_json("topic", SERVICE.topics().save, body)
+                return
+
+            if path == "/v1/topics/suggest":
+                self._digest_json("topics", SERVICE.topics().suggest, body)
+                return
+
+            if path.startswith("/v1/shows/") and (match := re.fullmatch(r"/v1/shows/([^/]+)/match", path)):
+                self._digest_json("show", SERVICE.shows().match, unquote(match[1]), body)
+                return
+
             if path == "/v1/release-summaries":
                 self._json({"ok": True, "summary": SERVICE.release_summaries().request(body)}, 202)
                 return
@@ -1469,6 +1529,8 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
                 workspace = SERVICE.evidence_workspace()
                 if path.endswith("/snapshots"):
                     result = workspace.create(body)
+                    # The Search page makes a snapshot for each question it answers.
+                    SERVICE.topics().record_question(result["query"])
                 elif path.endswith("/context"):
                     result = workspace.context(body)
                 elif path.endswith("/estimate"):

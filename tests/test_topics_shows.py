@@ -1,0 +1,301 @@
+"""Topics and show pages with synthetic questions, digests and model replies."""
+
+import json
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from local_preview.digest import DigestService
+from local_preview.shows import ShowNotFound, ShowService
+from local_preview.topics import MAX_SAVED_QUESTIONS, MAX_TOPICS, TopicError, TopicNotFound, TopicService
+
+
+def _options(payload):
+    return {"language": "en", "provider": "chatgpt", "model": "default", **payload}
+
+
+@pytest.fixture
+def world(tmp_path):
+    """Topics and shows over one library, with a scripted model."""
+    state = SimpleNamespace(tick=0, earlier=[], replies=[], requests=[])
+    library = SimpleNamespace(videos={})
+
+    def clock():
+        state.tick += 1
+        return f"2026-03-01T00:{state.tick // 60:02}:{state.tick % 60:02}+00:00"
+
+    def llm(**request):
+        state.requests.append(json.loads(request["user_message"]))
+        reply = state.replies.pop(0)
+        reply = reply(state.requests[-1]) if callable(reply) else reply
+        return {"text": reply if isinstance(reply, str) else json.dumps(reply)}
+
+    digests = DigestService(
+        tmp_path, library=library, retrieve_fn=None, key_areas_fn=None, llm=llm,
+        clock=clock, ingest_log_paths=list,
+    )
+    digests.directory.mkdir(parents=True, exist_ok=True)
+
+    def episode(source_id, *clips, show="Paper Radio", day=1, number=None):
+        """Add an episode and, when it has clips, a digest of (text, importance) pairs."""
+        published = f"2026-02-{day:02}T00:00:00+00:00"
+        library.videos[source_id] = {
+            "title": f"Episode {source_id}", "language": "en",
+            "source": {"platform": "podcast_rss", "show": {"name": show},
+                       "episode": {"published_at": published}},
+        }
+        if clips:
+            state.tick += 1
+            digest_id = f"digest_{number or state.tick:032x}"
+            (digests.directory / f"{digest_id}.json").write_text(json.dumps({
+                "digest_id": digest_id, "created_at": clock(),
+                "releases": [{
+                    "source_id": source_id, "title": f"Episode {source_id}", "published_at": published,
+                    "highlights": [
+                        {"claim_id": f"claim_{n}", "text": text, "start": n * 10.0, "end": n * 10.0 + 5,
+                         "evidence_lines": [n + 1], "importance": importance, "relation": "new"}
+                        for n, (text, importance) in enumerate(clips)
+                    ],
+                }],
+            }))
+
+    def topics():
+        return TopicService(tmp_path, earlier_questions=lambda: state.earlier, options=_options, llm=llm, clock=clock)
+
+    def shows():
+        return ShowService(tmp_path, library=library, digests=lambda: digests, topics=topics, options=_options, llm=llm)
+
+    state.library, state.digests, state.episode = library, digests, episode
+    state.topics, state.shows, state.root = topics, shows, tmp_path
+    return state
+
+
+def _match(clip, topic=1, relevance=3, reason="It explains the fold."):
+    return {"clip": clip, "topic": topic, "relevance": relevance, "reason": reason}
+
+
+def _names(world, status):
+    return [row["name"] for row in world.topics().list()["items"] if row["status"] == status]
+
+
+def test_questions_are_saved_once_newest_first_with_earlier_ones(world):
+    world.earlier = [("Old question?", "2025-01-01T00:00:00+00:00"), ("how do boats fold", "")]
+    topics = world.topics()
+    for text in ("How do boats fold?", "Which glue is best?", "  how do BOATS fold  ", "?!", ""):
+        topics.record_question(text)
+    assert topics.questions() == ["how do BOATS fold", "Which glue is best?", "Old question?"]
+    for number in range(MAX_SAVED_QUESTIONS + 5):
+        topics.record_question(f"question {number}")
+    assert len(json.loads(topics.questions_path.read_text())["questions"]) == MAX_SAVED_QUESTIONS
+
+
+def test_a_question_that_cannot_be_saved_does_not_raise(world):
+    topics = world.topics()
+    topics.questions_path.write_text("not json")
+    topics.record_question("How do boats fold?")
+    topics.record_question(None)
+    assert topics.questions_path.read_text() == "not json"
+
+
+def test_suggestions_need_real_questions_and_never_return_once_dismissed(world):
+    topics = world.topics()
+    with pytest.raises(ValueError, match="no saved questions"):
+        topics.suggest({})
+    topics.record_question("Which glue is best?")
+    topics.record_question("How do boats fold?")
+    world.replies = [{"topics": [
+        {"name": "Boat folding", "questions": [1, 1, 9, True]},
+        {"name": "Invented", "questions": [7]},
+        {"name": "x" * 61, "questions": [1]},
+        {"name": "Glue", "questions": [2]},
+    ]}]
+    items = topics.suggest({})["items"]
+    assert [(row["name"], row["status"], row["questions"]) for row in items] == [
+        ("Boat folding", "suggested", ["How do boats fold?"]),
+        ("Glue", "suggested", ["Which glue is best?"]),
+    ]
+    assert topics.approved() == []
+
+    topics.save({"id": items[0]["id"], "status": "approved"})
+    topics.save({"id": items[1]["id"], "status": "dismissed"})
+    world.replies = [{"topics": [
+        {"name": "GLUE", "questions": [2]}, {"name": "Boat  Folding", "questions": [1]},
+        {"name": "Paper", "questions": [1, 2]},
+    ]}]
+    topics.suggest({})
+    assert world.requests[-1]["known_topics"] == ["Boat folding", "Glue"]
+    assert _names(world, "approved") == ["Boat folding"]
+    assert _names(world, "suggested") == ["Paper"]
+
+
+def test_bad_replies_are_retried_once_and_keep_the_open_suggestions(world):
+    topics = world.topics()
+    topics.record_question("How do boats fold?")
+    world.replies = ["not json", {"topics": [{"name": "Boats", "questions": [1]}]}]
+    topics.suggest({})
+    world.replies = ["not json", {"topics": [{"name": 4}]}]
+    with pytest.raises(TopicError):
+        topics.suggest({})
+    assert _names(world, "suggested") == ["Boats"]
+
+
+def test_topics_can_be_typed_renamed_and_removed(world):
+    topics = world.topics()
+    boats = topics.save({"name": "  Boats "})
+    assert (boats["name"], boats["status"]) == ("Boats", "approved")
+    with pytest.raises(ValueError, match="already have"):
+        topics.save({"id": topics.save({"name": "Glue"})["id"], "name": "boats"})
+    assert topics.save({"id": boats["id"], "name": "Paper boats"})["status"] == "approved"
+    topics.save({"id": boats["id"], "status": "dismissed"})
+    assert _names(world, "approved") == ["Glue"]
+    assert topics.save({"name": "paper boats"})["id"] == boats["id"]
+    for payload in ({}, {"name": " "}, {"name": "!!"}, {"name": 3}, {"name": "x" * 61},
+                    {"id": boats["id"], "status": "suggested"}):
+        with pytest.raises(ValueError):
+            topics.save(payload)
+    with pytest.raises(TopicNotFound):
+        topics.save({"id": "missing", "status": "approved"})
+    for number in range(MAX_TOPICS - 2):
+        topics.save({"name": f"Topic {number}"})
+    with pytest.raises(ValueError, match="up to"):
+        topics.save({"name": "One more"})
+
+
+def test_a_topic_approved_while_suggesting_is_kept(world):
+    topics = world.topics()
+    topics.record_question("How do boats fold?")
+    world.replies = [{"topics": [{"name": "Boats", "questions": [1]}]}]
+    boats = topics.suggest({})["items"][0]
+
+    def approve_meanwhile(_request):
+        topics.save({"id": boats["id"], "status": "approved"})
+        return {"topics": [{"name": "boats", "questions": [1]}, {"name": "Folds", "questions": [1]}]}
+
+    world.replies = [approve_meanwhile]
+    topics.suggest({})
+    assert _names(world, "approved") == ["Boats"]
+    assert _names(world, "suggested") == ["Folds"]
+
+
+def test_shows_group_episodes_by_name_and_use_the_newest_digest(world):
+    world.episode("a", ("Old point", 3))
+    world.episode("a", ("New point", 3))
+    world.episode("b", day=2)
+    world.episode("c", ("Other", 1), show="Glue Hour")
+    world.library.videos["loose"] = {"title": "No show", "source": {"platform": "local_file"}}
+    listed = world.shows().list()
+    assert [(row["name"], row["episode_count"], row["summarized_count"]) for row in listed] == [
+        ("Paper Radio", 2, 1), ("Glue Hour", 1, 1),
+    ]
+    page = world.shows().get(listed[0]["show_id"])
+    assert [clip["text"] for clip in page["other_clips"]] == ["New point"]
+    assert [(row["source_id"], row["summarized"]) for row in page["episodes"]] == [("b", False), ("a", True)]
+    del world.library.videos["a"]
+    assert world.shows().get(listed[0]["show_id"])["other_clips"] == []
+    with pytest.raises(ShowNotFound):
+        world.shows().get("missing")
+
+
+def _show_id(world):
+    return world.shows().list()[0]["show_id"]
+
+
+def test_clips_rank_under_their_best_topic_and_are_matched_once(world):
+    world.episode("a", ("Fold the bow", 2), ("Glue the hull", 2), ("Weather", 3), ("Aside", 1), day=1)
+    world.episode("b", ("Fold twice", 2), ("Fold slowly", 3), day=2)
+    world.topics().save({"name": "Folding"})
+    world.topics().save({"name": "Glue"})
+    show_id = _show_id(world)
+    assert world.shows().get(show_id)["unchecked_count"] == 2
+    world.replies = [{"matches": [
+        _match(1), _match(2, 1, 2), _match(2, 2), _match(5), _match(6),
+        _match(5, reason="A repeat"), _match(99), _match(1, 9), _match(4, 1, 1), _match(3, 1, 3, " "),
+    ]}]
+    page = world.shows().match(show_id, {})
+    assert [(t["name"], [c["text"] for c in t["clips"]]) for t in page["topics"]] == [
+        ("Folding", ["Fold slowly", "Fold twice", "Fold the bow"]), ("Glue", ["Glue the hull"]),
+    ]
+    assert page["topics"][0]["clips"][1]["reason"] == "It explains the fold."
+    assert [clip["text"] for clip in page["other_clips"]] == ["Weather"]
+    assert page["unchecked_count"] == 0
+
+    # Nothing is sent again until an episode, a digest or a topic changes.
+    assert world.shows().match(show_id, {}) == page
+    assert len(world.requests) == 1
+
+
+def test_only_changed_topics_and_new_episodes_are_checked_again(world):
+    world.episode("a", ("Fold the bow", 2))
+    folding = world.topics().save({"name": "Folding"})
+    world.topics().save({"name": "Glue"})
+    show_id = _show_id(world)
+    world.replies = [{"matches": [_match(1)]}]
+    world.shows().match(show_id, {})
+    world.topics().save({"id": folding["id"], "name": "Bow folds"})
+    page = world.shows().get(show_id)
+    assert page["unchecked_count"] == 1 and page["topics"][0]["clips"] == []
+
+    world.episode("b", ("Fold twice", 2))
+    world.replies = [{"matches": []}, {"matches": []}]
+    world.shows().match(show_id, {})
+    sent = [([t["name"] for t in r["topics"]], [c["text"] for c in r["clips"]]) for r in world.requests[1:]]
+    assert sent == [(["Bow folds"], ["Fold the bow"]), (["Bow folds", "Glue"], ["Fold twice"])]
+
+
+def test_a_failed_request_keeps_finished_ones_and_a_retry_continues(world):
+    for number in range(7):
+        world.episode(f"e{number}", (f"Point {number}", 2), day=number + 1)
+    world.topics().save({"name": "Folding"})
+    show_id = _show_id(world)
+    world.replies = [{"matches": [_match(1)]}, "not json", {"matches": None}]
+    with pytest.raises(TopicError):
+        world.shows().match(show_id, {})
+    page = world.shows().get(show_id)
+    assert page["unchecked_count"] == 2
+    assert [clip["text"] for clip in page["topics"][0]["clips"]] == ["Point 0"]
+    world.replies = [{"matches": []}]
+    assert world.shows().match(show_id, {})["unchecked_count"] == 0
+    assert len(world.requests[-1]["clips"]) == 2
+
+
+def test_removed_topics_and_replaced_digests_leave_the_page(world):
+    world.episode("a", ("Fold the bow", 2))
+    topic = world.topics().save({"name": "Folding"})
+    show_id = _show_id(world)
+    world.replies = [{"matches": [_match(1)]}]
+    world.shows().match(show_id, {})
+    world.episode("a", ("Fold it again", 2))
+    page = world.shows().get(show_id)
+    assert page["unchecked_count"] == 1 and page["topics"][0]["clips"] == []
+    world.replies = [{"matches": [_match(1)]}]
+    world.shows().match(show_id, {})
+    assert len(json.loads((world.root / "show_matches.json").read_text())["matches"]) == 1
+    world.topics().save({"id": topic["id"], "status": "dismissed"})
+    page = world.shows().get(show_id)
+    assert page["topics"] == [] and page["unchecked_count"] == 0
+
+
+def test_simultaneous_requests_ask_the_model_once(world):
+    world.episode("a", ("Fold the bow", 2))
+    world.topics().save({"name": "Folding"})
+    show_id, shows = _show_id(world), world.shows()
+    started, release = threading.Event(), threading.Event()
+
+    def slow(_request):
+        started.set()
+        assert release.wait(5)
+        return {"matches": [_match(1)]}
+
+    world.replies = [slow]
+    threads = [threading.Thread(target=shows.match, args=(show_id, {})) for _ in range(2)]
+    threads[0].start()
+    assert started.wait(5)
+    threads[1].start()
+    # The page stays readable while clips are being matched.
+    assert shows.get(show_id)["unchecked_count"] == 1
+    release.set()
+    for thread in threads:
+        thread.join(5)
+    assert len(world.requests) == 1
+    assert shows.get(show_id)["unchecked_count"] == 0

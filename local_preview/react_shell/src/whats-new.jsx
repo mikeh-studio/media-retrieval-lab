@@ -32,15 +32,15 @@ const HIGHLIGHT_GROUPS = [
 ];
 
 const SUMMARIES_SHOWN = 5;
-const isActive = (summary) => summary.status === "queued" || summary.status === "running";
+export const isActive = (summary) => summary.status === "queued" || summary.status === "running";
 
-async function summaryOptions(sourceLanguage) {
+export async function summaryOptions(sourceLanguage) {
   const { provider, model, language } = await usablePreferences();
   return { provider, model: model || null, language: language === "match" ? sourceLanguage : language };
 }
 
 // refreshDelay(rows) returns the milliseconds until the next refresh, or null for none.
-function useRows(path, field, refreshDelay) {
+export function useRows(path, field, refreshDelay) {
   const [rows, setRows] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
@@ -318,7 +318,7 @@ function defaultWindow() {
   return { start: dateInputValue(start), end: dateInputValue(end) };
 }
 
-function TimestampButton({ title, start, onPlay }) {
+export function TimestampButton({ title, start, onPlay }) {
   return (
     <button className="btn secondary" type="button" onClick={(event) => onPlay(event.currentTarget)}
       aria-label={`Play ${title} at ${formatSeconds(start)}`}>
@@ -381,7 +381,7 @@ function Highlight({ claim, release, digestId, onPlay }) {
   );
 }
 
-function DigestPlayer({ playback, onClose }) {
+export function DigestPlayer({ playback, onClose }) {
   const [video, setVideo] = useState(null);
   const [error, setError] = useState(null);
   const closeButton = useRef(null);
@@ -475,9 +475,9 @@ function DigestReport({ digest }) {
   );
 }
 
-const SUMMARY_STATUS = { queued: "Waiting", running: "In progress", ready: "Ready", failed: "Failed" };
+export const SUMMARY_STATUS = { queued: "Waiting", running: "In progress", ready: "Ready", failed: "Failed" };
 
-async function requestSummary(sourceId, sourceLanguage) {
+export async function requestSummary(sourceId, sourceLanguage) {
   await apiRequest("/v1/release-summaries", {
     method: "POST", body: { source_id: sourceId, ...await summaryOptions(sourceLanguage) },
   });
@@ -636,6 +636,7 @@ export function WhatsNewPage() {
   return (
     <div className="whats-new-page">
       <h1>What's new</h1>
+      <p className="section-desc">Looking for the best clips across episodes? <a href="#/shows">Open show pages</a></p>
       <EpisodeSummaries summaries={summaries} />
       <Subscriptions subscriptions={subscriptions} refreshReleases={releases.refresh} />
       <Releases releases={releases} subscriptions={subscriptions} summaries={summaries} />

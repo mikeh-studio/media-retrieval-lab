@@ -24,6 +24,7 @@ import pytest
 from local_preview import catalog_client, environment, feeds
 from multilingual.video_library import VideoLibrary
 from pipelines.curate_evidence import run_curation_pipeline
+from local_preview.shows import show_identity
 from tests.api_contract_shapes import changes, preserve_nullable, shape
 from tests.test_catalog_client import page
 from tests.test_feeds import RSS
@@ -36,6 +37,7 @@ with pytest.MonkeyPatch.context() as patch:
 
 FIXTURES = Path(__file__).parent / "fixtures" / "api_contract"
 VIDEO = "pod_0123456789abcdef"
+SHOW = {"name": "Paper Radio"}
 OTHER = "pod_fedcba9876543210"
 MISSING = "pod_0000000000000000"
 QUERY = "Fold a paper boat"
@@ -166,6 +168,10 @@ def _model_reply(*, provider, model, user_message, **kwargs):
             {"claim_id": row["claim_id"], "relation": "new", "prior": [], "reason": QUERY}
             for row in json.loads(user_message)["claims"]
         ]}
+    elif '"clips"' in user_message:
+        result = {"matches": [{"clip": 1, "topic": 1, "relevance": 3, "reason": QUERY}]}
+    elif '"questions"' in user_message:
+        result = {"topics": [{"name": "Paper boats", "questions": [1]}]}
     elif '"candidates"' in user_message:
         evidence = json.loads(user_message)["candidates"][0]["evidence"][0]
         result = {"overview": QUERY, "themes": [{
@@ -210,6 +216,7 @@ def _adapter(root, patch, transport, route=None):
             source_id, [{"text": QUERY, "start": 0.0, "end": 8.0}],
             language="en", title=QUERY,
             source={"platform": "podcast_rss", "local_media_path": "media/boat.m4a",
+                    "show": SHOW,
                     "episode": {"published_at": f"2026-01-0{day}T00:00:00Z"}},
         )
     (root / "media").mkdir(exist_ok=True)
@@ -497,6 +504,18 @@ def examples(seed=_blocked):
     post("digest/<id>/feedback",
          lambda: {"item_id": digest()["releases"][0]["highlights"][0]["claim_id"], "rating": "up"},
          unknown={"item_id": "missing"}, **ref)
+
+    def show():
+        digest()
+        seed("topics")
+        return show_identity({"source": {"platform": "podcast_rss", "show": SHOW}})[0]
+
+    post("topics", {"name": "Paper folding"}, unknown={"id": "missing"})
+    post("topics/suggest", {}, setup=lambda: seed("evidence/snapshots"))
+    get("topics", setup=lambda: seed("topics/suggest"))
+    get("shows", setup=digest)
+    post("shows/<id>/match", {}, resource=show, missing="missing")
+    get("shows/<id>", resource=lambda: seed("shows/<id>/match")["show"]["show_id"], missing="missing")
 
     for path in ("chunking/preview", "chunking/search"):
         post(path, {**video, "query": QUERY, "strategy": "time"}, unknown=unknown_video)

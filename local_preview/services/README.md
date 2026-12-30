@@ -24,7 +24,7 @@ List host members accessed through `self` or `cls` in `REQUIRES_HOST`. Use
 | ask | `ask.py` (`AskServiceMixin`) |
 | ocr | `ocr.py` (`OcrServiceMixin`) |
 | evidence curation | `evidence.py` (`EvidenceCurationServiceMixin`) |
-| key areas and digests | `digest.py` (`DigestServiceMixin`), backed by `../key_areas.py` and `../digest.py` |
+| key areas, digests, topics and show pages | `digest.py` (`DigestServiceMixin`), backed by `../key_areas.py`, `../digest.py`, `../topics.py` and `../shows.py` |
 | labels and evaluation | `../label_drafts.py` and `../eval_generator.py` |
 | subscriptions | `../subscriptions.py` and `../subscription_ingest.py` |
 | catalog | `../catalog_client.py`, called directly by the HTTP handler |

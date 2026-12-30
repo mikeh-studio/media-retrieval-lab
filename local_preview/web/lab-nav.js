@@ -26,6 +26,7 @@ export const LAB_NAV_PRIMARY = [
     key: "whats-new",
     href: "/index.html#/whats-new",
     route: "/whats-new",
+    activeRoutes: ["/whats-new", "/shows"],
     icon: "/icons/icon-chat.svg",
     labels: { "en-US": "What's new", "ja-JP": "新着" },
   },

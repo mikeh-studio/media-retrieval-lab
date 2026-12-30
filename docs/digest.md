@@ -29,6 +29,38 @@ the app mid-summary requeues it for the next start.
 - State is saved in `data/runtime/release_summaries.json`. Each finished summary
   is an ordinary saved digest.
 
+## Show pages and topics
+
+Choose **Open show pages** in What's new, or go to `#/shows`, to see the best
+clips of one podcast or channel across its episodes. Clips are the highlights in
+each episode's newest saved digest, so an episode takes part once it has been
+summarized. The page lists the others with a **Summarize** button.
+
+You decide which topics count. **Suggest topics** sends up to 100 of your newest
+questions to the provider chosen in Settings and shows each proposed topic with
+the questions behind it. Nothing changes until you follow one. You can also edit,
+type or remove topics. A dismissed or removed topic is not suggested again.
+Questions come from Search, which saves them on this computer from this version
+on, from Ask about a single episode, and from search feedback.
+
+**Find clips for my topics** sends the highlights and your topics to the same
+provider, five episodes in each request. Each clip appears once, under its best
+topic, with a one-line reason. Clips are ordered by relevance, then importance,
+then date. Highest-rated highlights that match no topic appear under **Other
+highlights**. Results are saved, so only new summaries and new or renamed topics
+are checked later. If a request fails, finished ones are kept and choosing the
+button again continues.
+
+- `GET /v1/topics` returns `items` and `question_count`. `POST /v1/topics`
+  accepts `name` to add a topic, or `id` with `name`, `status` (`approved` or
+  `dismissed`) or both. `POST /v1/topics/suggest` replaces open suggestions.
+- `GET /v1/shows` lists shows. `GET /v1/shows/{id}` returns one page and
+  `POST /v1/shows/{id}/match` checks its clips. The two calls that use a model
+  accept `provider`, `model` and `language`.
+- State is saved in `questions.json`, `topics.json` and `show_matches.json` under
+  `data/runtime/`, readable only by you. Delete `questions.json` to clear the
+  questions saved from Search.
+
 ## Build a digest
 
 Build a digest from indexed sources with `POST /v1/digest/whats-new`. Send
