@@ -274,12 +274,21 @@ def test_two_voices_cannot_share_a_name():
     assert agree(reply, reply) == {3: "Bea"}
 
 
-def test_a_short_first_name_is_the_same_person_but_a_similar_one_is_not():
-    first = _names(v1=("AJ Moss", True), v2=("Jalen Reed", True), v3=("J. Finch", True), v4=("Bea Cole", True))
-    second = _names(v1=("Ajay Moss", True), v2=("Jaylin Reed", True), v3=("Jo Finch", True), v4=("Bea Stone", True))
-    assert agree(first, second) == {1: "Ajay Moss"}
-    two_voices = _names(v1=("AJ Moss", True), v2=("Ajay Moss", True))
-    assert agree(two_voices, two_voices) == {}
+@pytest.mark.parametrize("first, second, name", [
+    ("AJ Moss", "Ajay Moss", "Ajay Moss"), ("Ajay Moss", "A.J. Moss", "Ajay Moss"),
+    ("Ann Lee", "Anna Lee", None), ("Jay Reed", "Jaylin Reed", None), ("Jalen Reed", "Jaylin Reed", None),
+    ("J. Finch", "Jo Finch", None), ("ANN LEE", "Anna Lee", None), ("AJ Moss", "Ajay Reed", None),
+])
+def test_only_initials_count_as_a_short_first_name(first, second, name):
+    names = agree(_names(v1=(first, True)), _names(v1=(second, True)))
+    assert names == ({1: name} if name else {})
+
+
+def test_people_with_alike_names_keep_their_own_voices():
+    reply = _names(v1=("Ann Lee", True), v2=("Anna Lee", True))
+    assert agree(reply, reply) == {1: "Ann Lee", 2: "Anna Lee"}
+    reply = _names(v1=("AJ Moss", True), v2=("Ajay Moss", True))
+    assert agree(reply, reply) == {}
 
 
 def test_a_third_reply_settles_a_voice_unless_another_contradicts_it():
@@ -355,3 +364,23 @@ def test_a_third_reply_is_asked_for_only_when_it_can_help(episode, second, third
     found, _ = name_voices(*episode, "A harbor story", "Quay Talk", llm)
     assert found == names and len(messages) == asked
     assert len(set(messages)) == min(asked, 3)
+
+
+@pytest.mark.parametrize("failure", ["not json", RuntimeError("rate limit"), ValueError("empty reply")])
+def test_agreed_names_survive_a_failed_third_question(episode, failure):
+    both = _voice(2, "Ada Moss")
+    # Only the first reply names voice 1, so a third is asked for.
+    replies = [[both, _voice(1, "Quay Talk", "fact", 1, "Welcome back")], [both]]
+    messages = []
+
+    def llm(*, system_prompt, user_message):
+        messages.append(user_message)
+        number = len(dict.fromkeys(messages))
+        if number < 3:
+            return {"text": json.dumps({"voices": replies[number - 1]})}
+        if isinstance(failure, Exception):
+            raise failure
+        return {"text": failure}
+
+    found, checked = name_voices(*episode, "A harbor story", "Quay Talk", llm)
+    assert found == {2: "Ada Moss"} and len(checked) == 2 and len(set(messages)) == 3

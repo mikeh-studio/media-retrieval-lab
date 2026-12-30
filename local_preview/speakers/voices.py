@@ -315,14 +315,20 @@ def check_reply(reply, lines, rows, title, show):
 def _same_person(a, b):
     """Return whether two names can be one person's, such as AJ and Ajay Mitchell.
 
-    Names that are only spelled alike, such as Jalen and Jaylin Williams, are not
-    joined, since two people can have them.
+    Only a first name written as initials counts as a short form. Ann and Anna Lee
+    can be two people.
     """
     if _name_words(a) <= _name_words(b) or _name_words(b) <= _name_words(a):
         return True
-    a, b = norm(a).split(), norm(b).split()
-    short, long = sorted((a[0], b[0]), key=len)
-    return min(len(a), len(b)) > 1 and a[1:] == b[1:] and len(short) > 1 and long.startswith(short)
+    a, b = a.replace(".", "").split(), b.replace(".", "").split()
+    short, full = sorted((a, b), key=lambda name: len(name[0]))
+    return (
+        len(short) > 1
+        and norm(" ".join(short[1:])) == norm(" ".join(full[1:]))
+        and re.fullmatch(r"[A-Z]{2,3}", short[0]) is not None
+        and not "".join(short[1:]).isupper()
+        and norm(full[0]).startswith(norm(short[0]))
+    )
 
 
 def agree(*replies):
@@ -370,11 +376,11 @@ def name_voices(lines, rows, title, show, llm):
         raise NamingError("The naming step returned invalid JSON three times.")
 
     replies = [ask(order) for order in NAMING_ORDERS[:2]]
-    settled = agree(*replies).keys()
-    # A third reply can only settle a voice that a repeat of either reply would.
-    if any(agree(*replies, reply).keys() - settled for reply in replies):
+    named = [{voice for voice, row in reply.items() if row["usable"]} for reply in replies]
+    if named[0] != named[1]:
         try:
             replies.append(ask(NAMING_ORDERS[2]))
-        except NamingError:
-            logger.warning("The third naming reply was unusable, so two decide the names")
+        except Exception:
+            # The names that two replies agree on do not depend on this one.
+            logger.warning("The third naming question failed, so two replies decide", exc_info=True)
     return agree(*replies), replies

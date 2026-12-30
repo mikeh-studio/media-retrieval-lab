@@ -311,16 +311,18 @@ The process stops at its time limit, or when the app stops. Naming adds two or
 three model calls per episode, or up to nine when replies are unusable. They send the
 transcript to the chosen summary provider.
 
-A voice gets a name only when two replies name the same person (AJ and Ajay Mitchell
-count as one) and no other reply contradicts them. Both must call the evidence strong and
-quote a line that is really in the transcript and fits that voice. A third reply is asked
-for only when one of the first two could not name a voice that the other did. A person who
-is introduced or called by name must be the next other voice to talk, within three
-minutes, so guests introduced one after another can stay unnamed. Other voices stay
-unnamed, and only named voices are credited as speakers. With several guests, the model is
-told not to guess who an unnamed voice is. The result is saved with the episode. The check
-cannot tell whether a quote truly points to that person, so names can still be wrong. So
-can the voices, most often when people talk over each other.
+A voice gets a name only when two replies name the same person (AJ Mitchell and Ajay
+Mitchell count as one) and no other reply contradicts them. Both must call the evidence
+strong and quote a line that is really in the transcript and fits that voice. A third
+reply is asked for only when one of the first two could not name a voice that the other
+did. It can add a name, or remove one by contradicting it. If that question fails, the
+first two decide. A person who is introduced or called by name must be the next other
+voice to talk, within three minutes, so guests introduced one after another can stay
+unnamed. Other voices stay unnamed, and only named voices are credited as speakers. With
+several guests, the model is told not to guess who an unnamed voice is. The result is
+saved with the episode. The check cannot tell whether a quote truly points to that
+person, so names can still be wrong. So can the voices, most often when people talk over
+each other.
 
 Labelled and unlabelled key areas are saved apart, so switching labels on or off
 generates key areas again unless that version was saved before. With labels on, a new
