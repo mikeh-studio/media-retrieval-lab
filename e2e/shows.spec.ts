@@ -217,7 +217,8 @@ test("tells YouTube only the app's address, so that clips play", async ({ page }
     } },
   }));
   const embed = page.waitForRequest("https://www.youtube.com/embed/**");
-  await page.goto(`/index.html#/shows/${showId}`);
+  const response = await page.goto(`/index.html#/shows/${showId}`);
+  expect(response.headers()["referrer-policy"]).toBe("no-referrer");
   await page.getByRole("button", { name: /9:00/ }).click();
   expect((await (await embed).allHeaders()).referer).toBe(`${new URL(page.url()).origin}/`);
 });
