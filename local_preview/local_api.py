@@ -717,6 +717,7 @@ class LocalRAGService(
                     topics=self.topics,
                     options=self._model_options,
                     llm=self._llm_text_response,
+                    clock=now_iso,
                 )
             return self._shows
 
@@ -1482,6 +1483,10 @@ class Handler(BrowserBoundary, BaseHTTPRequestHandler):
 
             if path.startswith("/v1/shows/") and (match := re.fullmatch(r"/v1/shows/([^/]+)/match", path)):
                 self._digest_json("show", SERVICE.shows().match, unquote(match[1]), body)
+                return
+
+            if path.startswith("/v1/shows/") and (match := re.fullmatch(r"/v1/shows/([^/]+)/votes", path)):
+                self._digest_json("show", SERVICE.shows().vote, unquote(match[1]), body)
                 return
 
             if path == "/v1/release-summaries":

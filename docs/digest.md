@@ -53,13 +53,24 @@ are checked later. Episodes that fail keep their earlier results, and choosing
 **Find clips for my topics** again continues with episodes not checked yet. A model can judge the same clip differently from one run
 to the next, so **Check all clips again** replaces the saved results.
 
+Vote on a clip to overrule the model. 👎 hides it under that topic, or everywhere if it
+was outside your topics, and **Hidden by your votes** brings it back. 👍 keeps it at the
+top of its topic, even if a later check would drop it. The newest four clips of each kind
+that you voted on under a topic are sent as examples the next time clips are picked for
+that topic, in any show. Votes in What's new count as votes outside topics. Votes belong
+to one summary, so they no longer hide or keep a clip after its episode is summarized
+again, but still serve as examples.
+
 - `GET /v1/topics` returns `items` and `question_count`. `POST /v1/topics`
   accepts `name` to add a topic, or `id` with `name`, `status` (`approved` or
   `dismissed`) or both. `POST /v1/topics/suggest` replaces open suggestions.
 - `GET /v1/shows` lists shows. `GET /v1/shows/{id}` returns one page and
   `POST /v1/shows/{id}/match` checks its clips, all of them with `"recheck": true`. The two calls that use a model
   accept `provider`, `model` and `language`.
-- State is saved in `questions.json`, `topics.json` and `show_matches.json` under
+- `POST /v1/shows/{id}/votes` accepts `digest_id`, `claim_id`, `rating` (`up`, `down` or
+  `null` to clear it) and optional `topic_id`, and returns the page.
+- State is saved in `questions.json`, `topics.json`, `show_matches.json` and
+  `clip_votes.json` under
   `data/runtime/`, readable only by you. To clear the questions saved from Search,
   delete `questions.json` and dismiss the open suggestions, which quote them.
   A damaged file is kept beside the new one, with `.damaged-` in its name.

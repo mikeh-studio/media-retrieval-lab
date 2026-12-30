@@ -67,7 +67,7 @@ def world(tmp_path):
         return TopicService(tmp_path, earlier_questions=lambda: state.earlier, options=_options, llm=llm, clock=clock)
 
     def shows():
-        return ShowService(tmp_path, library=library, digests=lambda: digests, topics=topics, options=_options, llm=llm)
+        return ShowService(tmp_path, library=library, digests=lambda: digests, topics=topics, options=_options, llm=llm, clock=clock)
 
     state.library, state.digests, state.episode = library, digests, episode
     state.topics, state.shows, state.root = topics, shows, tmp_path
@@ -643,3 +643,109 @@ def test_an_old_digest_without_a_fingerprint_does_not_return(world):
     world.episode("a", ("Old", 3), fingerprint="0" * 64)
     world.library.videos["a"]["full_transcript"] = {"segments": segments}
     assert world.shows().get(_show_id(world))["other_clips"] == []
+
+
+def _vote(world, clip, rating, topic_id=None):
+    return world.shows().vote(_show_id(world), {
+        "digest_id": clip["digest_id"], "claim_id": clip["claim_id"], "topic_id": topic_id, "rating": rating,
+    })
+
+
+def test_votes_keep_or_hide_a_clip_and_can_be_undone(world):
+    world.episode("a", ("Fold the bow", 2), ("Fold twice", 2), ("Weather", 3))
+    topic = world.topics().save({"name": "Folding"})["id"]
+    world.replies = [_found([1], [1], []), _checked(3, 2)]
+    page = world.shows().match(_show_id(world), {})
+    bow, twice = page["topics"][0]["clips"]
+
+    page = _vote(world, twice, "up", topic)
+    assert [(clip["text"], clip["rating"]) for clip in page["topics"][0]["clips"]] == [("Fold twice", "up"), ("Fold the bow", None)]
+    page = _vote(world, bow, "down", topic)
+    assert [clip["text"] for clip in page["topics"][0]["clips"]] == ["Fold twice"]
+    assert [(clip["text"], clip["topic_id"]) for clip in page["hidden_clips"]] == [("Fold the bow", topic)]
+
+    # A liked clip stays even if the model changes its mind.
+    world.replies = [_found([1], [], [])] + [_checked(3)]
+    page = world.shows().match(_show_id(world), {"recheck": True})
+    assert [clip["text"] for clip in page["topics"][0]["clips"]] == ["Fold twice"]
+    page = _vote(world, bow, None, topic)
+    assert [clip["text"] for clip in page["topics"][0]["clips"]] == ["Fold twice", "Fold the bow"]
+    assert page["hidden_clips"] == []
+
+    page = _vote(world, page["other_clips"][0], "down")
+    assert page["other_clips"] == [] and page["hidden_clips"][0]["topic_id"] is None
+
+
+def test_a_disliked_clip_moves_to_another_topic_that_fits(world):
+    world.episode("a", ("Glue the fold", 3))
+    first = world.topics().save({"name": "Folding"})["id"]
+    world.topics().save({"name": "Glue"})
+    world.replies = [_found([1, 2]), _checked(3, 2)]
+    clip = world.shows().match(_show_id(world), {})["topics"][0]["clips"][0]
+    page = _vote(world, clip, "down", first)
+    assert [len(topic["clips"]) for topic in page["topics"]] == [0, 1]
+    assert page["hidden_clips"] == []
+
+
+def test_votes_from_whats_new_count_until_the_clip_is_rated_here(world):
+    world.episode("a", ("Fold the bow", 1), ("Weather", 3))
+    show_id = _show_id(world)
+    weather = world.shows().get(show_id)["other_clips"][0]
+    world.digests.save_feedback(weather["digest_id"], {"item_id": "claim_1", "rating": "up"})
+    world.digests.save_feedback(weather["digest_id"], {"item_id": "claim_1", "rating": "down"})
+    world.digests.save_feedback(weather["digest_id"], {"item_id": "claim_0", "rating": "up"})
+    with world.digests.feedback_path.open("a") as file:
+        file.write("not json\n")
+    page = world.shows().get(show_id)
+    assert [clip["text"] for clip in page["other_clips"]] == ["Fold the bow"]
+    assert [clip["text"] for clip in page["hidden_clips"]] == ["Weather"]
+    assert [clip["text"] for clip in _vote(world, weather, None)["other_clips"]] == ["Fold the bow", "Weather"]
+
+
+def test_votes_become_examples_for_other_episodes(world):
+    world.episode("a", ("Fold the bow", 2), ("Weather", 2))
+    topic = world.topics().save({"name": "Folding"})["id"]
+    world.replies = [_found([1], [1]), _checked(3, 3)]
+    show_id = _show_id(world)
+    bow, weather = world.shows().match(show_id, {})["topics"][0]["clips"]
+    assert "belongs" not in world.requests[-1]["topics"][0]
+    _vote(world, bow, "up", topic)
+    _vote(world, weather, "down", topic)
+    world.episode("b", ("Fold twice", 2))
+    world.replies = [*ONE_CLIP]
+    world.shows().match(show_id, {})
+    assert "belongs" not in world.requests[-2]["topics"][0]
+    assert world.requests[-1]["topics"] == [
+        {"id": 1, "name": "Folding", "belongs": ["Fold the bow"], "does_not_belong": ["Weather"]},
+    ]
+
+    # An episode's own clips are judged without its votes, and deleted sources are not sent.
+    world.replies = [_found([1], [1]), _checked(3, 3), *ONE_CLIP]
+    world.shows().match(show_id, {"recheck": True})
+    assert "belongs" not in world.requests[-3]["topics"][0]
+    del world.library.videos["a"]
+    world.replies = [*ONE_CLIP]
+    world.shows().match(show_id, {"recheck": True})
+    assert "belongs" not in world.requests[-1]["topics"][0]
+
+
+def test_invalid_votes_are_refused_and_damaged_ones_skipped(world):
+    world.episode("a", ("Weather", 3))
+    topic = world.topics().save({"name": "Folding"})["id"]
+    show_id = _show_id(world)
+    clip = world.shows().get(show_id)["other_clips"][0]
+    good = {"digest_id": clip["digest_id"], "claim_id": clip["claim_id"], "rating": "up"}
+    for change in ({"rating": "best"}, {"claim_id": "x"}, {"digest_id": None}, {"topic_id": "x"}, {"topic_id": ["x"]}):
+        with pytest.raises(ValueError):
+            world.shows().vote(show_id, {**good, **change})
+    with pytest.raises(ShowNotFound):
+        world.shows().vote("missing", good)
+    path = world.root / "clip_votes.json"
+    assert not path.exists()
+    path.write_text(json.dumps({"votes": {
+        f"{clip['digest_id']}:{clip['claim_id']}": {topic: {"rating": "down"}, "": None}, "x": [],
+    }}))
+    assert len(world.shows().get(show_id)["other_clips"]) == 1
+    path.write_text("[")
+    assert world.shows().vote(show_id, good)["other_clips"][0]["rating"] == "up"
+    assert len(list(world.root.glob("clip_votes.json.damaged-*"))) == 1

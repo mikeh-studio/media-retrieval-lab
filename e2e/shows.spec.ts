@@ -11,7 +11,7 @@ function clip(n: number, reason: string | null) {
   return {
     digest_id: digestId, claim_id: `claim_${n}`, source_id: sourceId, title: "Paper Boat Workshop",
     published_at: date, text: `Point ${n}: two even folds keep the hull level. <img src=x>`, start: 60 * n, end: 60 * n + 8,
-    evidence_lines: [n], importance: 3, relevance: reason ? 3 : null, reason,
+    evidence_lines: [n], importance: 3, relevance: reason ? 3 : null, reason, rating: null as string | null,
   };
 }
 
@@ -77,6 +77,7 @@ async function mockShows(page) {
         clips: state.matched && index === 0 ? [1, 2, 3, 4, 5, 6, 7].map((n) => clip(n, "It compares folds that stay afloat.")) : [],
       })),
       other_clips: [clip(9, null)],
+      hidden_clips: [] as object[],
       unchecked_count: topics.length && !state.matched ? 1 : 0,
       episodes: [
         { source_id: "pod_sails", title: "Paper Sails", published_at: date, language: "en", summarized: false },
@@ -161,6 +162,48 @@ test("plays a clip and summarizes a waiting episode", async ({ page }) => {
   await expect(page.getByRole("button", { name: "Remove Paper sails" })).toBeVisible();
 });
 
+test("votes keep a clip, hide it and bring it back", async ({ page }) => {
+  await mockShows(page);
+  const base = { show_id: showId, name: "Paper Radio", topics: [], unchecked_count: 0, episodes: [] };
+  const bodies: { claim_id: string; rating: string | null }[] = [];
+  let fail = false;
+  let ratings: Record<string, string | null> = {};
+  const show = () => {
+    const clips = [1, 2].map((n) => ({ ...clip(n, null), rating: ratings[`claim_${n}`] ?? null }));
+    return {
+      ...base, other_clips: clips.filter((row) => row.rating !== "down"),
+      hidden_clips: clips.filter((row) => row.rating === "down").map((row) => ({ ...row, topic_id: null })),
+    };
+  };
+  await page.route(`**/v1/shows/${showId}`, (route) => route.fulfill({ json: { ok: true, show: show() } }));
+  await page.route(`**/v1/shows/${showId}/votes`, (route) => {
+    if (fail) return route.fulfill({ status: 400, json: { ok: false, error: { code: "INVALID_INPUT", message: "This clip is no longer on the page." } } });
+    const body = route.request().postDataJSON();
+    bodies.push(body);
+    ratings = { ...ratings, [body.claim_id]: body.rating };
+    return route.fulfill({ json: { ok: true, show: show() } });
+  });
+  await page.goto(`/index.html#/shows/${showId}`);
+  const keep = page.getByRole("button", { name: /^Keep at the top: Point 1/ });
+  await keep.click();
+  await expect(keep).toHaveAttribute("aria-pressed", "true");
+  await expect(keep).toBeFocused();
+  await page.getByRole("button", { name: /^Hide: Point 2/ }).click();
+  await expect(page.getByRole("button", { name: /^Hide: Point 2/ })).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Paper Radio" })).toBeFocused();
+  await page.getByText("Hidden by your votes (1)").click();
+  await page.getByRole("button", { name: /^Show again: Point 2/ }).click();
+  await expect(page.getByRole("button", { name: /^Hide: Point 2/ })).toBeVisible();
+  await keep.click();
+  await expect(keep).toHaveAttribute("aria-pressed", "false");
+  expect(bodies.map(({ claim_id, rating }) => [claim_id, rating])).toEqual([
+    ["claim_1", "up"], ["claim_2", "down"], ["claim_2", null], ["claim_1", null],
+  ]);
+  fail = true;
+  await keep.click();
+  await expect(page.getByRole("alert")).toContainText("no longer on the page");
+});
+
 test("keeps finding clips while another page is open", async ({ page }) => {
   const state = await mockShows(page);
   state.topics.push({ id: "t0", name: "Folding boats", status: "approved", questions: [], created_at: date, updated_at: date });
@@ -212,7 +255,7 @@ test("tells YouTube only the app's address, so that clips play", async ({ page }
   });
   await page.route(`**/v1/shows/${showId}`, (route) => route.fulfill({
     json: { ok: true, show: {
-      show_id: showId, name: "Paper Radio", topics: [], unchecked_count: 0, episodes: [],
+      show_id: showId, name: "Paper Radio", topics: [], unchecked_count: 0, episodes: [], hidden_clips: [],
       other_clips: [{ ...clip(9, null), source_id: "abcdef12345" }],
     } },
   }));

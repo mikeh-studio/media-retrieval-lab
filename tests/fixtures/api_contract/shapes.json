@@ -2881,6 +2881,9 @@
               }
             ]
           },
+          "hidden_clips": {
+            "[]": []
+          },
           "name": "string",
           "other_clips": {
             "[]": []
@@ -2902,6 +2905,7 @@
                       },
                       "importance": "number",
                       "published_at": "string",
+                      "rating": "null",
                       "reason": "string",
                       "relevance": "number",
                       "source_id": "string",
@@ -10473,6 +10477,9 @@
               }
             ]
           },
+          "hidden_clips": {
+            "[]": []
+          },
           "name": "string",
           "other_clips": {
             "[]": []
@@ -10494,6 +10501,7 @@
                       },
                       "importance": "number",
                       "published_at": "string",
+                      "rating": "null",
                       "reason": "string",
                       "relevance": "number",
                       "source_id": "string",
@@ -10562,6 +10570,9 @@
               }
             ]
           },
+          "hidden_clips": {
+            "[]": []
+          },
           "name": "string",
           "other_clips": {
             "[]": []
@@ -10583,6 +10594,7 @@
                       },
                       "importance": "number",
                       "published_at": "string",
+                      "rating": "null",
                       "reason": "string",
                       "relevance": "number",
                       "source_id": "string",
@@ -10591,6 +10603,153 @@
                       "title": "string"
                     }
                   ]
+                },
+                "id": "string",
+                "name": "string"
+              }
+            ]
+          },
+          "unchecked_count": "number"
+        }
+      },
+      "status": 200
+    }
+  },
+  "POST /v1/shows/<id>/votes": {
+    "bad_host": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "bad_origin": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "cross_site": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "invalid_body": {
+      "keys": {
+        "error": {
+          "code": "string",
+          "message": "string"
+        },
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "missing_body": {
+      "keys": {
+        "error": {
+          "code": "string",
+          "message": "string"
+        },
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "no_cookie": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_csrf": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "no_origin": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 403
+    },
+    "text_plain": {
+      "keys": {
+        "error": "string"
+      },
+      "status": 415
+    },
+    "unknown_id": {
+      "keys": {
+        "error": {
+          "code": "string",
+          "message": "string"
+        },
+        "ok": "boolean"
+      },
+      "status": 404
+    },
+    "unknown_item": {
+      "keys": {
+        "error": {
+          "code": "string",
+          "message": "string"
+        },
+        "ok": "boolean"
+      },
+      "status": 400
+    },
+    "valid": {
+      "keys": {
+        "ok": "boolean",
+        "show": {
+          "episodes": {
+            "[]": [
+              {
+                "language": "string",
+                "published_at": "string",
+                "source_id": "string",
+                "summarized": "boolean",
+                "title": "string"
+              }
+            ]
+          },
+          "hidden_clips": {
+            "[]": [
+              {
+                "claim_id": "string",
+                "digest_id": "string",
+                "end": "number",
+                "evidence_lines": {
+                  "[]": [
+                    "number"
+                  ]
+                },
+                "importance": "number",
+                "published_at": "string",
+                "rating": "string",
+                "reason": [
+                  "null",
+                  "string"
+                ],
+                "relevance": "null",
+                "source_id": "string",
+                "start": "number",
+                "text": "string",
+                "title": "string",
+                "topic_id": "null"
+              }
+            ]
+          },
+          "name": "string",
+          "other_clips": {
+            "[]": []
+          },
+          "show_id": "string",
+          "topics": {
+            "[]": [
+              {
+                "clips": {
+                  "[]": []
                 },
                 "id": "string",
                 "name": "string"

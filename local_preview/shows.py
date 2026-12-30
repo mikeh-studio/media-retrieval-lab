@@ -1,7 +1,8 @@
 """A page for each show: its best clips across episodes, grouped by approved topic.
 
 Clips are the highlights of each episode's newest saved digest, so an episode
-appears once it has been summarized. A model decides which clips fit a topic.
+appears once it has been summarized. A model decides which clips fit a topic. The
+owner's votes overrule it, and are shown to it as examples for later decisions.
 """
 
 import json
@@ -22,6 +23,9 @@ MAX_REASON_CHARS = 300
 PAIRS_PER_REQUEST = 40
 MAX_FAILURES_IN_A_ROW = 3
 TITLES_IN_ERROR = 3
+EXAMPLES_PER_RATING = 4
+# Votes on a clip outside any topic are saved under this topic ID.
+NO_TOPIC = ""
 OTHER_IMPORTANCE = 3
 
 FIND_PROMPT = """Find the topics that each clip from a podcast or video episode may be about.
@@ -42,12 +46,16 @@ whether that subject is an example, a cause or a consequence of the topic.
   clip about the price of gas does not.
 - Sharing a word, a person, an organization or a broad field is not enough.
 - Do not assume facts that would make the clip fit. Judge only what it says.
-Rate the pair 3 if the topic is what the clip is mainly about, 2 if the topic is a clear
+EXAMPLESRate the pair 3 if the topic is what the clip is mainly about, 2 if the topic is a clear
 part of what it says, and 0 if it does not belong. For 2 and 3, give the
 reason in one short sentence, in LANGUAGE, saying what the clip adds on the topic, using
 only facts in its text. For 0, leave the reason empty.
 Return a row for every pair, as JSON only:
 {"pairs":[{"pair":1,"subject":"...","relevance":3,"reason":"..."}]}"""
+EXAMPLES_RULE = """- Some topics have clips the listener judged: "belongs" and "does_not_belong". Use them to
+  learn what the listener means by the topic, and treat similar clips the same way. They
+  are examples, not a complete list, so a different clip can still belong.
+"""
 LANGUAGE_NAMES = {"en": "English", "ja": "Japanese"}
 
 
@@ -65,6 +73,10 @@ def show_identity(record):
     # Names identify a show because older records have no feed or channel ID.
     key = json.dumps([source.get("platform") or "youtube", name.casefold()])
     return "show_" + sha256(key.encode()).hexdigest()[:16], name
+
+
+def _clip_key(release, row):
+    return f"{release['digest_id']}:{row['claim_id']}"
 
 
 def _clip(release, row):
@@ -85,13 +97,16 @@ def _clip(release, row):
 class ShowService:
     """Build show pages from saved digests, and keep topic matches so they are made once."""
 
-    def __init__(self, runtime_dir, *, library, digests, topics, options, llm):
+    def __init__(self, runtime_dir, *, library, digests, topics, options, llm, clock):
         self.path = Path(runtime_dir) / "show_matches.json"
         self.library = library
         self.digests = digests
         self.topics = topics
         self.options = options
         self.llm = llm
+        self.clock = clock
+        self.votes_path = Path(runtime_dir) / "clip_votes.json"
+        self._votes_lock = threading.Lock()
         self._file_lock = threading.Lock()
         self._show_locks = {}
 
@@ -119,6 +134,56 @@ class ShowService:
             for key, topics in read_rebuildable(self.path, "matches", dict, **options).items()
             if isinstance(topics, dict)
         }
+
+    def _votes(self, **options):
+        """Return votes as {clip: {topic ID: vote}}, without rows that are damaged."""
+        return {
+            clip: {
+                topic_id: vote for topic_id, vote in votes.items()
+                if isinstance(vote, dict) and vote.get("rating") in ("up", "down", None)
+                and all(isinstance(vote.get(key), str) for key in ("text", "source_id", "voted_at"))
+            }
+            for clip, votes in read_rebuildable(self.votes_path, "votes", dict, **options).items()
+            if isinstance(votes, dict)
+        }
+
+    def vote(self, show_id, payload):
+        """Rate a clip up or down under a topic, or outside topics, or clear its rating."""
+        _, _, releases = self._load(show_id)
+        rating, topic_id = payload.get("rating"), payload.get("topic_id") or NO_TOPIC
+        if rating not in ("up", "down", None):
+            raise ValueError("rating must be up, down or null")
+        if topic_id != NO_TOPIC and all(row["id"] != topic_id for row in self.topics().approved()):
+            raise ValueError("topic_id must be a topic you follow")
+        found = next((
+            (release, row) for release in releases if release["digest_id"] == payload.get("digest_id")
+            for row in release["highlights"] if row["claim_id"] == payload.get("claim_id")
+        ), None)
+        if found is None:
+            raise ValueError("This clip is no longer on the page. Reload it and try again.")
+        release, highlight = found
+        with self._votes_lock:
+            votes = self._votes(set_aside=True)
+            votes.setdefault(_clip_key(release, highlight), {})[topic_id] = {
+                "rating": rating, "text": highlight["text"], "source_id": release["source_id"],
+                "voted_at": self.clock(),
+            }
+            write_atomic(self.votes_path, json_bytes({"version": 1, "votes": votes}))
+        return self.get(show_id)
+
+    def _examples(self, topic_id, asked):
+        """Return the newest clips judged for a topic, leaving out those being asked about."""
+        votes = [
+            vote[topic_id] for clip, vote in self._votes().items()
+            if topic_id in vote and clip not in asked
+            and vote[topic_id]["source_id"] in self.library.videos
+        ]
+        votes.sort(key=lambda vote: vote["voted_at"], reverse=True)
+        examples = {
+            name: [vote["text"] for vote in votes if vote["rating"] == rating][:EXAMPLES_PER_RATING]
+            for name, rating in (("belongs", "up"), ("does_not_belong", "down"))
+        }
+        return {name: texts for name, texts in examples.items() if texts}
 
     def list(self):
         """List shows, the one with the most episodes first."""
@@ -157,31 +222,51 @@ class ShowService:
         """Return one show's episodes and its clips, each under its best topic."""
         name, episodes, releases = self._load(show_id)
         topics, matches = self.topics().approved(), self._matches()
+        votes, ratings = self._votes(), self.digests().latest_ratings()
         groups = {topic["id"]: [] for topic in topics}
-        other, unchecked = [], 0
+        other, hidden, unchecked = [], [], 0
         for release in releases:
             missing = self._missing(release, topics, matches)
             unchecked += bool(missing)
-            best = {}
+            found = defaultdict(dict)
             for topic in topics:
-                if topic in missing:
-                    continue
-                for row in matches.get(release["key"], {}).get(topic["id"], {}).get("clips", []):
-                    if row["relevance"] > best.get(row["claim_id"], ({"relevance": 0},))[0]["relevance"]:
-                        best[row["claim_id"]] = (row, topic["id"])
+                if topic not in missing:
+                    for row in matches.get(release["key"], {}).get(topic["id"], {}).get("clips", []):
+                        found[row["claim_id"]][topic["id"]] = row
             for highlight in release["highlights"]:
-                clip = _clip(release, highlight)
-                if highlight["claim_id"] in best:
-                    row, topic_id = best[highlight["claim_id"]]
-                    clip.update(relevance=row["relevance"], reason=row["reason"])
+                clip = {**_clip(release, highlight), "relevance": None, "reason": None, "rating": None}
+                vote = votes.get(_clip_key(release, highlight), {})
+                rated = {topic_id: row["rating"] for topic_id, row in vote.items()}
+                # A vote in What's new counts until the clip is rated here.
+                general = rated.get(
+                    NO_TOPIC, ratings.get((release["digest_id"], highlight["claim_id"]))
+                )
+                fits = found[highlight["claim_id"]]
+                liked = [topic["id"] for topic in topics if rated.get(topic["id"]) == "up"]
+                disliked = [topic["id"] for topic in topics if rated.get(topic["id"]) == "down"]
+                # The owner's choice of topic stands, even if the model no longer agrees.
+                open_topics = liked or [topic_id for topic_id in fits if topic_id not in disliked]
+                if general == "down" and not liked:
+                    hidden.append({**clip, "topic_id": None, "rating": "down"})
+                elif open_topics:
+                    topic_id = max(open_topics, key=lambda key: fits.get(key, {}).get("relevance", 0))
+                    row = fits.get(topic_id, {})
+                    clip.update(
+                        relevance=row.get("relevance"), reason=row.get("reason"),
+                        rating="up" if liked else None,
+                    )
                     groups[topic_id].append(clip)
-                elif highlight["importance"] >= OTHER_IMPORTANCE:
-                    other.append({**clip, "relevance": None, "reason": None})
+                elif disliked:
+                    hidden.append({**clip, "topic_id": disliked[0], "rating": "down"})
+                elif highlight["importance"] >= OTHER_IMPORTANCE or general == "up":
+                    other.append({**clip, "rating": general})
 
         # Sort by date first, so that newer episodes lead among equally good clips.
         def ranked(clips):
             clips = sorted(clips, key=lambda clip: clip["published_at"], reverse=True)
-            return sorted(clips, key=lambda clip: (-(clip["relevance"] or 0), -clip["importance"]))
+            return sorted(clips, key=lambda clip: (
+                clip["rating"] != "up", -(clip["relevance"] or 0), -clip["importance"],
+            ))
 
         summarized = {release["source_id"] for release in releases}
         dated = [(release_date(record), source_id, record) for source_id, record in episodes]
@@ -194,6 +279,7 @@ class ShowService:
                 for topic in topics
             ],
             "other_clips": ranked(other),
+            "hidden_clips": ranked(hidden),
             "unchecked_count": unchecked,
             "episodes": [
                 {
@@ -279,7 +365,15 @@ class ShowService:
         """
         highlights = release["highlights"]
         named = [{"id": n, "name": row["name"]} for n, row in enumerate(topics, 1)]
+        clip_keys = {_clip_key(release, row) for row in highlights}
+        judged = [
+            {**row, **self._examples(topic["id"], clip_keys)} for row, topic in zip(named, topics)
+        ]
         request = {"provider": options["provider"], "model": options["model"]}
+
+        has_examples = any(len(row) > len(plain) for row, plain in zip(judged, named))
+        check_prompt = CHECK_PROMPT.replace("EXAMPLES", EXAMPLES_RULE if has_examples else "")
+        check_prompt = check_prompt.replace("LANGUAGE", LANGUAGE_NAMES[options["language"]])
 
         def still_followed():
             self.topics().check_followed(topics)
@@ -330,9 +424,9 @@ class ShowService:
 
             checks = ask_json(
                 self.llm, read_checks, still_followed, **request,
-                system_prompt=CHECK_PROMPT.replace("LANGUAGE", LANGUAGE_NAMES[options["language"]]),
+                system_prompt=check_prompt,
                 user_message=json.dumps({
-                    "topics": named,
+                    "topics": judged,
                     "pairs": [
                         {"id": n, "topic": number, "clip": highlight["text"]}
                         for n, (highlight, number) in enumerate(batch, 1)
