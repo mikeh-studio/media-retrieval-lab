@@ -274,6 +274,14 @@ def test_two_voices_cannot_share_a_name():
     assert agree(reply, reply) == {3: "Bea"}
 
 
+def test_a_short_first_name_is_the_same_person_but_a_similar_one_is_not():
+    first = _names(v1=("AJ Moss", True), v2=("Jalen Reed", True), v3=("J. Finch", True), v4=("Bea Cole", True))
+    second = _names(v1=("Ajay Moss", True), v2=("Jaylin Reed", True), v3=("Jo Finch", True), v4=("Bea Stone", True))
+    assert agree(first, second) == {1: "Ajay Moss"}
+    two_voices = _names(v1=("AJ Moss", True), v2=("Ajay Moss", True))
+    assert agree(two_voices, two_voices) == {}
+
+
 def test_voice_numbers_never_reach_the_finished_text():
     assert hide_voice_numbers("Voice 2 disagrees. Later Voice 10 agrees.", "en") == (
         "A speaker disagrees. Later a speaker agrees."

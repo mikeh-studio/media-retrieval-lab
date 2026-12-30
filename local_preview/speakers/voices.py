@@ -11,7 +11,7 @@ from pipelines.export_library import parse_json
 
 from .align import MAX_GAP_SECONDS, label_segments
 
-NAMING_VERSION = 4
+NAMING_VERSION = 5
 VOICE_LABEL = re.compile(r"\bVoice \d{1,3}(?![0-9A-Za-z])", re.IGNORECASE)
 _JAPANESE = re.compile(r"[\u3041-\u30fa\u3400-\u9fff]")
 _HONORIFIC = re.compile(r"(?<=.)(?:さん|ちゃん|くん|さま|様|氏)$")
@@ -308,20 +308,32 @@ def check_reply(reply, lines, rows, title, show):
     return checked
 
 
+def _same_person(a, b):
+    """Return whether two names can be one person's, such as AJ and Ajay Mitchell.
+
+    Names that are only spelled alike, such as Jalen and Jaylin Williams, are not
+    joined, since two people can have them.
+    """
+    if _name_words(a) <= _name_words(b) or _name_words(b) <= _name_words(a):
+        return True
+    a, b = norm(a).split(), norm(b).split()
+    short, long = sorted((a[0], b[0]), key=len)
+    return min(len(a), len(b)) > 1 and a[1:] == b[1:] and len(short) > 1 and long.startswith(short)
+
+
 def agree(first, second):
     """Return the names that two checked replies both give, one person per voice."""
     names = {}
     for voice in first.keys() & second.keys():
         if first[voice]["usable"] and second[voice]["usable"]:
             a, b = first[voice]["name"], second[voice]["name"]
-            if _name_words(a) <= _name_words(b) or _name_words(b) <= _name_words(a):
+            if _same_person(a, b):
                 names[voice] = max(a, b, key=len)
     return {
         voice: name
         for voice, name in sorted(names.items())
         if not any(
-            other != voice
-            and (_name_words(name) <= _name_words(taken) or _name_words(taken) <= _name_words(name))
+            other != voice and _same_person(name, taken)
             for other, taken in names.items()
         )
     }
