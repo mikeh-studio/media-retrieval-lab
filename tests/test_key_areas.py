@@ -15,6 +15,7 @@ from local_preview import key_areas
 from local_preview.ask_telemetry import AskTelemetry, begin_provider_call
 from local_preview.key_areas import KeyAreasGenerationError, build_key_areas
 from local_preview.section_rule import NO_SECTION_TARGET, SECTION_RULE
+from local_preview.speakers.voices import LineLabel
 from local_preview.transcript_lines import fingerprint_lines, numbered_lines
 from tests.test_eval_generator_api import _request, local_api
 from tests.test_local_api_summary_and_retrieval import _make_service
@@ -775,3 +776,31 @@ def test_later_windows_and_the_merge_see_the_introduction(one_worker):
     for message in later:
         assert message.index("Welcome Mira Bell") < message.index("BEGIN ")
         assert '"show": "Drum Hour"' in message
+
+
+def test_line_labels_reach_the_prompts_only_when_given(one_worker):
+    segments = _long_segments(3)
+    segments[0]["text"] = "Welcome Mira Bell. " + segments[0]["text"]
+    labels = [
+        LineLabel(f"Mira Bell: {segment['text'].strip()}", ("Mira Bell",)) for segment in segments
+    ]
+    replies = [*[_draft(_section(1, 6, _point([1])))] * 3, _draft(_section(1, 6))]
+    plain, labelled = FakeLLM(*replies), FakeLLM(*replies)
+    without = _build(segments, plain)
+    result = _build(segments, labelled, line_labels=labels)
+
+    assert all("Voice N" not in call["system_prompt"] for call in plain.calls)
+    assert all("Mira Bell: " not in call["user_message"] for call in plain.calls)
+    assert all("Voice N" in call["system_prompt"] for call in labelled.calls)
+    first, *later = [call["user_message"] for call in labelled.calls]
+    assert re.search(r"BEGIN TRANSCRIPT\n\[0*1\] \S+ Mira Bell: Welcome", first)
+    for message in later:
+        assert "Mira Bell: Welcome" in message.split("BEGIN ")[0]
+    assert all(re.search(r"\n\[\d+\] \S+ Mira Bell: La", message) for message in later[:-1])
+    # Labels count toward the window limit, also when one line spans windows.
+    assert all(
+        len(message.split("BEGIN TRANSCRIPT\n")[1].split("\nEND")[0]) <= key_areas.WINDOW_MAX_CHARS
+        for message in [first, *later[:-1]]
+    )
+    # Sections, times and citations come from the plain transcript either way.
+    assert result["sections"] == without["sections"]

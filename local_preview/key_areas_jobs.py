@@ -72,7 +72,8 @@ def start_job(store: JobStore[KeyAreasJob], request: dict) -> dict:
     options = {name: request[name] for name in ("language", "provider", "model")}
     source_id = request["source_meta"]["source_id"]
     cache_key = key_areas_cache_key(
-        request["segments"], source_meta=request["source_meta"], **options
+        request["segments"], source_meta=request["source_meta"],
+        speakers=request.get("speakers"), **options
     )
     result = load_key_areas(request["cache_dir"], source_id, cache_key)
     created_at = now_iso()
@@ -88,7 +89,7 @@ def start_job(store: JobStore[KeyAreasJob], request: dict) -> dict:
     if result is not None:
         return _payload(store.put(job), result)
 
-    same = {"source_id": source_id, **options}
+    same = {"source_id": source_id, "cache_key": cache_key, **options}
     with _START_LOCK:
         for active in store.list():
             if active.status in _ACTIVE and all(
