@@ -20,6 +20,7 @@ import {
 import { LibraryPage } from "./library.jsx";
 import { SearchWorkbench } from "./workbench.jsx";
 import { SettingsPage } from "./settings.jsx";
+import { ShowsPage } from "./shows.jsx";
 import { WhatsNewPage } from "./whats-new.jsx";
 import { CollectionPage, KeyAreasPage } from "./summaries.jsx";
 import { ModelSelectLabel, PlayerPanel, useLlmProviderOptions } from "./studio-controls.jsx";
@@ -38,6 +39,7 @@ const ROUTES = {
   COLLECTION: "/collection",
   QA: "/qa",
   WHATS_NEW: "/whats-new",
+  SHOWS: "/shows",
   SETTINGS: "/settings",
 };
 const STUDY_FOCUS_PRESETS = [
@@ -199,6 +201,10 @@ function readHashRoute() {
     || raw === ROUTES.WHATS_NEW
   ) {
     return raw;
+  }
+  // A show's own page keeps its ID after the route.
+  if (raw === ROUTES.SHOWS || raw.startsWith(`${ROUTES.SHOWS}/`)) {
+    return ROUTES.SHOWS;
   }
   return ROUTES.INGEST;
 }
@@ -1884,6 +1890,7 @@ function App() {
       && route !== ROUTES.SETTINGS
       && route !== ROUTES.QA
       && route !== ROUTES.WHATS_NEW
+      && route !== ROUTES.SHOWS
       && route !== ROUTES.COLLECTION
     ) {
       navigate(ROUTES.INGEST);
@@ -2023,6 +2030,7 @@ function App() {
           {route === ROUTES.LOCAL_VIDEO ? <LocalVideoAnalysisPage locale={locale} /> : null}
           {route === ROUTES.QA ? <SearchWorkbench /> : null}
           {route === ROUTES.WHATS_NEW ? <WhatsNewPage /> : null}
+          {route === ROUTES.SHOWS ? <ShowsPage /> : null}
           {route === ROUTES.SETTINGS ? <SettingsPage /> : null}
           {STUDY_MODES.some((mode) => mode.route === route) && unlocked ? <StudyWorkspace route={route} /> : null}
           {route === ROUTES.COLLECTION ? <CollectionPage /> : null}

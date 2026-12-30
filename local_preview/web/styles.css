@@ -4049,3 +4049,43 @@ a.btn {
 .whats-new-player audio {
   max-width: 100%;
 }
+
+.shows-topics {
+  list-style: none;
+  margin: 0.75rem 0;
+  padding: 0;
+}
+
+.shows-topic,
+.shows-inline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+}
+
+.shows-topic {
+  justify-content: space-between;
+  border-top: 1px solid var(--line-soft);
+  padding: 0.75rem 0;
+  overflow-wrap: anywhere;
+}
+
+.shows-topic > div {
+  flex: 1 1 14rem;
+  min-width: 0;
+}
+
+.shows-topic p,
+.shows-inline p {
+  margin: 0.3rem 0 0;
+}
+
+.shows-inline {
+  align-items: end;
+}
+
+.shows-inline label {
+  flex: 1 1 14rem;
+  max-width: 24rem;
+}

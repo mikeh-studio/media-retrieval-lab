@@ -9,6 +9,8 @@ from local_preview.key_areas import cached_key_areas
 from local_preview.services._shared import DEFAULT_ASK_PROVIDER, SUMMARY_LANGUAGES
 from local_preview.speakers.labels import episode_speakers
 
+EARLIER_QUESTIONS = 100
+
 
 class DigestServiceMixin:
     """Generate cited key areas and build novelty digests."""
@@ -21,6 +23,8 @@ class DigestServiceMixin:
         "digests",
         "engine",
         "key_areas_job_store",
+        "list_ask_history",
+        "list_search_feedback",
         "paths",
     )
     OPTIONAL_HOST = ()
@@ -93,6 +97,13 @@ class DigestServiceMixin:
 
     def build_digest(self, payload):
         """Validate model options and build a local novelty digest."""
+        return self.digests().build_digest(
+            window=payload.get("window"), source_ids=payload.get("source_ids"),
+            **self._model_options(payload),
+        )
+
+    def _model_options(self, payload) -> dict:
+        """Validate a request's language, provider and model, applying the defaults."""
         language = payload.get("language", "en")
         if not isinstance(language, str) or language not in SUMMARY_LANGUAGES:
             raise ValueError("language must be one of: en, ja")
@@ -101,7 +112,19 @@ class DigestServiceMixin:
         if not isinstance(provider, str) or (model is not None and not isinstance(model, str)):
             raise ValueError("provider and model must be strings")
         provider = provider.strip().lower() or DEFAULT_ASK_PROVIDER
-        return self.digests().build_digest(
-            window=payload.get("window"), source_ids=payload.get("source_ids"),
-            language=language, provider=provider, model=self._resolve_llm_model(provider, model),
+        return {
+            "language": language, "provider": provider,
+            "model": self._resolve_llm_model(provider, model),
+        }
+
+    def _earlier_questions(self) -> list[tuple[str, str]]:
+        """Return (question, time) from Ask history and search feedback."""
+        rows = [
+            (row["question"], row.get("created_at") or "")
+            for row in self.list_ask_history(limit=EARLIER_QUESTIONS)
+        ]
+        rows.extend(
+            (row["query"], row.get("updated_at") or "")
+            for row in self.list_search_feedback(limit=EARLIER_QUESTIONS)
         )
+        return rows

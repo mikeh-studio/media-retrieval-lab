@@ -39,10 +39,13 @@
   "GET /v1/logs/ingest-jobs",
   "GET /v1/release-summaries",
   "GET /v1/releases",
+  "GET /v1/shows",
+  "GET /v1/shows/<id>",
   "GET /v1/sources/<id>/media",
   "GET /v1/stt/capabilities",
   "GET /v1/subscriptions",
   "GET /v1/summaries/key-areas/jobs/<id>",
+  "GET /v1/topics",
   "GET /v1/videos",
   "GET /v1/workspace/settings",
   "POST /v1/answer",
@@ -74,6 +77,7 @@
   "POST /v1/release-summaries",
   "POST /v1/search",
   "POST /v1/search-multimodal",
+  "POST /v1/shows/<id>/match",
   "POST /v1/study/generate",
   "POST /v1/subscriptions",
   "POST /v1/subscriptions/<id>/poll",
@@ -81,5 +85,7 @@
   "POST /v1/summaries/collection",
   "POST /v1/summaries/key-areas",
   "POST /v1/summaries/key-areas/jobs",
-  "POST /v1/summaries/transcript"
+  "POST /v1/summaries/transcript",
+  "POST /v1/topics",
+  "POST /v1/topics/suggest"
 ]

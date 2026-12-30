@@ -1,9 +1,11 @@
 """Build and persist release digests and item feedback."""
 
 import json
+import logging
 import re
 import threading
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -16,8 +18,10 @@ from local_preview.novelty import (
     source_date,
     translate_claims,
 )
+from local_preview.transcript_lines import fingerprint_lines, numbered_lines
 
 
+logger = logging.getLogger(__name__)
 DIGEST_ID = re.compile(r"digest_[0-9a-f]{32}")
 NOVELTY_WEIGHTS = {"new": 1.0, "contradicts": 1.0, "extends": 0.6}
 REVIEW_RELATIONS = ("new", "contradicts")
@@ -51,6 +55,8 @@ class DigestService:
         self.clock = clock
         self.ingest_log_paths = ingest_log_paths
         self._feedback_lock = threading.Lock()
+        self._releases = {}
+        self._transcripts = {}
 
     def build_digest(self, *, window=None, source_ids=None, language, provider, model):
         """Build a release snapshot over exactly one window or source selection."""
@@ -208,6 +214,87 @@ class DigestService:
             key=lambda row: (row["created_at"], row["digest_id"]),
             reverse=True,
         )
+
+    def _clips(self, digest_id):
+        """Return the readable releases of one digest, and whether that is all of them."""
+        try:
+            digest = self.get_digest(digest_id)
+            created_at = datetime.fromisoformat(digest["created_at"]).isoformat()
+            releases = list(digest["releases"])
+        except (DigestNotFound, KeyError, TypeError, ValueError, RecursionError):
+            logger.warning("Skipping unreadable digest %s", digest_id, exc_info=True)
+            return [], False
+        rows = []
+        for release in releases:
+            try:
+                rows.append({
+                    "key": f"{digest_id}:{release['source_id']}",
+                    "digest_id": digest_id,
+                    "created_at": created_at,
+                    "source_id": release["source_id"],
+                    "source_fingerprint": release.get("source_fingerprint"),
+                    "title": str(release["title"]),
+                    "published_at": datetime.fromisoformat(release["published_at"]).isoformat(),
+                    "highlights": [
+                        {
+                            "claim_id": str(row["claim_id"]),
+                            "text": str(row["text"]),
+                            "start": float(row["start"]),
+                            "end": float(row["end"]),
+                            "evidence_lines": row.get("evidence_lines") or [],
+                            "importance": int(row.get("importance") or 1),
+                        }
+                        for row in release["highlights"]
+                    ],
+                })
+            except (AttributeError, KeyError, TypeError, ValueError):
+                logger.warning("Skipping an unreadable release in %s", digest_id, exc_info=True)
+        return rows, len(rows) == len(releases)
+
+    def _is_current(self, release):
+        """Tell whether a release was summarized from the episode's present transcript."""
+        source_id = release["source_id"]
+        record = self.library.videos.get(source_id)
+        if record is None:
+            return False
+        segments = (record.get("full_transcript") or {}).get("segments")
+        if not segments or not release["source_fingerprint"]:
+            return True
+        # Indexing an episode again replaces the list, so hash each list once.
+        known, fingerprint = self._transcripts.get(source_id, (None, None))
+        if known is not segments:
+            fingerprint = fingerprint_lines(numbered_lines(segments))
+            self._transcripts[source_id] = (segments, fingerprint)
+        return release["source_fingerprint"] == fingerprint
+
+    def latest_releases(self):
+        """Return each source's release from its newest digest of the present transcript."""
+        # A saved digest never changes, so each file is read once.
+        paths = {
+            path.stem for path in self.directory.glob("digest_*.json")
+            if DIGEST_ID.fullmatch(path.stem)
+        }
+        cache = {name: rows for name, rows in self._releases.items() if name in paths}
+        unread = {name: self._clips(name) for name in paths - cache.keys()}
+        # Read a damaged file again next time, in case it has been repaired.
+        self._releases = {**cache, **{name: rows for name, (rows, whole) in unread.items() if whole}}
+        cache.update({name: rows for name, (rows, _) in unread.items()})
+        self._transcripts = {
+            source_id: row for source_id, row in self._transcripts.copy().items()
+            if source_id in self.library.videos
+        }
+        latest = {}
+        for row in sorted(
+            (row for rows in cache.values() for row in rows),
+            key=lambda row: (row["created_at"], row["digest_id"]),
+        ):
+            source_id = row["source_id"]
+            if self._is_current(row):
+                latest[source_id] = row
+            elif source_id in latest and not latest[source_id]["source_fingerprint"]:
+                # An older digest without a fingerprint cannot be newer than this one's transcript.
+                del latest[source_id]
+        return latest
 
     def save_feedback(self, digest_id, payload):
         """Record feedback against a visible digest item with an atomic JSONL update."""

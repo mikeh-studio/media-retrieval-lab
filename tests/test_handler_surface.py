@@ -28,8 +28,9 @@ HANDLER_SERVICE_METHODS = frozenset({
     "preview_chunking", "release_summaries", "require_ask_history_writable", "retrieve", "retrieve_agentic",
     "retrieve_video_first", "save_ask_history", "save_search_feedback", "search_multimodal",
     "search_with_chunking", "start_audio_ingest", "start_key_areas_job",
-    "start_local_video_ocr_job",
+    "shows", "start_local_video_ocr_job",
     "subscription_store", "summarize_collection", "summarize_video_transcript",
+    "topics",
     "workspace_settings",
 })
 
