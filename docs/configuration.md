@@ -313,7 +313,8 @@ to the chosen summary provider.
 
 A voice gets a name only when both replies name the same person, call the evidence
 strong and quote a line that is really in the transcript and fits that voice. A person
-who is introduced or called by name must be the next other voice to talk. Other voices
+who is introduced or called by name must be the next other voice to talk, within three
+minutes, so guests introduced one after another can stay unnamed. Other voices
 stay unnamed, and only named voices are credited as speakers. The result is saved with the episode. The check cannot tell
 whether a quote truly points to that person, so names can still be wrong. So can
 the voices, most often when people talk over each other.

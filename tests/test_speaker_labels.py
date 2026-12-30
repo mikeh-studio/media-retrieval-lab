@@ -1,7 +1,6 @@
 """Offline tests for the speaker-label option. All dialogue is made up."""
 
 import json
-import os
 import subprocess
 import sys
 import threading
@@ -180,12 +179,13 @@ def test_everything_that_decides_the_names_is_in_the_cache_key(library, tmp_path
     # So do timings that move a word to the other voice.
     path = labels.episode_speakers(library, SOURCE_ID).words_path
     timed = json.loads(path.read_text())
-    timed["segments"][3]["words"] = [{"start": 25, "end": 26, "word": " Busy."}]
+    timed["segments"][3]["words"] = [{"start": 29.6, "end": 29.9, "word": " Busy."}]
     path.write_text(json.dumps(timed))
     assert not generate() and "0:30 Voice 1: Busy." in llm.message
     assert (len(runs), llm.naming) == (1, 6)
     # Another model separates the voices again.
-    monkeypatch.setenv("YT_RAG_SPEAKER_PYANNOTE_FOLDER", str(tmp_path / "other-model"))
+    (tmp_path / "config.yaml").write_text("pipeline: {}")
+    monkeypatch.setenv("YT_RAG_SPEAKER_PYANNOTE_FOLDER", str(tmp_path))
     assert not generate() and len(runs) == 2
 
 
@@ -210,6 +210,41 @@ def test_two_requests_at_once_get_the_same_names(library, tmp_path):
     assert shown[0] == shown[1] and shown[0][1].names == ("Ada Moss",) and len(replies) == 2
 
 
+def test_the_same_settings_with_other_model_files_are_another_model(tmp_path, monkeypatch):
+    ids = []
+    for name, weights in (("a", b"one"), ("b", b"two"), ("c", b"one")):
+        folder = tmp_path / name / "community-1"
+        (folder / ".cache").mkdir(parents=True)
+        (folder / "config.yaml").write_text("pipeline: {}")
+        (folder / "model.bin").write_bytes(weights)
+        (folder / ".cache" / "note").write_text(name)
+        monkeypatch.setenv("YT_RAG_SPEAKER_PYANNOTE_FOLDER", str(folder))
+        ids.append(labels.engine_id())
+    assert ids[0] == ids[2] != ids[1]
+
+
+def test_audio_replaced_during_a_run_is_not_saved_under_the_old_episode(library):
+    def engine_run(audio):
+        audio.write_bytes(b"new")
+        return RESULT
+
+    speakers = _speakers(library, engine_run)
+    with pytest.raises(labels.SpeakerLabelsError, match="audio has changed"):
+        speakers._voices()
+    assert not speakers.saved_path.exists()
+
+
+@pytest.mark.parametrize("damaged", [{"True": "Ada Moss"}, {"9": "Ada Moss"}, {"2": ""}, ["Ada"]])
+def test_damaged_saved_names_are_asked_again(library, tmp_path, damaged):
+    llm = LLM()
+    _generate(tmp_path, llm, _speakers(library))
+    path = _speakers(library).saved_path
+    saved = json.loads(path.read_text())
+    path.write_text(json.dumps({**saved, "names": {key: damaged for key in saved["names"]}}))
+    _generate(tmp_path, llm, _speakers(library), language="ja")
+    assert llm.naming == 4 and "Ada Moss: Thanks" in llm.message
+
+
 def test_names_are_not_saved_over_a_newer_import(library):
     speakers = _speakers(library)
     newer = json.dumps({"audio_sha256": "newer"})
@@ -228,13 +263,19 @@ def test_people_who_are_only_mentioned_get_no_credit():
     assert key_areas._labelled_speakers(["Ada"], [1, 2], label) == ["Ada Moss"]
 
 
+def test_part_of_a_name_that_fits_two_people_credits_neither():
+    label = labels.line_labels([[(1, "Sure.")], [(2, "No.")]], {1: "Ada Moss", 2: "Ada Jones"})
+    assert key_areas._labelled_speakers(["Ada"], [1, 2], label) == []
+    assert key_areas._labelled_speakers(["ada jones", "Jones"], [1, 2], label) == ["Ada Jones"]
+
+
 def test_labels_off_leaves_a_transcripts_own_voice_labels_alone():
     lines = [{"text": "Voice 1: Yes."}]
     assert key_areas._speakers(["Voice 1"], [1], lines, [{"speaker_label": None}]) == ["Voice 1"]
 
 
 def test_word_timings_from_another_transcript_are_reported(library, tmp_path):
-    _speakers(library).words_path.write_text(json.dumps({"segments": []}))
+    _speakers(library).words_path.write_text(json.dumps({"version": 1, "segments": []}))
     speakers, llm = _speakers(library), LLM()
     with pytest.raises(key_areas.KeyAreasGenerationError, match="Import the episode again"):
         _generate(tmp_path, llm, speakers)
@@ -253,7 +294,7 @@ def test_a_failed_run_is_reported_and_not_cached(library, tmp_path):
 
 
 def test_the_engine_runs_in_its_own_process(tmp_path, monkeypatch):
-    monkeypatch.setattr(labels, "decode_wav", lambda source, out, rate: out.write_bytes(b""))
+    monkeypatch.setattr(labels, "_decode", lambda audio, wav: wav.write_bytes(b""))
     monkeypatch.delenv("YT_RAG_SPEAKER_PYTHON", raising=False)
     monkeypatch.setenv("YT_RAG_SPEAKER_PYANNOTE_FOLDER", str(tmp_path / "missing"))
     with pytest.raises(labels.SpeakerLabelsError, match="downloaded pyannote pipeline"):
@@ -276,7 +317,7 @@ def _stand_in(tmp_path, monkeypatch, body):
 
 
 def test_a_run_that_takes_too_long_is_stopped(tmp_path, monkeypatch):
-    monkeypatch.setattr(labels, "decode_wav", lambda source, out, rate: out.write_bytes(b""))
+    monkeypatch.setattr(labels, "_decode", lambda audio, wav: wav.write_bytes(b""))
     monkeypatch.setattr(labels, "_time_limit", lambda wav: 0.5)
     monkeypatch.setattr(labels.tempfile, "tempdir", str(tmp_path))
     _stand_in(tmp_path, monkeypatch, "import time\ntime.sleep(60)\n")
@@ -300,17 +341,6 @@ def test_the_time_limit_follows_the_audio_unless_set(tmp_path, monkeypatch):
             labels._time_limit(wav)
 
 
-def test_abandoned_folders_are_removed_after_a_day(tmp_path, monkeypatch):
-    monkeypatch.setattr(labels.tempfile, "tempdir", str(tmp_path))
-    old, recent, other = (tmp_path / name for name in ("yt-rag-speakers-a", "yt-rag-speakers-b", "c"))
-    for folder in (old, recent, other):
-        folder.mkdir()
-    for folder in (old, other):
-        os.utime(folder, (0, 0))
-    labels._remove_abandoned()
-    assert not old.exists() and recent.exists() and other.exists()
-
-
 @pytest.mark.skipif(sys.platform == "win32", reason="Sends SIGKILL")
 def test_the_process_and_its_audio_go_when_the_app_is_killed(tmp_path):
     folder = tmp_path / "run"
@@ -332,6 +362,18 @@ def test_the_process_and_its_audio_go_when_the_app_is_killed(tmp_path):
     assert app.stdout.read() == ""
     app.wait()
     assert not folder.exists()
+
+
+def test_audio_is_converted_in_a_process_too(tmp_path):
+    pytest.importorskip("av")
+    source, out = tmp_path / "a.wav", tmp_path / "b.wav"
+    with wave.open(str(source), "wb") as audio:
+        audio.setparams((1, 2, 8000, 0, "NONE", "not compressed"))
+        audio.writeframes(b"\0\0" * 8000)
+    labels._decode(source, out)
+    assert abs(len(read_wav(out, SAMPLE_RATE)) - SAMPLE_RATE) < 50
+    with pytest.raises(labels.SpeakerLabelsError):
+        labels._decode(tmp_path / "missing.mp3", out)
 
 
 def test_the_process_writes_what_the_engine_returns(tmp_path):

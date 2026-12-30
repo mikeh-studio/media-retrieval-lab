@@ -269,11 +269,16 @@ def _speakers(candidates, refs, lines, turns):
 def _labelled_speakers(candidates, refs, line_labels):
     """Keep the credited people whose voice is on a cited line."""
     heard = dict.fromkeys(name for ref in refs for name in line_labels[ref - 1].names)
-    credited = [set(_name_key(_text(candidate)).split()) for candidate in candidates]
-    return [
-        name for name in heard
-        if any(words and words <= set(_name_key(name).split()) for words in credited)
-    ]
+    credited = []
+    for candidate in candidates:
+        key = _name_key(_text(candidate))
+        # Part of a name counts only when it fits one person.
+        matches = [name for name in heard if _name_key(name) == key] or [
+            name for name in heard if key and set(key.split()) <= set(_name_key(name).split())
+        ]
+        if len(matches) == 1:
+            credited.append(matches[0])
+    return list(dict.fromkeys(credited))
 
 
 def _repair_sections(raw_sections, line_count):

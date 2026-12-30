@@ -144,7 +144,66 @@ def test_a_shared_name_word_does_not_name_someone_else(quote, name, someone_else
 
 @pytest.mark.parametrize("voice", [True, 1.0, "1"])
 def test_only_whole_numbers_are_voice_numbers(episode, voice):
-    assert _check(episode, _voice(voice, "Ada Moss", "fact", 1, "Welcome back")) == {}
+    with pytest.raises(ValueError, match="malformed"):
+        _check(episode, _voice(voice, "Ada Moss", "fact", 1, "Welcome back"))
+
+
+@pytest.mark.parametrize("reply", [
+    {"voices": {}}, {"voices": [{"voice": 1}]}, {"voices": [{"voice": 1, "name": 5}]},
+    {"voices": [{"voice": 1, "name": "Ada", "evidence": "line 1"}]},
+])
+def test_a_reply_with_the_wrong_structure_is_not_an_answer(episode, reply):
+    with pytest.raises((KeyError, ValueError)):
+        check_reply(reply, *episode, "", None)
+
+
+def test_the_transcript_decides_whose_name_a_quote_gives():
+    episode = _rows((1, "Welcome Ada Moss."), (2, "Thanks for having me."))
+    for quote in ("Welcome Ada Moss", "welcome ada moss", "Welcome Ada"):
+        problems = _problems(episode, _voice(2, "Ada Jones", quote=quote), title="Ada Jones")
+        assert "line 1 names someone else" in problems
+
+
+def test_a_voice_that_gives_another_name_is_not_this_person():
+    episode = _rows((1, "Where is Ada Moss?"), (2, "I'm Bea Finch. I build cranes."))
+    item = _voice(2, "Ada Moss", "fact", 2, "I build cranes")
+    assert "this voice gives another name" in _problems(episode, item)
+    assert _problems(episode, {**item, "name": "Bea Finch"}) == []
+
+
+def test_a_late_answer_does_not_fit_an_introduction():
+    lines, rows = _rows((1, "Welcome Ada Moss."), (2, "Thanks for having me."))
+    item = _voice(2, "Ada Moss", quote="Welcome Ada Moss")
+    lines[1]["start"] = 100
+    assert _problems((lines, rows), item) == []
+    lines[1]["start"] = 400
+    assert "this voice does not answer line 1" in _problems((lines, rows), item)
+
+
+def test_words_placed_in_the_next_segment_do_not_reject_the_episode():
+    segments = [{"start": 0, "end": 1, "text": "Hello."}, {"start": 1, "end": 2, "text": "Thank you."}]
+    words = [
+        {"start": 0, "end": 1, "words": [
+            {"start": 0, "end": 0.5, "word": "Hello"}, {"start": 0.99, "end": 1.2, "word": "Thank"},
+        ]},
+        {"start": 1, "end": 2, "words": [{"start": 1.2, "end": 1.5, "word": "you"}]},
+    ]
+    assert voice_lines(segments, words, [SpeakerSpan(0, 2, 1)])[1] == [
+        [(1, "Hello.")], [(1, "Thank you.")],
+    ]
+
+
+def test_a_line_whose_words_are_timed_elsewhere_stays_unclear():
+    segments = [{"start": n * 10, "end": n * 10 + 10, "text": "Yes."} for n in range(3)]
+    words = [
+        {**segment, "words": [{"start": at, "end": at + 1, "word": " Yes."}]}
+        for segment, at in zip(segments, (0, 1, 20))
+    ]
+    spans = [SpeakerSpan(0, 10, 1), SpeakerSpan(10, 30, 2)]
+    assert voice_lines(segments, words, spans)[1] == [[(1, "Yes.")], [(None, "Yes.")], [(2, "Yes.")]]
+    words[2]["words"][0].update(start=2, end=3)
+    with pytest.raises(ValueError, match="do not match"):
+        voice_lines(segments, words, spans)
 
 
 @pytest.mark.parametrize("kind, line, quote, start", [

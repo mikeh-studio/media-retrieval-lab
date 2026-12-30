@@ -59,8 +59,9 @@ def _read_cached_key_areas(data_dir, source_id, *, language, provider, model):
             key = json.loads(cache_key)
         except ValueError:
             continue
-        # Non-YouTube entries also include the playback URL in their key.
-        if not isinstance(key, list) or len(key) not in (5, 6):
+        # Non-YouTube entries also include the playback URL in their key, and
+        # entries with speaker labels three more fields after it.
+        if not isinstance(key, list) or len(key) not in (5, 6, 9):
             continue
         version, cached_language, cached_provider, cached_model, fingerprint = key[:5]
         if (
@@ -76,6 +77,7 @@ def _read_cached_key_areas(data_dir, source_id, *, language, provider, model):
                 "provider": cached_provider,
                 "model": cached_model,
                 "source_fingerprint": fingerprint,
+                "speaker_labels": len(key) == 9,
             }))
     if not matches:
         raise ValueError(f"No matching current key-area cache entry for {source_id}")

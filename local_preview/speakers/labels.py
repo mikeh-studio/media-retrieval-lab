@@ -7,14 +7,12 @@ timings can be labelled, so YouTube captions stay as they are.
 import json
 import logging
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
 import threading
-import time
 from dataclasses import asdict
-from functools import partial
+from functools import lru_cache, partial
 from hashlib import file_digest, sha256
 from pathlib import Path
 
@@ -23,7 +21,7 @@ from local_preview.local_files import json_bytes, write_atomic
 
 from .base import DiarizationResult, SpeakerSpan
 from .voices import NAMING_VERSION, NamingError, line_labels, name_voices, voice_lines
-from .wav import SAMPLE_RATE, decode_wav
+from .wav import SAMPLE_RATE
 
 logger = logging.getLogger(__name__)
 LABELS_VERSION = 1
@@ -32,8 +30,7 @@ _ROOT = Path(__file__).resolve().parents[2]
 _RUN_LOCK = threading.Lock()
 _LOCKS_GUARD = threading.Lock()
 _EPISODE_LOCKS = {}
-_FOLDER_PREFIX = "yt-rag-speakers-"
-_ABANDONED_SECONDS = 24 * 3600
+_DECODE_SECONDS = 600
 
 
 class SpeakerLabelsError(RuntimeError):
@@ -45,14 +42,31 @@ def enabled():
     return os.environ.get("YT_RAG_SPEAKER_LABELS", "0") == "1"
 
 
+@lru_cache(maxsize=8)
+def _hash_files(files):
+    """Hash (path, size, modified time) rows, reading each version of a file once."""
+    digest = sha256()
+    for path, _, _ in files:
+        with path.open("rb") as file:
+            digest.update(file_digest(file, "sha256").digest())
+    return digest.hexdigest()
+
+
 def engine_id():
-    """Identify the engine and model that would separate voices now."""
-    folder = os.environ.get("YT_RAG_SPEAKER_PYANNOTE_FOLDER", "")
-    try:
-        config = sha256((_ROOT / folder / "config.yaml").read_bytes()).hexdigest()
-    except OSError:
-        config = ""
-    return [os.environ.get("YT_RAG_SPEAKER_ENGINE", "pyannote"), Path(folder).name, config]
+    """Identify the engine and model files that would separate voices now."""
+    folder = _ROOT / os.environ.get("YT_RAG_SPEAKER_PYANNOTE_FOLDER", "")
+    files = []
+    if (folder / "config.yaml").is_file():
+        # Downloads keep their own notes in hidden folders.
+        files = sorted(
+            path for path in folder.rglob("*")
+            if path.is_file()
+            and not any(part.startswith(".") for part in path.relative_to(folder).parts)
+        )
+    stats = [(path, path.stat()) for path in files]
+    model = _hash_files(tuple((path, stat.st_size, stat.st_mtime_ns) for path, stat in stats))
+    names = [path.relative_to(folder).as_posix() for path in files]
+    return [os.environ.get("YT_RAG_SPEAKER_ENGINE", "pyannote"), names, model]
 
 
 def _time_limit(wav):
@@ -65,29 +79,15 @@ def _time_limit(wav):
     return 600 + 3 * wav.stat().st_size / (2 * SAMPLE_RATE)
 
 
-def _remove_abandoned():
-    """Remove folders that a crash of both processes left behind."""
-    for folder in Path(tempfile.gettempdir()).glob(f"{_FOLDER_PREFIX}*"):
-        try:
-            if folder.stat().st_mtime < time.time() - _ABANDONED_SECONDS:
-                shutil.rmtree(folder)
-        except OSError:
-            logger.warning("Could not remove %s", folder, exc_info=True)
-
-
-def _run_engine(wav, out):
-    """Run the engine process and return its exit code and error output."""
-    limit = _time_limit(wav)
-    # The process watches this pipe, and ends when the app stops and closes it.
+def _run_worker(python, args, folder, limit):
+    """Run `local_preview.speakers.run`, which ends and removes its folder with the app."""
+    # The process watches this pipe, and the app closes it however it stops.
     theirs, ours = os.pipe()
     try:
         done = subprocess.run(
-            [
-                os.environ.get("YT_RAG_SPEAKER_PYTHON") or sys.executable,
-                "-m", "local_preview.speakers.run", "--audio", str(wav), "--out", str(out),
-            ],
+            [python, "-m", "local_preview.speakers.run", *map(str, args)],
             cwd=_ROOT, capture_output=True, text=True, stdin=theirs, timeout=limit,
-            env={**os.environ, "YT_RAG_SPEAKER_RUN_FOLDER": str(wav.parent)},
+            env={**os.environ, "YT_RAG_SPEAKER_RUN_FOLDER": str(folder)},
         )
     except subprocess.TimeoutExpired as exc:
         raise SpeakerLabelsError(
@@ -96,27 +96,41 @@ def _run_engine(wav, out):
     finally:
         os.close(theirs)
         os.close(ours)
-    return done
+    if done.returncode:
+        logger.error("Speaker separation failed:\n%s", done.stderr)
+        reason = (done.stderr.strip().splitlines() or ["The process stopped."])[-1]
+        raise SpeakerLabelsError(f"Speaker labels failed: {reason[:300]}")
+
+
+def _decode(audio, wav):
+    """Convert the audio in the app's own Python, which has the decoder."""
+    args = ["--decode", "--audio", audio, "--out", wav]
+    _run_worker(sys.executable, args, wav.parent, _DECODE_SECONDS)
 
 
 def separate(audio):
     """Run the speaker engine on one audio file in a separate process."""
-    _remove_abandoned()
-    with tempfile.TemporaryDirectory(prefix=_FOLDER_PREFIX) as directory:
-        wav, out = Path(directory) / "audio.wav", Path(directory) / "speakers.json"
+    with tempfile.TemporaryDirectory(prefix="yt-rag-speakers-") as directory:
+        folder = Path(directory)
+        wav, out = folder / "audio.wav", folder / "speakers.json"
         try:
-            decode_wav(audio, wav, SAMPLE_RATE)
-            done = _run_engine(wav, out)
-        except SpeakerLabelsError:
-            raise
-        except (OSError, RuntimeError, ValueError) as exc:
+            _decode(audio, wav)
+            python = os.environ.get("YT_RAG_SPEAKER_PYTHON") or sys.executable
+            _run_worker(python, ["--audio", wav, "--out", out], folder, _time_limit(wav))
+            data = json.loads(out.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
             raise SpeakerLabelsError(f"Speaker labels failed: {exc}") from exc
-        if done.returncode:
-            logger.error("Speaker separation failed:\n%s", done.stderr)
-            reason = (done.stderr.strip().splitlines() or ["The process stopped."])[-1]
-            raise SpeakerLabelsError(f"Speaker labels failed: {reason[:300]}")
-        data = json.loads(out.read_text(encoding="utf-8"))
     return DiarizationResult(**{**data, "spans": [SpeakerSpan(**row) for row in data["spans"]]})
+
+
+def _usable_names(names, spans):
+    """Return saved names, or None when there are none or the entry is damaged."""
+    voices = {str(span.speaker) for span in spans}
+    if isinstance(names, dict) and names.keys() <= voices and all(
+        isinstance(name, str) and name.strip() for name in names.values()
+    ):
+        return names
+    return None
 
 
 def _episode_lock(path):
@@ -153,17 +167,26 @@ class EpisodeSpeakers:
         same = all(saved.get(name) == value for name, value in self.voices_id.items())
         return saved if same else None
 
+    def _check_audio(self):
+        try:
+            with self.audio.open("rb") as file:
+                same = file_digest(file, "sha256").hexdigest() == self.voices_id["audio_sha256"]
+        except FileNotFoundError:
+            same = False
+        if not same:
+            raise SpeakerLabelsError(
+                "Speaker labels failed: the saved audio has changed. Try again."
+            )
+
     def _voices(self):
         with _RUN_LOCK:
             saved = self._load()
             if saved is None:
-                # The episode may have been imported again since this was queued.
-                with self.audio.open("rb") as file:
-                    if file_digest(file, "sha256").hexdigest() != self.voices_id["audio_sha256"]:
-                        raise SpeakerLabelsError(
-                            "Speaker labels failed: the saved audio has changed. Try again."
-                        )
-                saved = {**self.voices_id, **asdict(self.run(self.audio)), "names": {}}
+                # The episode can be imported again before or while the voices are separated.
+                self._check_audio()
+                result = self.run(self.audio)
+                self._check_audio()
+                saved = {**self.voices_id, **asdict(result), "names": {}}
                 write_atomic(self.saved_path, json_bytes(saved))
         return saved
 
@@ -172,7 +195,10 @@ class EpisodeSpeakers:
         saved = self._voices()
         spans = [SpeakerSpan(**row) for row in saved["spans"]]
         try:
-            lines, rows = voice_lines(segments, json.loads(self.words)["segments"], spans)
+            words = json.loads(self.words)
+            if words["version"] != 1:
+                raise ValueError("Unknown word timing version.")
+            lines, rows = voice_lines(segments, words["segments"], spans)
         except (KeyError, TypeError, ValueError) as exc:
             raise SpeakerLabelsError(
                 "Speaker labels failed: the word timings do not match the transcript. "
@@ -182,7 +208,7 @@ class EpisodeSpeakers:
             json_bytes([NAMING_VERSION, provider, model, title, show, rows])
         ).hexdigest()
         with _episode_lock(self.saved_path):
-            names = (self._load() or saved)["names"].get(name_key)
+            names = _usable_names((self._load() or saved)["names"].get(name_key), spans)
             if names is None:
                 ask = partial(llm, provider=provider, model=model, max_tokens=4000, temperature=0)
                 try:
