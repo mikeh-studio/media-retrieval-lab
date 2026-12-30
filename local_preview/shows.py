@@ -13,13 +13,15 @@ from pathlib import Path
 
 from local_preview.local_files import json_bytes, read_rebuildable, write_atomic
 from local_preview.novelty import release_date
-from local_preview.topics import TopicError, ask_json
+from local_preview.topics import TopicError, TopicsChanged, ask_json
 
 
 logger = logging.getLogger(__name__)
 MAX_REASON_CHARS = 300
 # Keeps the reply, with a reason for each pair, well inside the output limit.
 PAIRS_PER_REQUEST = 40
+MAX_FAILURES_IN_A_ROW = 3
+TITLES_IN_ERROR = 3
 OTHER_IMPORTANCE = 3
 
 FIND_PROMPT = """Find the topics that each clip from a podcast or video episode may be about.
@@ -102,8 +104,21 @@ class ShowService:
                 shows[show[0]].append((source_id, record))
         return shows, names
 
-    def _matches(self):
-        return read_rebuildable(self.path, "matches", dict)
+    def _matches(self, **options):
+        """Return saved results by digest and topic, without rows that are damaged."""
+        return {
+            key: {
+                topic_id: row for topic_id, row in topics.items()
+                if isinstance(row, dict) and isinstance(row.get("clips"), list)
+                and all(
+                    isinstance(clip, dict) and isinstance(clip.get("claim_id"), str)
+                    and clip.get("relevance") in (2, 3) and isinstance(clip.get("reason"), str)
+                    for clip in row["clips"]
+                )
+            }
+            for key, topics in read_rebuildable(self.path, "matches", dict, **options).items()
+            if isinstance(topics, dict)
+        }
 
     def list(self):
         """List shows, the one with the most episodes first."""
@@ -194,42 +209,65 @@ class ShowService:
 
     def _save_match(self, release, found):
         with self._file_lock:
-            # Keep results for the newest digest of each episode only.
-            current = {row["key"] for row in self.digests().latest_releases().values()}
-            matches = {key: rows for key, rows in self._matches().items() if key in current}
+            # Drop only what this result replaces: the same episode's older digests.
+            source_id = release["source_id"]
+            matches = {
+                key: rows for key, rows in self._matches(set_aside=True).items()
+                if key == release["key"] or key.partition(":")[2] != source_id
+            }
             matches.setdefault(release["key"], {}).update(found)
             write_atomic(self.path, json_bytes({"version": 1, "matches": matches}))
+
+    def _match_release(self, release, options, recheck):
+        """Check one episode, starting over if a topic changes before it is finished."""
+        while True:
+            asked = self._missing(
+                release, self.topics().approved(), {} if recheck else self._matches()
+            )
+            if not asked:
+                return
+            try:
+                found = self._ask(release, asked, options)
+            except TopicsChanged:
+                continue
+            self._save_match(release, found)
+            return
 
     def match(self, show_id, payload):
         """Check each summarized episode against the approved topics, saving as it goes.
 
         Saved results are reused unless the request asks to ``recheck`` them. An episode
-        whose replies are unusable keeps its saved results and does not stop the others.
+        whose replies are unusable keeps its saved results and does not stop the others,
+        unless several fail in a row.
         """
         options = self.options(payload)
         recheck = payload.get("recheck", False)
         if type(recheck) is not bool:
             raise ValueError("recheck must be true or false")
-        _, _, releases = self._load(show_id)
+        self._load(show_id)
         with self._file_lock:
             show_lock = self._show_locks.setdefault(show_id, threading.Lock())
-        failed = []
+        failed, in_a_row = [], 0
         with show_lock:
+            _, _, releases = self._load(show_id)
             for release in releases:
-                # Read the topics each time, so that a removed one is no longer sent.
-                asked = self._missing(
-                    release, self.topics().approved(), {} if recheck else self._matches()
-                )
-                if asked:
-                    try:
-                        self._save_match(release, self._ask(release, asked, options))
-                    except TopicError:
-                        logger.warning("Could not match %s", release["key"], exc_info=True)
-                        failed.append(release["title"])
+                try:
+                    self._match_release(release, options, recheck)
+                    in_a_row = 0
+                except TopicError as exc:
+                    logger.warning("Could not match %s", release["key"], exc_info=True)
+                    failed.append(release["title"])
+                    error, in_a_row = exc, in_a_row + 1
+                    if in_a_row == MAX_FAILURES_IN_A_ROW:
+                        break
         if failed:
+            titles = ", ".join(failed[:TITLES_IN_ERROR])
+            if len(failed) > TITLES_IN_ERROR:
+                titles += f" and {len(failed) - TITLES_IN_ERROR} more"
+            stopped = " Stopped after several failures in a row." if in_a_row == MAX_FAILURES_IN_A_ROW else ""
             raise TopicError(
-                f"The model returned unusable replies for {len(failed)} of {len(releases)} "
-                f"episodes: {', '.join(failed)}. The others are saved. Try again."
+                f"Could not check {len(failed)} of {len(releases)} episodes: {titles}. "
+                f"{error}{stopped} Finished episodes are saved."
             )
         return self.get(show_id)
 
@@ -243,8 +281,13 @@ class ShowService:
         named = [{"id": n, "name": row["name"]} for n, row in enumerate(topics, 1)]
         request = {"provider": options["provider"], "model": options["model"]}
 
+        def still_followed():
+            self.topics().check_followed(topics)
+
         def rows_by_number(rows, key, count):
             numbered = {row[key]: row for row in rows}
+            if any(type(number) is not int for number in numbered):
+                raise ValueError(f"The reply has an invalid {key} number")
             if len(rows) != count or numbered.keys() != set(range(1, count + 1)):
                 raise ValueError(f"The reply does not cover every {key}")
             return [numbered[number] for number in range(1, count + 1)]
@@ -262,7 +305,7 @@ class ShowService:
             return pairs
 
         pairs = ask_json(
-            self.llm, read_pairs, system_prompt=FIND_PROMPT, **request,
+            self.llm, read_pairs, still_followed, system_prompt=FIND_PROMPT, **request,
             user_message=json.dumps({
                 "topics": named,
                 "episode": release["title"],
@@ -286,7 +329,7 @@ class ShowService:
                 return checks
 
             checks = ask_json(
-                self.llm, read_checks, **request,
+                self.llm, read_checks, still_followed, **request,
                 system_prompt=CHECK_PROMPT.replace("LANGUAGE", LANGUAGE_NAMES[options["language"]]),
                 user_message=json.dumps({
                     "topics": named,

@@ -38,6 +38,7 @@ from local_preview.services._shared import (  # noqa: E402, F401
     SUMMARY_ALLOWED_POINTS,
     SUMMARY_LANGUAGES,
     SUMMARY_MAX_POINTS,
+    UnusableReplyError,
     _provider_error_message,
     now_iso,
 )
@@ -595,12 +596,12 @@ class LocalRAGService(
                 if getattr(block, "type", "") == "text"
             )
             if getattr(response, "stop_reason", None) == "max_tokens":
-                raise ValueError(
+                raise UnusableReplyError(
                     f"Claude response was truncated at max_tokens={max_tokens}; "
                     "increase the token budget for this call."
                 )
             if getattr(response, "stop_reason", None) == "refusal":
-                raise ValueError("Claude declined this request.")
+                raise UnusableReplyError("Claude declined this request.")
             model = resolved_model
         else:
             client = (
@@ -647,16 +648,16 @@ class LocalRAGService(
                 text = str(response.choices[0].message.content or "")
                 finish_reason = str(response.choices[0].finish_reason or "")
             if finish_reason == "length":
-                raise ValueError(
+                raise UnusableReplyError(
                     f"{provider_label} response was truncated at max_tokens={max_tokens}; "
                     "increase the token budget for this call."
                 )
             if not text.strip():
-                raise ValueError(f"{provider_label} response missing content.")
+                raise UnusableReplyError(f"{provider_label} response missing content.")
             model = resolved_model
 
         if not str(text or "").strip():
-            raise ValueError("LLM response missing content.")
+            raise UnusableReplyError("LLM response missing content.")
 
         return {
             "provider": scoped_provider,

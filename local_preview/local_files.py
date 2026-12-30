@@ -4,6 +4,7 @@ import json
 import logging
 import tempfile
 from pathlib import Path
+from uuid import uuid4
 
 
 logger = logging.getLogger(__name__)
@@ -32,10 +33,11 @@ def write_atomic(path, content, *, overwrite=True):
             temp_path.unlink(missing_ok=True)
 
 
-def read_rebuildable(path, field, kind):
+def read_rebuildable(path, field, kind, *, set_aside=False):
     """Return ``field`` of a JSON file that can be rebuilt, or an empty ``kind``.
 
-    A damaged file is moved aside, so that it is kept and no longer blocks its owner.
+    Writers pass ``set_aside`` while holding the file's lock, so that a damaged file is
+    kept under another name before they replace it.
     """
     try:
         value = json.loads(path.read_bytes())[field]
@@ -45,10 +47,7 @@ def read_rebuildable(path, field, kind):
         return kind()
     except (KeyError, TypeError, ValueError, RecursionError):
         pass
-    aside = path.with_name(f"{path.name}.damaged")
-    logger.warning("%s is damaged. Moving it to %s", path.name, aside.name)
-    try:
-        path.replace(aside)
-    except FileNotFoundError:
-        pass
+    logger.warning("%s is damaged and will be rebuilt", path.name)
+    if set_aside:
+        path.replace(path.with_name(f"{path.name}.damaged-{uuid4().hex[:8]}"))
     return kind()

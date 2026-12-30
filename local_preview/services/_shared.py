@@ -113,3 +113,7 @@ def _extract_json_payload(raw_text: str) -> Any:
                 continue
 
     raise ValueError("Could not parse JSON payload from LLM output.")
+
+
+class UnusableReplyError(ValueError):
+    """The provider answered, but its reply was cut off, declined or empty."""

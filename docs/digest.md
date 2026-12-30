@@ -62,6 +62,7 @@ to the next, so **Check all clips again** replaces the saved results.
 - State is saved in `questions.json`, `topics.json` and `show_matches.json` under
   `data/runtime/`, readable only by you. To clear the questions saved from Search,
   delete `questions.json` and dismiss the open suggestions, which quote them.
+  A damaged file is kept beside the new one, with `.damaged-` in its name.
 - An episode that is indexed again with a different transcript loses its clips until
   it is summarized again. Shows are told apart by name, so two shows with the same
   name on one platform share a page.

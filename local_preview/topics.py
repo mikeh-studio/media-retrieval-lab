@@ -9,6 +9,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from local_preview.local_files import json_bytes, read_rebuildable, write_atomic
+from local_preview.services._shared import UnusableReplyError
 from pipelines.export_library import parse_json
 
 
@@ -48,10 +49,21 @@ class TopicNotFound(LookupError):
     """The topic does not exist."""
 
 
-def ask_json(llm, read, **request):
-    """Return ``read(reply)``, asking once more if the reply is unusable."""
+class TopicsChanged(Exception):
+    """A topic that a request names was renamed or removed before it was sent."""
+
+
+def ask_json(llm, read, check=lambda: None, **request):
+    """Return ``read(reply)``, asking once more if the reply is unusable.
+
+    ``check`` runs before each request and can stop it by raising.
+    """
     for attempt in range(1, MODEL_ATTEMPTS + 1):
-        reply = llm(temperature=0, max_tokens=8192, **request)
+        check()
+        try:
+            reply = llm(temperature=0, max_tokens=8192, **request)
+        except UnusableReplyError as exc:
+            raise TopicError(str(exc)) from exc
         try:
             return read(parse_json(reply["text"]))
         except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as exc:
@@ -87,19 +99,23 @@ class TopicService:
         self.llm = llm
         self.clock = clock
         self._lock = threading.Lock()
-        self._newest_suggestion = 0
+        self._started = self._saved = 0
 
     def _rows(self):
         try:
             return json.loads(self.path.read_bytes())["topics"]
         except FileNotFoundError:
             return []
-        except (KeyError, TypeError, ValueError) as exc:
+        except (KeyError, TypeError, ValueError, RecursionError) as exc:
             # The owner's choices cannot be rebuilt, so never replace this file.
             raise TopicError(f"Your saved topics cannot be read. Check {self.path}.") from exc
 
-    def _questions(self):
-        return read_rebuildable(self.questions_path, "questions", list)
+    def _questions(self, **options):
+        return [
+            row for row in read_rebuildable(self.questions_path, "questions", list, **options)
+            if isinstance(row, dict) and isinstance(row.get("text"), str)
+            and isinstance(row.get("asked_at"), str)
+        ]
 
     def _save(self, rows):
         write_atomic(self.path, json_bytes({"version": 1, "topics": rows}))
@@ -112,7 +128,7 @@ class TopicService:
             if not key:
                 return
             with self._lock:
-                rows = self._questions()
+                rows = self._questions(set_aside=True)
                 if rows and text_key(rows[-1]["text"]) == key:
                     return
                 rows = [row for row in rows if text_key(row["text"]) != key]
@@ -188,23 +204,38 @@ class TopicService:
             self._save(rows)
             return row
 
+    def check_followed(self, topics):
+        """Raise ``TopicsChanged`` unless every topic is still followed under its name."""
+        followed = {(row["id"], row["name"]) for row in self.approved()}
+        if any((row["id"], row["name"]) not in followed for row in topics):
+            raise TopicsChanged
+
     def suggest(self, payload):
         """Replace the open suggestions with topics drawn from past questions."""
         options = self.options(payload)
+        while True:
+            try:
+                return self._suggest(options)
+            except TopicsChanged:
+                continue
+
+    def _suggest(self, options):
+        with self._lock:
+            self._started += 1
+            started = self._started
         questions = self.questions()[:QUESTIONS_READ]
         if not questions:
             raise ValueError("There are no saved questions yet. Search for something first.")
         # Dismissed topics are filtered here, so their names are never sent.
-        known = [row["name"] for row in self.approved()]
-        with self._lock:
-            self._newest_suggestion += 1
-            suggestion = self._newest_suggestion
+        known = self.approved()
 
         def read(reply):
             names = {row["id"]: " ".join(row["name"].split()) for row in reply["topics"]}
             asked = {row["question"]: row["topic"] for row in reply["questions"]}
             if asked.keys() != set(range(1, len(questions) + 1)):
                 raise ValueError("The reply does not sort every question")
+            if len(names) != len(reply["topics"]):
+                raise ValueError("The reply uses a topic number twice")
             if any(type(n) is not int or n < 1 for n in names) or any(
                 type(n) is not int or (n and n not in names) for n in asked.values()
             ):
@@ -218,14 +249,15 @@ class TopicService:
             return dict(sorted(shared, key=lambda item: -len(item[1][1])))
 
         found = ask_json(
-            self.llm, read,
+            self.llm, read, lambda: self.check_followed(known),
             provider=options["provider"], model=options["model"], system_prompt=SUGGEST_PROMPT,
             user_message=json.dumps({
-                "known_topics": known,
+                "known_topics": [row["name"] for row in known],
                 "questions": [{"id": n, "text": text} for n, text in enumerate(questions, 1)],
             }, ensure_ascii=False),
         )
         now = self.clock()
+        kept = set(self.questions())
         with self._lock:
             rows = [row for row in self._rows() if row["status"] != "suggested"]
             taken = {text_key(row["name"]) for row in rows}
@@ -234,9 +266,12 @@ class TopicService:
                     "id": f"topic_{uuid4().hex}", "name": name, "status": "suggested",
                     "questions": asked, "created_at": now, "updated_at": now,
                 }
-                for key, (name, asked) in found.items() if key not in taken
+                for key, (name, asked) in found.items()
+                # Questions deleted meanwhile must not return as part of a suggestion.
+                if key not in taken and kept.issuperset(asked)
             ][:MAX_SUGGESTIONS]
-            # Keep the open suggestions if nothing new was found or a later request is running.
-            if new and suggestion == self._newest_suggestion:
+            # Keep the open suggestions if nothing new was found or a later request saved first.
+            if new and started > self._saved:
+                self._saved = started
                 self._save(rows + new)
         return self.list()

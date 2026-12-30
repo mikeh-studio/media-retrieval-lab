@@ -169,8 +169,9 @@ test("keeps finding clips while another page is open", async ({ page }) => {
   await page.route(`**/v1/shows/${showId}/match`, async (route) => { await waiting; await route.fallback(); });
   await page.goto(`/index.html#/shows/${showId}`);
   await page.getByRole("button", { name: "Find clips for my topics" }).click();
-  await page.getByRole("button", { name: "All shows" }).click();
-  await page.getByRole("link", { name: "Open Paper Radio" }).click();
+  await page.locator(".appbar-nav").getByRole("button", { name: "Settings" }).click();
+  await expect(page.getByRole("heading", { name: "Shows", exact: true })).toHaveCount(0);
+  await page.goBack();
   await expect(page.getByRole("button", { name: "Finding clips…" })).toBeDisabled();
   finish();
   await expect(page.getByText("Why it's here: It compares folds")).toHaveCount(5);

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { apiRequest, FriendlyError, navigate } from "./lab.jsx";
 import {
   DigestPlayer,
@@ -14,6 +14,31 @@ const CLIPS_SHOWN = 5;
 const EPISODES_SHOWN = 5;
 const QUESTIONS_SHOWN = 3;
 const QUESTIONS_SENT = 100;
+
+// Finding clips continues when another page is opened, so its state outlives the page.
+let runs = {};
+const listeners = new Set();
+
+function subscribeToRuns(listener) {
+  listeners.add(listener);
+  return () => listeners.delete(listener);
+}
+
+function setRun(showId, run) {
+  runs = { ...runs, [showId]: run };
+  listeners.forEach((listener) => listener());
+}
+
+async function findClips(showId, episodeLanguage, recheck) {
+  setRun(showId, { busy: true });
+  try {
+    const { provider, model, language } = await summaryOptions(episodeLanguage);
+    await apiRequest(`/v1/shows/${showId}/match`, { method: "POST", body: { provider, model, language, recheck } });
+    setRun(showId, null);
+  } catch (failure) {
+    setRun(showId, { error: failure });
+  }
+}
 
 function readShowId() {
   // Show IDs need no decoding. Any other address opens the list.
@@ -258,7 +283,8 @@ function Episodes({ show, summaries }) {
   );
 }
 
-function Show({ showId, revision, run, onFindClips }) {
+function Show({ showId, revision }) {
+  const run = useSyncExternalStore(subscribeToRuns, () => runs[showId]);
   const [show, setShow] = useState(null);
   const [error, setError] = useState(null);
   const [attempt, setAttempt] = useState(0);
@@ -266,7 +292,7 @@ function Show({ showId, revision, run, onFindClips }) {
   const trigger = useRef(null);
   const summaries = useRows("/v1/release-summaries", "summaries", (rows) => (rows.some(isActive) ? 3000 : null));
   const matching = Boolean(run?.busy);
-  const ready = summaries.rows.filter((row) => row.status === "ready").length;
+  const ready = summaries.rows.filter((row) => row.status === "ready").map((row) => row.digest_id).join();
   const path = `/v1/shows/${encodeURIComponent(showId)}`;
 
   useEffect(() => {
@@ -278,11 +304,9 @@ function Show({ showId, revision, run, onFindClips }) {
       if (!cancelled) setError(failure);
     });
     return () => { cancelled = true; };
-  }, [path, revision, ready, attempt]);
+  }, [path, revision, ready, attempt, matching]);
 
-  function findClips(recheck) {
-    onFindClips(showId, show.episodes[0]?.language === "ja" ? "ja" : "en", recheck);
-  }
+  const startFinding = (recheck) => findClips(showId, show.episodes[0]?.language === "ja" ? "ja" : "en", recheck);
 
   function play(source, button) {
     trigger.current = button;
@@ -310,13 +334,13 @@ function Show({ showId, revision, run, onFindClips }) {
       {show.unchecked_count ? (
         <div className="shows-inline">
           <p>{count(show.unchecked_count, "episode")} not yet checked for your topics.</p>
-          <button className="btn" type="button" disabled={matching} onClick={() => findClips(false)}>
+          <button className="btn" type="button" disabled={matching} onClick={() => startFinding(false)}>
             {matching ? "Finding clips…" : "Find clips for my topics"}
           </button>
         </div>
       ) : show.topics.length && summarized ? (
         <div>
-          <button className="btn secondary" type="button" disabled={matching} onClick={() => findClips(true)}>
+          <button className="btn secondary" type="button" disabled={matching} onClick={() => startFinding(true)}>
             {matching ? "Checking again…" : "Check all clips again"}
           </button>
         </div>
@@ -362,24 +386,6 @@ function ShowList() {
 export function ShowsPage() {
   const [showId, setShowId] = useState(readShowId);
   const [revision, setRevision] = useState(0);
-  // Finding clips continues when another show is opened, so its state is kept here.
-  const [runs, setRuns] = useState({});
-  const refresh = () => setRevision((value) => value + 1);
-
-  async function findClips(id, episodeLanguage, recheck) {
-    const setRun = (run) => setRuns((current) => ({ ...current, [id]: run }));
-    setRun({ busy: true });
-    try {
-      const { provider, model, language } = await summaryOptions(episodeLanguage);
-      await apiRequest(`/v1/shows/${id}/match`, { method: "POST", body: { provider, model, language, recheck } });
-      setRun(null);
-    } catch (failure) {
-      setRun({ error: failure });
-    }
-    // Load the page even after a failure, because finished episodes are saved.
-    refresh();
-  }
-
   useEffect(() => {
     const onHashChange = () => setShowId(readShowId());
     window.addEventListener("hashchange", onHashChange);
@@ -392,10 +398,10 @@ export function ShowsPage() {
       {showId ? (
         <>
           <p><button className="btn secondary" type="button" onClick={() => navigate("/shows")}>All shows</button></p>
-          <Show key={showId} showId={showId} revision={revision} run={runs[showId]} onFindClips={findClips} />
+          <Show key={showId} showId={showId} revision={revision} />
         </>
       ) : <ShowList />}
-      <Topics showId={showId} onChange={refresh} />
+      <Topics showId={showId} onChange={() => setRevision((value) => value + 1)} />
     </div>
   );
 }

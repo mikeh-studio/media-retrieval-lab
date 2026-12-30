@@ -104,12 +104,15 @@ class ReleaseSummaryService:
             raise ValueError("provider and model must be strings")
         if source_id not in self.library.videos:
             raise KeyError(f"source_id not found: {source_id}")
-        # A finished summary is out of date once its episode is indexed again.
-        outdated = self.latest_releases is not None and source_id not in self.latest_releases()
         with self._lock:
             rows = self._rows()
             row = rows.get(source_id)
-            if row is None or row["status"] == "failed" or (row["status"] == "ready" and outdated):
+            # A finished summary is out of date once its episode is indexed again.
+            if row is None or row["status"] == "failed" or (
+                row["status"] == "ready"
+                and self.latest_releases is not None
+                and source_id not in self.latest_releases()
+            ):
                 row = rows[source_id] = self._new_row(source_id, **options)
                 self._save(rows)
         self._wake.set()

@@ -5,6 +5,7 @@ import logging
 import re
 import threading
 from collections import Counter
+from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
@@ -215,30 +216,40 @@ class DigestService:
         )
 
     def _clips(self, digest_id):
-        """Return what show pages need from one digest, or nothing if its file is damaged."""
+        """Return the readable releases of one digest, and whether that is all of them."""
         try:
             digest = self.get_digest(digest_id)
-            return [
-                {
+            created_at = datetime.fromisoformat(digest["created_at"]).isoformat()
+            releases = list(digest["releases"])
+        except (DigestNotFound, KeyError, TypeError, ValueError, RecursionError):
+            logger.warning("Skipping unreadable digest %s", digest_id, exc_info=True)
+            return [], False
+        rows = []
+        for release in releases:
+            try:
+                rows.append({
                     "key": f"{digest_id}:{release['source_id']}",
                     "digest_id": digest_id,
-                    "created_at": digest["created_at"],
+                    "created_at": created_at,
+                    "source_id": release["source_id"],
                     "source_fingerprint": release.get("source_fingerprint"),
-                    **{key: release[key] for key in ("source_id", "title", "published_at")},
+                    "title": str(release["title"]),
+                    "published_at": datetime.fromisoformat(release["published_at"]).isoformat(),
                     "highlights": [
                         {
-                            **{key: row[key] for key in ("claim_id", "text", "start", "end")},
+                            "claim_id": str(row["claim_id"]),
+                            "text": str(row["text"]),
+                            "start": float(row["start"]),
+                            "end": float(row["end"]),
                             "evidence_lines": row.get("evidence_lines") or [],
-                            "importance": row.get("importance") or 1,
+                            "importance": int(row.get("importance") or 1),
                         }
                         for row in release["highlights"]
                     ],
-                }
-                for release in digest["releases"]
-            ]
-        except (AttributeError, DigestNotFound, KeyError, TypeError, ValueError):
-            logger.warning("Skipping unreadable digest %s", digest_id, exc_info=True)
-            return []
+                })
+            except (AttributeError, KeyError, TypeError, ValueError):
+                logger.warning("Skipping an unreadable release in %s", digest_id, exc_info=True)
+        return rows, len(rows) == len(releases)
 
     def _is_current(self, release):
         """Tell whether a release was summarized from the episode's present transcript."""
@@ -264,15 +275,25 @@ class DigestService:
             if DIGEST_ID.fullmatch(path.stem)
         }
         cache = {name: rows for name, rows in self._releases.items() if name in paths}
-        cache.update({name: self._clips(name) for name in paths - cache.keys()})
-        self._releases = cache
+        unread = {name: self._clips(name) for name in paths - cache.keys()}
+        # Read a damaged file again next time, in case it has been repaired.
+        self._releases = {**cache, **{name: rows for name, (rows, whole) in unread.items() if whole}}
+        cache.update({name: rows for name, (rows, _) in unread.items()})
+        self._transcripts = {
+            source_id: row for source_id, row in self._transcripts.copy().items()
+            if source_id in self.library.videos
+        }
         latest = {}
         for row in sorted(
             (row for rows in cache.values() for row in rows),
             key=lambda row: (row["created_at"], row["digest_id"]),
         ):
+            source_id = row["source_id"]
             if self._is_current(row):
-                latest[row["source_id"]] = row
+                latest[source_id] = row
+            elif source_id in latest and not latest[source_id]["source_fingerprint"]:
+                # An older digest without a fingerprint cannot be newer than this one's transcript.
+                del latest[source_id]
         return latest
 
     def save_feedback(self, digest_id, payload):

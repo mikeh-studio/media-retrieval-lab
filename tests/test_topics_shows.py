@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 
 from local_preview.digest import DigestService
+from local_preview.services._shared import UnusableReplyError
 from local_preview.shows import ShowNotFound, ShowService
 from local_preview.transcript_lines import fingerprint_lines, numbered_lines
 from local_preview.topics import MAX_SAVED_QUESTIONS, MAX_TOPICS, TopicError, TopicNotFound, TopicService
@@ -110,7 +111,7 @@ def test_a_question_that_cannot_be_saved_does_not_raise(world):
     topics.record_question("How do boats fold?")
     topics.record_question(None)
     assert topics.questions() == ["How do boats fold?"]
-    assert (world.root / "questions.json.damaged").read_text() == "not json"
+    assert [path.read_text() for path in world.root.glob("questions.json.damaged-*")] == ["not json"]
     topics.questions_path.unlink()
     topics.questions_path.mkdir()
     topics.record_question("Which glue is best?")
@@ -153,7 +154,7 @@ def test_suggestions_come_from_shared_questions_and_never_return_once_dismissed(
 
 
 @pytest.mark.parametrize("bad", ["not json", _sorted(["Boats"], 1), _sorted(["Boats"], 1, 1, 1), {"topics": [{"name": 4}]},
-    _sorted(["Boats"], 2, 2), _sorted(["Boats"], True, 1), "[" * 100_000,
+    _sorted(["Boats"], 2, 2), _sorted(["Boats"], True, 1), _sorted(["Boats"], 1, 1) | {"topics": [{"id": 1, "name": "A"}, {"id": 1, "name": "B"}]}, "[" * 100_000,
     {"topics": [{"id": 0, "name": "None"}], "questions": [{"question": 1, "topic": 0}, {"question": 2, "topic": 0}]},
 ])
 def test_bad_replies_are_retried_once_and_keep_the_open_suggestions(world, bad):
@@ -347,7 +348,7 @@ def test_damaged_files_are_skipped_or_set_aside(world):
     assert topics.list()["question_count"] == 0
     topics.record_question("How do boats fold?")
     assert topics.questions() == ["How do boats fold?"]
-    assert (world.root / "questions.json.damaged").read_text() == "["
+    assert [path.read_text() for path in world.root.glob("questions.json.damaged-*")] == ["["]
 
     # Topics are the owner's own choices, so a damaged file is reported and left alone.
     topics.path.write_text("[")
@@ -468,6 +469,7 @@ def test_simultaneous_requests_ask_the_model_once(world):
 @pytest.mark.parametrize("bad", [
     _found([1]), _found([1], [], []), {"clips": []}, {"clips": [{"clip": 1}] * 2},
     _found("1", []), _found(["1"], []), _found([9], []), _found([True], []),
+    {"clips": [{"clip": True, "topics": []}, {"clip": 2, "topics": []}]},
 ])
 def test_every_clip_must_be_compared(world, bad):
     world.episode("a", ("Fold the bow", 2), ("Fold twice", 2))
@@ -484,6 +486,7 @@ def test_every_clip_must_be_compared(world, bad):
 
 @pytest.mark.parametrize("bad", [
     _checked(3), _checked(3, 1), {"pairs": [{"pair": n, "relevance": 3, "reason": " "} for n in (1, 2)]},
+    {"pairs": [{"pair": n, "relevance": 0} for n in (1.0, 2)]},
 ])
 def test_every_proposed_pair_must_be_checked(world, bad):
     world.episode("a", ("Fold the bow", 2), ("Fold twice", 2))
@@ -513,3 +516,130 @@ def test_checking_again_replaces_results_and_a_failure_keeps_them(world):
     assert world.shows().get(show_id) == found
     with pytest.raises(ValueError, match="recheck"):
         world.shows().match(show_id, {"recheck": "yes"})
+
+
+def test_a_topic_removed_between_requests_restarts_the_episode(world):
+    world.episode("a", ("Fold the bow", 2))
+    world.topics().save({"name": "Folding"})
+    glue = world.topics().save({"name": "Glue"})
+
+    def remove(_request):
+        world.topics().save({"id": glue["id"], "status": "dismissed"})
+        return _found([1, 2])
+
+    world.replies = [remove, *ONE_CLIP]
+    page = world.shows().match(_show_id(world), {})
+    assert len(page["topics"][0]["clips"]) == 1
+    assert [[row["name"] for row in request["topics"]] for request in world.requests[1:]] == [["Folding"]] * 2
+
+
+def test_a_cut_off_reply_does_not_stop_the_others(world):
+    for number in range(2):
+        world.episode(f"e{number}", (f"Point {number}", 2), day=number + 1)
+    world.topics().save({"name": "Folding"})
+    show_id = _show_id(world)
+
+    def cut_off(_request):
+        raise UnusableReplyError("The response was truncated.")
+
+    world.replies = [cut_off, *ONE_CLIP]
+    with pytest.raises(TopicError, match="1 of 2 episodes: Episode e0. The response was truncated."):
+        world.shows().match(show_id, {})
+    assert world.shows().get(show_id)["unchecked_count"] == 1
+
+
+def test_a_failing_model_is_stopped_early(world):
+    for number in range(6):
+        world.episode(f"e{number}", (f"Point {number}", 2), day=number + 1)
+    world.topics().save({"name": "Folding"})
+    world.replies = ["not json"] * 12
+    with pytest.raises(TopicError, match="Stopped after several"):
+        world.shows().match(_show_id(world), {})
+    assert len(world.requests) == 6
+
+
+def test_saving_one_show_keeps_the_matches_of_another(world):
+    segments = [{"text": "Fold.", "start": 0.0, "end": 5.0}]
+    world.episode("a", ("Fold the bow", 2), fingerprint=fingerprint_lines(numbered_lines(segments)))
+    world.episode("b", ("Glue the hull", 2), show="Glue Hour")
+    world.topics().save({"name": "Folding"})
+    first, second = [row["show_id"] for row in world.shows().list()]
+    ids = {world.shows().get(show_id)["name"]: show_id for show_id in (first, second)}
+    world.library.videos["a"]["full_transcript"] = {"segments": segments}
+    world.replies = [*ONE_CLIP]
+    world.shows().match(ids["Paper Radio"], {})
+    world.library.videos["a"]["full_transcript"] = {"segments": [{**segments[0], "text": "Other."}]}
+    world.replies = [*ONE_CLIP]
+    world.shows().match(ids["Glue Hour"], {})
+    world.library.videos["a"]["full_transcript"] = {"segments": segments}
+    page = world.shows().get(ids["Paper Radio"])
+    assert page["unchecked_count"] == 0 and len(page["topics"][0]["clips"]) == 1
+
+
+def test_only_damaged_rows_are_skipped(world):
+    world.episode("a", ("Fold the bow", 2))
+    world.topics().save({"name": "Folding"})
+    show_id = _show_id(world)
+    world.replies = [*ONE_CLIP]
+    world.shows().match(show_id, {})
+    path = world.root / "show_matches.json"
+    saved = json.loads(path.read_text())
+    saved["matches"]["digest_x:b"] = None
+    next(iter(saved["matches"].values()))["topic_x"] = {"name": "X", "clips": [{"claim_id": "c"}]}
+    path.write_text(json.dumps(saved))
+    assert len(world.shows().get(show_id)["topics"][0]["clips"]) == 1
+
+    topics = world.topics()
+    topics.questions_path.write_text(json.dumps({"questions": [None, {"text": 3}, {"text": "Fold?", "asked_at": "2026"}]}))
+    assert topics.questions() == ["Fold?"]
+
+    bad = world.digests.directory / f"digest_{'f' * 32}.json"
+    good = json.loads(next(world.digests.directory.glob("digest_*.json")).read_text())
+    good["created_at"] = "2027-01-01T00:00:00+00:00"
+    newer = json.loads(json.dumps(good["releases"][0]))
+    newer["highlights"][0]["text"] = "Fold it twice"
+    newer["highlights"][0]["importance"] = 3
+    bad.write_text(json.dumps({**good, "releases": [{**newer, "published_at": None}, newer]}))
+    assert world.shows().get(show_id)["other_clips"][0]["text"] == "Fold it twice"
+    bad.write_text(json.dumps({**good, "created_at": None}))
+    world.digests._releases.clear()
+    assert len(world.shows().get(show_id)["topics"][0]["clips"]) == 1
+    bad.write_text("[" * 100_000)
+    assert len(world.shows().get(show_id)["topics"][0]["clips"]) == 1
+    bad.write_text(json.dumps({**good, "releases": [newer]}))
+    assert world.shows().get(show_id)["other_clips"][0]["text"] == "Fold it twice"
+
+
+def test_questions_deleted_meanwhile_do_not_return(world):
+    topics = world.topics()
+    _ask(topics, "Fold one?", "Fold two?")
+
+    def delete(_request):
+        topics.questions_path.unlink()
+        return _sorted(["Boats"], 1, 1)
+
+    world.replies = [delete]
+    assert topics.suggest({}) == {"items": [], "question_count": 0}
+
+
+def test_an_older_suggestion_survives_a_newer_failure(world):
+    topics = world.topics()
+    _ask(topics, "Fold one?", "Fold two?")
+
+    def newer_fails(_request):
+        world.replies = ["not json", "not json"]
+        with pytest.raises(TopicError):
+            topics.suggest({})
+        return _sorted(["Boats"], 1, 1)
+
+    world.replies = [newer_fails]
+    topics.suggest({})
+    assert _names(world, "suggested") == ["Boats"]
+
+
+def test_an_old_digest_without_a_fingerprint_does_not_return(world):
+    segments = [{"text": "Fold.", "start": 0.0, "end": 5.0}]
+    world.episode("a", ("Oldest", 3))
+    world.episode("a", ("Old", 3), fingerprint="0" * 64)
+    world.library.videos["a"]["full_transcript"] = {"segments": segments}
+    assert world.shows().get(_show_id(world))["other_clips"] == []
