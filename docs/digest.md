@@ -38,7 +38,7 @@ summarized. The page lists the others with a **Summarize** button.
 
 You decide which topics count. **Suggest topics** sends up to 100 of your newest
 questions to the provider chosen in Settings and shows each proposed topic with
-the questions behind it. Nothing changes until you follow one. You can also edit,
+the questions behind it, at least two for each. Nothing changes until you follow one. You can also edit,
 type or remove topics. A dismissed or removed topic is not suggested again.
 Questions come from Search, which saves them on this computer from this version
 on, from Ask about a single episode, and from search feedback.

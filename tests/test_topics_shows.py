@@ -110,43 +110,49 @@ def test_a_question_that_cannot_be_saved_does_not_raise(world):
     assert topics.questions_path.read_text() == "not json"
 
 
-def test_suggestions_need_real_questions_and_never_return_once_dismissed(world):
+def _sorted(names, *topics):
+    """Give each question, newest first, the number of one of the named topics, or 0."""
+    return {
+        "topics": [{"id": n, "name": name} for n, name in enumerate(names, 1)],
+        "questions": [{"question": n, "topic": topic} for n, topic in enumerate(topics, 1)],
+    }
+
+
+def _ask(topics, *questions):
+    for text in reversed(questions):
+        topics.record_question(text)
+
+
+def test_suggestions_come_from_shared_questions_and_never_return_once_dismissed(world):
     topics = world.topics()
     with pytest.raises(ValueError, match="no saved questions"):
         topics.suggest({})
-    topics.record_question("Which glue is best?")
-    topics.record_question("How do boats fold?")
-    world.replies = [{"topics": [
-        {"name": "Boat folding", "questions": [1, 1, 9, True]},
-        {"name": "Invented", "questions": [7]},
-        {"name": "x" * 61, "questions": [1]},
-        {"name": "Glue", "questions": [2]},
-    ]}]
+    _ask(topics, "Glue one?", "Fold one?", "Glue two?", "Fold two?", "Fold three?", "Weather?", "Long one?", "Long two?")
+    names = ["Glue", "Boat folding", "Weather", "x" * 61, "Unused"]
+    world.replies = [_sorted(names, 1, 2, 1, 2, 2, 3, 4, 4)]
     items = topics.suggest({})["items"]
     assert [(row["name"], row["status"], row["questions"]) for row in items] == [
-        ("Boat folding", "suggested", ["How do boats fold?"]),
-        ("Glue", "suggested", ["Which glue is best?"]),
+        ("Boat folding", "suggested", ["Fold one?", "Fold two?", "Fold three?"]),
+        ("Glue", "suggested", ["Glue one?", "Glue two?"]),
     ]
     assert topics.approved() == []
 
     topics.save({"id": items[0]["id"], "status": "approved"})
     topics.save({"id": items[1]["id"], "status": "dismissed"})
-    world.replies = [{"topics": [
-        {"name": "GLUE", "questions": [2]}, {"name": "Boat  Folding", "questions": [1]},
-        {"name": "Paper", "questions": [1, 2]},
-    ]}]
+    world.replies = [_sorted(["GLUE", "Boat  Folding", "Paper"], 1, 2, 1, 2, 9, 3, 3, 0)]
     topics.suggest({})
     assert world.requests[-1]["known_topics"] == ["Boat folding", "Glue"]
     assert _names(world, "approved") == ["Boat folding"]
     assert _names(world, "suggested") == ["Paper"]
 
 
-def test_bad_replies_are_retried_once_and_keep_the_open_suggestions(world):
+@pytest.mark.parametrize("bad", ["not json", _sorted(["Boats"], 1), _sorted(["Boats"], 1, 1, 1), {"topics": [{"name": 4}]}])
+def test_bad_replies_are_retried_once_and_keep_the_open_suggestions(world, bad):
     topics = world.topics()
-    topics.record_question("How do boats fold?")
-    world.replies = ["not json", {"topics": [{"name": "Boats", "questions": [1]}]}]
+    _ask(topics, "Fold one?", "Fold two?")
+    world.replies = [bad, _sorted(["Boats"], 1, 1)]
     topics.suggest({})
-    world.replies = ["not json", {"topics": [{"name": 4}]}]
+    world.replies = [bad, bad]
     with pytest.raises(TopicError):
         topics.suggest({})
     assert _names(world, "suggested") == ["Boats"]
@@ -176,18 +182,18 @@ def test_topics_can_be_typed_renamed_and_removed(world):
 
 def test_a_topic_approved_while_suggesting_is_kept(world):
     topics = world.topics()
-    topics.record_question("How do boats fold?")
-    world.replies = [{"topics": [{"name": "Boats", "questions": [1]}]}]
+    _ask(topics, "Fold one?", "Fold two?", "Glue one?", "Glue two?")
+    world.replies = [_sorted(["Boats"], 1, 1, 0, 0)]
     boats = topics.suggest({})["items"][0]
 
     def approve_meanwhile(_request):
         topics.save({"id": boats["id"], "status": "approved"})
-        return {"topics": [{"name": "boats", "questions": [1]}, {"name": "Folds", "questions": [1]}]}
+        return _sorted(["boats", "Glue"], 1, 1, 2, 2)
 
     world.replies = [approve_meanwhile]
     topics.suggest({})
     assert _names(world, "approved") == ["Boats"]
-    assert _names(world, "suggested") == ["Folds"]
+    assert _names(world, "suggested") == ["Glue"]
 
 
 def test_shows_group_episodes_by_name_and_use_the_newest_digest(world):

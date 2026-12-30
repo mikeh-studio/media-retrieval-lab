@@ -178,7 +178,10 @@ def _model_reply(*, provider, model, user_message, **kwargs):
             {"clip": row["id"], "topics": [1]} for row in json.loads(user_message)["clips"]
         ]}
     elif '"questions"' in user_message:
-        result = {"topics": [{"name": "Paper boats", "questions": [1]}]}
+        result = {
+            "topics": [{"id": 1, "name": "Paper boats"}],
+            "questions": [{"question": row["id"], "topic": 1} for row in json.loads(user_message)["questions"]],
+        }
     elif '"candidates"' in user_message:
         evidence = json.loads(user_message)["candidates"][0]["evidence"][0]
         result = {"overview": QUERY, "themes": [{
@@ -518,7 +521,8 @@ def examples(seed=_blocked):
         return show_identity({"source": {"platform": "podcast_rss", "show": SHOW}})[0]
 
     post("topics", {"name": "Paper folding"}, unknown={"id": "missing"})
-    post("topics/suggest", {}, setup=lambda: seed("evidence/snapshots"))
+    post("topics/suggest", {},
+         setup=lambda: [seed("evidence/snapshots", case) for case in ("valid", "second")])
     get("topics", setup=lambda: seed("topics/suggest"))
     get("shows", setup=digest)
     post("shows/<id>/match", {}, resource=show, missing="missing")
@@ -547,11 +551,13 @@ def examples(seed=_blocked):
     add("DELETE", "feedback/search-review", query="video_id=" + VIDEO,
         unknown="video_id=missing", setup=feedback)
 
-    post("evidence/snapshots", {
+    snapshot_body = {
         "query": QUERY, "video_ids": [VIDEO], "passages": [{**video, "chunk_index": 0}],
         "config": {"retrieval_mode": "hybrid", "k": 5, "language": "en",
                    "retrieval_profile": "baseline_rrf", "reranker": "none"},
-    }, unknown={"video_ids": [MISSING]})
+    }
+    post("evidence/snapshots", snapshot_body, unknown={"video_ids": [MISSING]},
+         seeds={"second": {**snapshot_body, "query": f"{QUERY} again"}})
 
     def context():
         snapshot = seed("evidence/snapshots")
