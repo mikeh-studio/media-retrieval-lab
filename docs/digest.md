@@ -43,15 +43,19 @@ type or remove topics. A dismissed or removed topic is not suggested again.
 Questions come from Search, which saves them on this computer from this version
 on, from Ask about a single episode, and from search feedback.
 
-**Find clips for my topics** sends the highlights and your topics to the same
-provider. For each summarized episode, one request proposes clips for your topics
-and a second, stricter one checks them. Each clip appears once, under its best
-topic, with a one-line reason. Clips are ordered by relevance, then importance,
-then date. Highest-rated highlights that match no topic appear under **Other
-highlights**. Results are saved, so only new summaries and new or renamed topics
-are checked later. Episodes that fail keep their earlier results, and choosing
-**Find clips for my topics** again continues with episodes not checked yet. A model can judge the same clip differently from one run
-to the next, so **Check all clips again** replaces the saved results.
+**Find clips for my topics** sends the highlights, the transcript around each one and
+your topics to the same provider. For each summarized episode, one request reads the
+clips with their transcript and proposes topics, and a second, stricter one checks each
+proposal against the clip's own text. If the first request finds no topic for any clip,
+it is sent once more. Each clip appears once, under its best topic, with a one-line
+reason. Clips are ordered by relevance, then importance, then date. Highest-rated
+highlights that match no topic appear under **Other highlights**. Results are saved, so
+only new summaries and new or renamed topics are checked later. After an update that
+changes how clips are matched, earlier results leave the page until you choose **Find
+clips for my topics** again. Episodes that fail keep their earlier results, and choosing
+**Find clips for my topics** again continues with episodes not checked yet. A model can
+judge the same clip differently from one run to the next, so **Check all clips again**
+replaces the saved results.
 
 Vote on a clip to overrule the model. 👎 hides it under that topic, or everywhere if it
 was outside your topics. A clip that also fits another topic moves there. **Hidden by your

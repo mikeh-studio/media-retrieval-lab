@@ -89,6 +89,8 @@ def _checked(*ratings):
 
 
 ONE_CLIP = [_found([1]), _checked(3)]
+# An episode with no topic for any clip is asked about twice.
+NO_CLIPS = [_found([]), _found([])]
 
 
 def _names(world, status):
@@ -266,10 +268,77 @@ def test_only_changed_topics_and_new_episodes_are_checked_again(world):
     assert page["unchecked_count"] == 1 and page["topics"][0]["clips"] == []
 
     world.episode("b", ("Fold twice", 2))
-    world.replies = [_found([]), _found([])]
+    world.replies = [_found([1]), _checked(0), _found([1]), _checked(0)]
     world.shows().match(show_id, {})
-    sent = [([t["name"] for t in r["topics"]], [c["text"] for c in r["clips"]]) for r in world.requests[2:]]
+    sent = [([t["name"] for t in r["topics"]], [c["text"] for c in r["clips"]]) for r in world.requests[2::2]]
     assert sent == [(["Bow folds"], ["Fold the bow"]), (["Bow folds", "Glue"], ["Fold twice"])]
+
+
+def test_results_saved_under_older_rules_are_checked_again(world):
+    world.episode("a", ("Fold the bow", 2))
+    world.topics().save({"name": "Folding"})
+    show_id = _show_id(world)
+    world.replies = [*ONE_CLIP]
+    world.shows().match(show_id, {})
+    path = world.shows().path
+    saved = json.loads(path.read_text())
+    for topics in saved["matches"].values():
+        for row in topics.values():
+            del row["rules"]
+    path.write_text(json.dumps(saved))
+    page = world.shows().get(show_id)
+    assert page["unchecked_count"] == 1 and page["topics"][0]["clips"] == []
+
+    world.replies = [_found([1]), _checked(2)]
+    page = world.shows().match(show_id, {})
+    assert page["unchecked_count"] == 0
+    assert [clip["relevance"] for clip in page["topics"][0]["clips"]] == [2]
+    world.shows().match(show_id, {})
+    assert len(world.requests) == 4
+
+
+def test_an_episode_with_no_topics_is_asked_about_once_more(world):
+    world.episode("a", ("Fold the bow", 2), ("Glue the hull", 2))
+    world.topics().save({"name": "Folding"})
+    show_id = _show_id(world)
+    world.replies = [_found([], []), _found([1], []), _checked(3)]
+    page = world.shows().match(show_id, {})
+    assert [clip["text"] for clip in page["topics"][0]["clips"]] == ["Fold the bow"]
+    assert world.requests[0] == world.requests[1]
+
+    # A second empty reply is saved as no matches, and is not asked for a third time.
+    world.replies = [_found([], []), _found([], []), _found([1], [1])]
+    page = world.shows().match(show_id, {"recheck": True})
+    assert page["topics"][0]["clips"] == [] and page["unchecked_count"] == 0
+    assert len(world.requests) == 5
+    world.shows().match(show_id, {})
+    assert len(world.requests) == 5
+
+
+def test_only_the_first_request_gets_the_transcript_around_each_clip(world):
+    world.episode("a", ("Fold the bow", 2), ("Glue the hull", 2))
+    world.library.videos["a"]["full_transcript"] = {"segments": [
+        {"start": n, "end": n + 1, "text": f"line{n + 1}"} for n in range(40)
+    ]}
+    digest = next(world.digests.directory.glob("digest_*.json"))
+    saved = json.loads(digest.read_text())
+    saved["releases"][0]["highlights"][0]["evidence_lines"] = [20, 21]
+    saved["releases"][0]["highlights"][1]["evidence_lines"] = [99]
+    digest.write_text(json.dumps(saved))
+    for name in ("Folding", "Glue"):
+        world.topics().save({"name": name})
+    world.replies = [_found([1, 2], [2]), _checked(3, 0, 2)]
+    world.shows().match(_show_id(world), {})
+    find, check = world.requests
+    around = " ".join(f"line{n}" for n in range(8, 34))
+    # The second clip cites a line that is not in the transcript, so it has no context.
+    assert find["clips"] == [
+        {"id": 1, "text": "Fold the bow", "context": around}, {"id": 2, "text": "Glue the hull"},
+    ]
+    assert set(check) == {"topics", "pairs"}
+    assert [(pair["topic"], pair["clip"]) for pair in check["pairs"]] == [
+        (1, "Fold the bow"), (2, "Fold the bow"), (2, "Glue the hull"),
+    ]
 
 
 def test_an_unusable_episode_does_not_stop_the_others(world):
@@ -283,9 +352,9 @@ def test_an_unusable_episode_does_not_stop_the_others(world):
     page = world.shows().get(show_id)
     assert page["unchecked_count"] == 1
     assert [clip["text"] for clip in page["topics"][0]["clips"]] == ["Point 2", "Point 1"]
-    world.replies = [_found([])]
+    world.replies = [*NO_CLIPS]
     assert world.shows().match(show_id, {})["unchecked_count"] == 0
-    assert len(world.requests) == 7
+    assert len(world.requests) == 8
 
 
 def test_a_provider_error_stops_and_keeps_finished_episodes(world):
@@ -313,9 +382,11 @@ def test_a_topic_removed_while_matching_is_not_sent_again(world):
         world.topics().save({"id": glue["id"], "status": "dismissed"})
         return _found([])
 
-    world.replies = [remove, _found([])]
+    world.replies = [remove, *NO_CLIPS, *NO_CLIPS]
     world.shows().match(_show_id(world), {})
-    assert [[row["name"] for row in request["topics"]] for request in world.requests] == [["Folding", "Glue"], ["Folding"]]
+    assert [[row["name"] for row in request["topics"]] for request in world.requests] == [
+        ["Folding", "Glue"], *[["Folding"]] * 4,
+    ]
 
 
 def test_clips_leave_the_page_when_the_episode_is_indexed_again(world):
@@ -506,7 +577,7 @@ def test_checking_again_replaces_results_and_a_failure_keeps_them(world):
     world.episode("a", ("Fold the bow", 2))
     world.topics().save({"name": "Folding"})
     show_id = _show_id(world)
-    world.replies = [_found([])]
+    world.replies = [*NO_CLIPS]
     assert world.shows().match(show_id, {})["topics"][0]["clips"] == []
     world.replies = [*ONE_CLIP]
     found = world.shows().match(show_id, {"recheck": True})
@@ -731,7 +802,7 @@ def test_the_newest_of_two_opposite_votes_counts(glued):
 
 def test_a_dislike_stops_counting_when_the_clip_no_longer_fits(glued):
     _vote(glued, glued.clip, "down", glued.first)
-    glued.replies = [_found([])]
+    glued.replies = [*NO_CLIPS]
     page = glued.shows().match(_show_id(glued), {"recheck": True})
     assert _placed(page) == ("other", None, [])
 
