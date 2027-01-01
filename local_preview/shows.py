@@ -15,7 +15,7 @@ from pathlib import Path
 from local_preview.local_files import json_bytes, read_rebuildable, write_atomic
 from local_preview.novelty import release_date
 from local_preview.topics import TopicError, TopicsChanged, ask_json
-from local_preview.transcript_lines import numbered_lines
+from local_preview.transcript_lines import fingerprint_lines, numbered_lines
 
 
 logger = logging.getLogger(__name__)
@@ -24,6 +24,8 @@ MAX_REASON_CHARS = 300
 PAIRS_PER_REQUEST = 40
 # Transcript lines sent on either side of the lines a clip was summarized from.
 CONTEXT_LINES = 12
+# Only transcripts with unusually long lines reach this. They send just the cited lines.
+MAX_CONTEXT_CHARS = 8000
 # Raise this when a prompt or its input changes, so that saved results are checked again.
 MATCH_RULES = 2
 MAX_FAILURES_IN_A_ROW = 3
@@ -187,11 +189,11 @@ class ShowService:
         return self.get(show_id)
 
     @staticmethod
-    def _standing(votes, whats_new, topics, fits):
+    def _standing(votes, whats_new, topics, open_to):
         """Settle one clip's votes, where the newest wins if two of them disagree.
 
-        Returns the topics it was liked under, the matching topics it was disliked under
-        and its rating outside topics, which a vote in What's new also sets.
+        Returns the topics it was liked under, the topics in ``open_to`` it was disliked
+        under and its rating outside topics, which a vote in What's new also sets.
         """
         rated = {
             topic["id"]: (votes[topic["id"]]["rating"], votes[topic["id"]]["voted_at"])
@@ -204,7 +206,7 @@ class ShowService:
             [*overall, *([whats_new] if whats_new else [])], key=lambda row: row[1], default=(None, ""),
         )
         liked = {key: at for key, (rating, at) in rated.items() if rating == "up"}
-        disliked = {key: at for key, (rating, at) in rated.items() if rating == "down" and key in fits}
+        disliked = {key: at for key, (rating, at) in rated.items() if rating == "down" and key in open_to}
         if general == "down":
             liked = {key: at for key, at in liked.items() if at > general_at}
             general = None if liked else general
@@ -270,9 +272,11 @@ class ShowService:
                     "rating": None, "vote_topic_id": None,
                 }
                 fits = found[highlight["claim_id"]]
+                # Until a topic is checked, the clip may still fit it, so a dislike still counts.
                 liked, disliked, general = self._standing(
                     votes.get(_clip_key(release, highlight), {}),
-                    ratings.get((release["digest_id"], highlight["claim_id"])), topics, fits,
+                    ratings.get((release["digest_id"], highlight["claim_id"])), topics,
+                    {*fits, *(topic["id"] for topic in missing)},
                 )
                 if general == "down":
                     hidden.append({**clip, "rating": "down"})
@@ -389,16 +393,27 @@ class ShowService:
         return self.get(show_id)
 
     def _contexts(self, release):
-        """Return the transcript around each highlight as {"context": text}, or {} without one."""
+        """Return the transcript around each highlight as {"context": text}.
+
+        A highlight gets {} if the lines it cites are not in the transcript, or if the
+        episode may have been summarized from another one.
+        """
         record = self.library.videos.get(release["source_id"]) or {}
         lines = numbered_lines((record.get("full_transcript") or {}).get("segments") or [])
+        if release["source_fingerprint"] != fingerprint_lines(lines):
+            lines = []
+
+        def around(cited, margin):
+            near = {n for line in cited for n in range(line - margin, line + margin + 1)}
+            return " ".join(line["text"] for line in lines if line["line"] in near)
+
         contexts = []
         for row in release["highlights"]:
-            near = {
-                number for cited in row["evidence_lines"]
-                for number in range(cited - CONTEXT_LINES, cited + CONTEXT_LINES + 1)
-            }
-            text = " ".join(line["text"] for line in lines if line["line"] in near)
+            cited = row["evidence_lines"] if isinstance(row["evidence_lines"], list) else []
+            cited = [n for n in cited if type(n) is int and 1 <= n <= len(lines)]
+            text = around(cited, CONTEXT_LINES)
+            if len(text) > MAX_CONTEXT_CHARS:
+                text = around(cited, 0)[:MAX_CONTEXT_CHARS]
             contexts.append({"context": text} if text else {})
         return contexts
 
@@ -435,6 +450,8 @@ class ShowService:
                 pairs.extend((highlight, number) for number in dict.fromkeys(numbers))
             return pairs
 
+        contexts = self._contexts(release)
+
         def find_pairs():
             return ask_json(
                 self.llm, read_pairs, still_followed, system_prompt=FIND_PROMPT, **request,
@@ -443,14 +460,19 @@ class ShowService:
                     "episode": release["title"],
                     "clips": [
                         {"id": n, "text": row["text"], **context}
-                        for n, (row, context) in enumerate(zip(highlights, self._contexts(release)), 1)
+                        for n, (row, context) in enumerate(zip(highlights, contexts), 1)
                     ],
                 }, ensure_ascii=False),
             )
 
         # The model sometimes finds no topic for any clip of an episode that has some, so an
-        # empty reply is asked for once more. A second empty reply is accepted.
-        pairs = find_pairs() or find_pairs()
+        # empty reply is asked for once more. It stands if the second try finds nothing either.
+        pairs = find_pairs()
+        if not pairs:
+            try:
+                pairs = find_pairs()
+            except TopicError:
+                logger.warning("Keeping an empty result for %s", release["key"], exc_info=True)
         found = {
             topic["id"]: {"name": topic["name"], "rules": MATCH_RULES, "clips": []}
             for topic in topics

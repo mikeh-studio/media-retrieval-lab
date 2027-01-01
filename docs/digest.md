@@ -46,13 +46,15 @@ on, from Ask about a single episode, and from search feedback.
 **Find clips for my topics** sends the highlights, the transcript around each one and
 your topics to the same provider. For each summarized episode, one request reads the
 clips with their transcript and proposes topics, and a second, stricter one checks each
-proposal against the clip's own text. If the first request finds no topic for any clip,
-it is sent once more. Each clip appears once, under its best topic, with a one-line
+proposal against the clip's own text. Checks go out 40 proposals at a time. If the first
+request finds no topic for any clip, it is sent once more, and a request with an unusable
+reply is also repeated once. An episode summarized before its transcript was tracked is
+matched without the transcript. Each clip appears once, under its best topic, with a one-line
 reason. Clips are ordered by relevance, then importance, then date. Highest-rated
 highlights that match no topic appear under **Other highlights**. Results are saved, so
 only new summaries and new or renamed topics are checked later. After an update that
 changes how clips are matched, earlier results leave the page until you choose **Find
-clips for my topics** again. Episodes that fail keep their earlier results, and choosing
+clips for my topics** again. Otherwise, episodes that fail keep their earlier results. Choosing
 **Find clips for my topics** again continues with episodes not checked yet. A model can
 judge the same clip differently from one run to the next, so **Check all clips again**
 replaces the saved results.

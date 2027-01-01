@@ -315,16 +315,77 @@ def test_an_episode_with_no_topics_is_asked_about_once_more(world):
     assert len(world.requests) == 5
 
 
+def _cite(world, *citations, known=True):
+    """Set the lines that episode a's highlights cite, and mark its transcript as known or not."""
+    lines = numbered_lines(world.library.videos["a"]["full_transcript"]["segments"])
+    digest = next(world.digests.directory.glob("digest_*.json"))
+    saved = json.loads(digest.read_text())
+    release = saved["releases"][0]
+    release["source_fingerprint"] = fingerprint_lines(lines) if known else None
+    for row, cited in zip(release["highlights"], citations):
+        row["evidence_lines"] = cited
+    digest.write_text(json.dumps(saved))
+
+
+def _context(world, cited, text="line", known=True):
+    """Return the context sent for one clip that cites these lines of a 40-line transcript."""
+    world.episode("a", ("Fold the bow", 2))
+    world.library.videos["a"]["full_transcript"] = {"segments": [
+        {"start": n, "end": n + 1, "text": f"{text}{n + 1}"} for n in range(40)
+    ]}
+    _cite(world, cited, known=known)
+    world.topics().save({"name": "Folding"})
+    world.replies = [*ONE_CLIP]
+    assert world.shows().match(_show_id(world), {})["unchecked_count"] == 0
+    return world.requests[0]["clips"][0].get("context")
+
+
+@pytest.mark.parametrize("cited", [[41], [0], ["20"], [None], [True], 7, {"20": 1}])
+def test_a_citation_that_is_not_a_line_gets_no_context(world, cited):
+    assert _context(world, cited) is None
+
+
+def test_a_valid_citation_keeps_its_context_beside_a_damaged_one(world):
+    assert _context(world, [1, "20", 41]) == " ".join(f"line{n}" for n in range(1, 14))
+
+
+def test_a_summary_of_an_unknown_transcript_gets_no_context(world):
+    assert _context(world, [20], known=False) is None
+
+
+def test_long_transcript_lines_send_only_the_cited_ones(world):
+    assert _context(world, [20], text="x" * 1000) == "x" * 1000 + "20"
+
+
+def test_one_very_long_line_is_cut(world):
+    assert _context(world, [20], text="x" * 9000) == "x" * 8000
+
+
+def test_an_empty_result_stands_if_the_second_try_is_unusable(world):
+    world.episode("a", ("Fold the bow", 2))
+    world.topics().save({"name": "Folding"})
+    world.replies = [_found([]), "not json", "not json"]
+    page = world.shows().match(_show_id(world), {})
+    assert page["unchecked_count"] == 0 and page["topics"][0]["clips"] == []
+
+
+def test_the_prompts_carry_the_rules_that_were_measured(world):
+    world.episode("a", ("Fold the bow", 2))
+    world.topics().save({"name": "Folding"})
+    world.replies = [*ONE_CLIP]
+    world.shows().match(_show_id(world), {})
+    find, check = (" ".join(prompt.split()) for prompt in world.prompts)
+    assert "include a topic whenever it may fit" in find and '"context"' in find
+    assert "what near misses share with it without belonging" in check
+    assert "someone who follows only this topic would want to play it" in check
+
+
 def test_only_the_first_request_gets_the_transcript_around_each_clip(world):
     world.episode("a", ("Fold the bow", 2), ("Glue the hull", 2))
     world.library.videos["a"]["full_transcript"] = {"segments": [
         {"start": n, "end": n + 1, "text": f"line{n + 1}"} for n in range(40)
     ]}
-    digest = next(world.digests.directory.glob("digest_*.json"))
-    saved = json.loads(digest.read_text())
-    saved["releases"][0]["highlights"][0]["evidence_lines"] = [20, 21]
-    saved["releases"][0]["highlights"][1]["evidence_lines"] = [99]
-    digest.write_text(json.dumps(saved))
+    _cite(world, [20, 21], [41])
     for name in ("Folding", "Glue"):
         world.topics().save({"name": name})
     world.replies = [_found([1, 2], [2]), _checked(3, 0, 2)]
@@ -798,6 +859,20 @@ def test_the_newest_of_two_opposite_votes_counts(glued):
     # Hiding it from a topic is newer than liking it in general.
     assert _placed(_vote(glued, clip, "down", first)) == ("Glue", None, [first])
     assert _placed(_vote(glued, clip, "down", glued.second)) == (None, None, [first, glued.second])
+
+
+def test_a_dislike_holds_while_its_topic_waits_to_be_checked_again(glued):
+    _vote(glued, glued.clip, "down", glued.first)
+    _vote(glued, glued.clip, "down", glued.second)
+    path = glued.shows().path
+    path.write_text(path.read_text().replace('"rules"', '"older_rules"'))
+    page = glued.shows().get(_show_id(glued))
+    assert page["unchecked_count"] == 1
+    assert _placed(page) == (None, None, [glued.first, glued.second])
+    glued.replies = ["not json", "not json"]
+    with pytest.raises(TopicError):
+        glued.shows().match(_show_id(glued), {})
+    assert _placed(glued.shows().get(_show_id(glued))) == (None, None, [glued.first, glued.second])
 
 
 def test_a_dislike_stops_counting_when_the_clip_no_longer_fits(glued):
