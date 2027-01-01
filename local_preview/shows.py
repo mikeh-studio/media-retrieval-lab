@@ -24,7 +24,7 @@ MAX_REASON_CHARS = 300
 PAIRS_PER_REQUEST = 40
 # Transcript lines sent on either side of the lines a clip was summarized from.
 CONTEXT_LINES = 12
-# Only transcripts with unusually long lines reach this. They send just the cited lines.
+# Above this, for very long lines or many scattered ones, only the cited lines are sent.
 MAX_CONTEXT_CHARS = 8000
 # Raise this when a prompt or its input changes, so that saved results are checked again.
 MATCH_RULES = 2
