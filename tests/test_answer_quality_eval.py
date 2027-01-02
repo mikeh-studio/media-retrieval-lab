@@ -333,22 +333,98 @@ def test_search_answer_path_uses_every_routed_passage(monkeypatch):
     monkeypatch.setattr(answer_runner, "retrieve_case", lambda *_a, **_k: {
         "results": rows, "retrieval_mode": "hybrid", "details": {"duration_ms": 0.1},
     })
+    first, quick_searches = [], []
+
+    def quick_search(question, **kwargs):
+        quick_searches.append(kwargs)
+        return {"results": first}
+
+    monkeypatch.setattr(service, "retrieve", quick_search)
 
     def ask():
         return answer_runner._in_process_ask(
             service, None, {}, "Who?", "en", provider="codex_cli", model="gpt-6-luna",
-            top_k=20, answer_path="search",
+            top_k=20, answer_path="search", retrieval_mode="lexical",
         )
 
     answer = ask()
+    assert quick_searches[-1]["retrieval_mode"] == "lexical"
     question, sources, options = service.calls[-1]
     assert question == "Who?" and [row["text"] for row in sources] == ["Second", "First"]
     assert options["strict_evidence"] is True and options["max_output_tokens"] == 800
     assert answer["timings"]["retrieve_ms"] == 0.1 and answer["result_count"] == 2
 
+    # The page's quick first results stay on top, as the reader sees them.
+    first.append({"video_id": "vid", "chunk_index": 0})
+    ask()
+    assert [row["text"] for row in service.calls[-1][1]] == ["First", "Second"]
+
+    # Nothing new from the routed search leaves the first results as they were.
+    first.append({"video_id": "vid", "chunk_index": 1})
+    first.reverse()
+    ask()
+    assert [row["text"] for row in service.calls[-1][1]] == ["Second", "First"]
     rows.clear()
     ask()
+    assert [row["text"] for row in service.calls[-1][1]] == ["Second", "First"]
+
+    first.clear()
+    ask()
     assert service.calls[-1][1] == []
+
+
+def test_search_additions_drop_other_languages_when_translation_failed():
+    rows = [{"video_id": "ja", "chunk_index": 0, "language": "ja"},
+            {"video_id": "en", "chunk_index": 0, "language": "en"}]
+
+    def additions(error, first=()):
+        expansion = {"query_language": "en", "error": error}
+        return answer_runner._search_page_additions(
+            first, {"results": rows, "details": {"video_routing": {"query_expansion": expansion}}},
+        )
+
+    assert additions(None) == rows
+    assert additions("no key") == rows[1:]
+    assert additions("no key", first=rows[1:]) == []
+
+
+def test_search_answer_path_detects_the_question_language(monkeypatch):
+    from tests.test_evidence_workspace import FakeService
+
+    routed = []
+
+    def retrieve_case(_service, case, *_a, **_k):
+        routed.append(case["language"])
+        return {"results": [], "retrieval_mode": "hybrid", "details": {"duration_ms": 0.1}}
+
+    service = FakeService()
+    monkeypatch.setattr(answer_runner, "retrieve_case", retrieve_case)
+    monkeypatch.setattr(service, "retrieve", lambda *_a, **_k: {"results": []})
+    monkeypatch.setattr(service, "_infer_query_language", lambda _question: "ja")
+    answer_runner._in_process_ask(
+        service, None, {}, "Who?", "en", provider="codex_cli", model="gpt-6-luna",
+        answer_path="search",
+    )
+    assert routed == ["ja"]
+
+
+@pytest.mark.parametrize("path, expected", [("ask", 3), ("search", 5)])
+def test_video_limit_follows_the_answer_path(monkeypatch, tmp_path, path, expected):
+    seen = {}
+
+    def stop(*_args):
+        raise ContractError("stop before loading the library")
+
+    monkeypatch.setattr(answer_runner, "partial", lambda _run, **kwargs: seen.update(kwargs["config"]["ask"]))
+    monkeypatch.setattr(answer_runner, "check_output", stop)
+    args = answer_runner._parser().parse_args([
+        "run", "--manifest", str(tmp_path / "m.json"), "--out", str(tmp_path / "out"),
+        "--library", str(tmp_path), "--top-k", "20", "--ask-provider", "codex_cli",
+        "--ask-model", "gpt-6-luna", "--answer-path", path,
+    ])
+    with pytest.raises(ContractError, match="stop before"):
+        answer_runner._run(args, {}, {}, "", "dev")
+    assert seen["video_top_k"] == expected
 
 
 def test_search_answer_path_requires_the_in_process_library(tmp_path):

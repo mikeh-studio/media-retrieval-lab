@@ -43,13 +43,48 @@ function formatCost(cost) {
   const scale = 10 ** digits;
   return `$${(Math.ceil(cost * scale - 1e-9) / scale).toFixed(digits)}`;
 }
-function translationNote(response) {
-  const expansion =
-    response?.retrieval_details?.video_routing?.query_expansion;
-  if (expansion?.translation_applied) return "Improved with a translated query";
-  if (expansion?.error)
-    return "Translation failed. Results use your original query.";
-  return "Searched across languages.";
+const LANGUAGE_NAMES = { en: "English", ja: "Japanese" };
+function passageDomId(id) {
+  return `passage-${id.replace(/[^\w-]/g, "-")}`;
+}
+// A passage can also appear in another passage's surrounding transcript.
+function contextDomId(parent, id) {
+  return `${passageDomId(parent)}-context-${passageDomId(id)}`;
+}
+function plural(count, noun) {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
+function range(row) {
+  return formatRange(row.start_seconds ?? row.start, row.end_seconds ?? row.end);
+}
+// Words, or character pairs for Japanese, that hint which lines back a sentence.
+function terms(text) {
+  const value = String(text || "").toLowerCase();
+  const pairs = (value.match(/[\u3040-\u30ff\u4e00-\u9fff]+/g) || []).flatMap(
+    (part) => Array.from({ length: part.length - 1 }, (_, i) => part.slice(i, i + 2)),
+  );
+  return new Set([...(value.match(/[a-z0-9]{4,}/g) || []), ...pairs]);
+}
+const EXCERPT_LENGTH = 240;
+// The part of a passage that shares the most words with the sentences citing it.
+function excerpt(text, sentences) {
+  const value = String(text || "").trim();
+  if (value.length <= EXCERPT_LENGTH) return value;
+  const wanted = [...terms(sentences)];
+  let best = 0;
+  let bestScore = 0;
+  for (let start = 0; start < value.length - EXCERPT_LENGTH / 2; start += 20) {
+    const part = value.slice(start, start + EXCERPT_LENGTH).toLowerCase();
+    const score = wanted.filter((term) => part.includes(term)).length;
+    if (score > bestScore) [best, bestScore] = [start, score];
+  }
+  // Start and end on a word where the text has spaces.
+  const from = best && value.slice(best - 1, best + 30).search(/\s/);
+  const start = from > 0 ? best + from : best;
+  let end = Math.min(value.length, start + EXCERPT_LENGTH);
+  const space = value.lastIndexOf(" ", end);
+  if (end < value.length && space > end - 30) end = space;
+  return `${start ? "…" : ""}${value.slice(start, end).trim()}${end < value.length ? "…" : ""}`;
 }
 
 export function FindWorkspace() {
@@ -84,6 +119,8 @@ export function FindWorkspace() {
   const touched = useRef(false);
   const estimateRef = useRef(null);
   const answerRef = useRef(null);
+  const citationRef = useRef(null);
+  const removed = useRef(new Set());
   useEffect(() => {
     (answer
       ? answerRef.current
@@ -118,6 +155,7 @@ export function FindWorkspace() {
     setError("");
     setLoading(false);
     if (clearRows) {
+      removed.current.clear();
       setRows([]);
       setSelected([]);
       setContexts({});
@@ -148,7 +186,7 @@ export function FindWorkspace() {
       );
     } catch (_) {}
   }
-  function snapshotFor(config, found) {
+  function snapshotFor(config, found, first) {
     return apiRequest("/v1/evidence/snapshots", {
       method: "POST",
       body: {
@@ -158,6 +196,7 @@ export function FindWorkspace() {
           : videos.map((v) => String(v.video_id)),
         config,
         passages: found.map(ref),
+        first_passages: first?.map(ref),
       },
     });
   }
@@ -167,6 +206,16 @@ export function FindWorkspace() {
     setRows(passages);
     setSelected(passages.map(key));
     setActive(passages.length ? key(passages[0]) : "");
+  }
+  // Adds passages below the ones already shown. New ones start selected, unless
+  // the reader removed them from surrounding transcript; earlier choices stay.
+  function addPassages(snap, shown) {
+    const before = new Set(shown.map(key));
+    const added = snap.passages.map(key).filter((id) => !before.has(id) && !removed.current.has(id));
+    setSnapshot(snap);
+    setRows(snap.passages);
+    setSelected((prev) => [...new Set([...prev, ...added])]);
+    setActive((prev) => prev || key(snap.passages[0]));
   }
   async function search(e) {
     e.preventDefault();
@@ -183,6 +232,7 @@ export function FindWorkspace() {
       k: Number(run.k),
       feedback_tuning: false,
     };
+    let shown = [];
     try {
       const response = await apiRequest("/v1/search", { method: "POST", body });
       if (rev !== revision.current) return;
@@ -194,6 +244,7 @@ export function FindWorkspace() {
       if (found.length) {
         const snap = await snapshotFor(body, found);
         if (rev !== revision.current) return;
+        shown = snap.passages || [];
         show(snap);
       }
     } catch (err) {
@@ -202,10 +253,10 @@ export function FindWorkspace() {
     } finally {
       if (rev === revision.current) setLoading(false);
     }
-    if (run.acrossLanguages) await improve(body, rev);
+    if (run.acrossLanguages) await improve(body, rev, shown);
   }
-  async function improve(first, rev) {
-    setImprovement({ note: "Improving results across languages…" });
+  async function improve(first, rev, shown) {
+    setImprovement({ note: "Looking for more passages in every language…" });
     try {
       const { provider, model } = await usablePreferences();
       if (rev !== revision.current) return;
@@ -218,29 +269,48 @@ export function FindWorkspace() {
       };
       const response = await apiRequest("/v1/search", { method: "POST", body });
       if (rev !== revision.current) return;
-      const found = resultsOf(response);
-      if (!found.length) {
-        setImprovement({ note: "No further results across languages." });
+      const expansion =
+        response?.retrieval_details?.video_routing?.query_expansion;
+      // Without a translation, matches in another language are mostly noise.
+      const failed = Boolean(expansion?.error);
+      const found = resultsOf(response).filter(
+        (row) => !failed || row.language === expansion.query_language,
+      );
+      const before = new Set(shown.map(key));
+      const count = found.filter((row) => !before.has(key(row))).length;
+      const note = failed
+        ? `Couldn't translate your question, so only ${LANGUAGE_NAMES[expansion.query_language] || "same-language"} passages were added.`
+        : count
+          ? `Added ${plural(count, "passage")}.`
+          : "No more passages found.";
+      if (!count) {
+        setImprovement({
+          note: failed ? "Couldn't translate your question. Showing the first results." : note,
+        });
         return;
       }
-      const snap = await snapshotFor(body, found);
+      const snap = await snapshotFor(body, found, shown);
       if (rev !== revision.current) return;
-      const note = translationNote(response);
       if (touched.current) {
-        setImprovement({ note: "Improved results are ready.", ready: { snap, note } });
+        setImprovement({
+          note: failed
+            ? "Couldn't translate your question. More passages in its language are ready."
+            : "More passages are ready.",
+          ready: { snap, note, shown, count },
+        });
         return;
       }
-      show(snap);
+      addPassages(snap, shown);
       setImprovement({ note });
     } catch (_) {
       if (rev === revision.current)
         setImprovement({
-          note: "Could not improve results across languages. Showing the first results.",
+          note: "Couldn't look for more passages. Showing the first results.",
         });
     }
   }
-  function showImproved() {
-    const { snap, note } = improvement.ready;
+  function showMore() {
+    const { snap, note, shown } = improvement.ready;
     action.current += 1;
     setLoading(false);
     setDraft(null);
@@ -248,9 +318,7 @@ export function FindWorkspace() {
     setAnswer(null);
     setAck(false);
     setError("");
-    setContexts({});
-    setExpandedContexts({});
-    show(snap);
+    addPassages(snap, shown);
     setImprovement({ note });
   }
   function toggle(row) {
@@ -261,6 +329,8 @@ export function FindWorkspace() {
     setEstimate(null);
     setAnswer(null);
     setAck(false);
+    if (selected.includes(key(row))) removed.current.add(key(row));
+    else removed.current.delete(key(row));
     setSelected((prev) =>
       prev.includes(key(row))
         ? prev.filter((x) => x !== key(row))
@@ -404,31 +474,115 @@ export function FindWorkspace() {
     row.video_title ||
     videos.find((v) => String(v.video_id) === String(row.video_id))?.title ||
     row.video_id;
-  function passage(row, index, neighbor = false) {
+  const numberOf = (id) => rows.findIndex((row) => key(row) === id) + 1;
+  // Opens the passage's surrounding transcript first when it sits in there.
+  function readPassage(id) {
+    const parent = numberOf(id)
+      ? null
+      : Object.keys(contexts).find((x) => contexts[x]?.some((r) => key(r) === id));
+    if (parent) setExpandedContexts((prev) => ({ ...prev, [parent]: true }));
+    else setActive(id);
+    requestAnimationFrame(() => {
+      const target = document.getElementById(
+        parent ? contextDomId(parent, id) : passageDomId(id),
+      );
+      target?.scrollIntoView({ block: "start" });
+      target?.focus({ preventScroll: true });
+    });
+  }
+  function backToAnswer() {
+    const citation = citationRef.current?.isConnected ? citationRef.current : null;
+    const target = citation || answerRef.current;
+    target?.scrollIntoView({ block: citation ? "center" : "start" });
+    target?.focus({ preventScroll: true });
+  }
+  // The answer numbers passages by their place in the selection; show the
+  // numbers used in the list instead.
+  const cited = (number) => {
+    const row = estimate?.snapshot?.passages?.[Number(number) - 1];
+    return row ? { row, id: key(row), label: numberOf(key(row)) || "context" } : null;
+  };
+  function withCitations(text, doubtful = []) {
+    let position = -1;
+    return String(text || "")
+      .split(/(\[\d+\])/)
+      .map((part, i, parts) => {
+        if (!/^\[\d+\]$/.test(part)) return part;
+        position += 1;
+        const source = cited(part.slice(1, -1));
+        const last = !/^\s*$/.test(parts[i + 1]) || i + 2 >= parts.length;
+        return (
+          <React.Fragment key={i}>
+            {source ? (
+              <button
+                type="button"
+                className="workspace-citation"
+                aria-label={`Read passage ${source.label}, ${title(source.row)}, ${range(source.row)}`}
+                onClick={(e) => {
+                  citationRef.current = e.currentTarget;
+                  readPassage(source.id);
+                }}
+              >
+                [{source.label}]
+              </button>
+            ) : (
+              part
+            )}
+            {last && doubtful.includes(position) ? (
+              <span className="workspace-doubt">
+                {" "}
+                Check this source. It may not support this sentence.
+              </span>
+            ) : null}
+          </React.Fragment>
+        );
+      });
+  }
+  function sentencesCiting(number) {
+    return String(answer?.answer || "")
+      .split(/(?<=\])(?!\s*\[)/)
+      .filter((part) => part.includes(`[${number}]`))
+      .join(" ");
+  }
+  const queryLanguage = snapshot?.query_language;
+  // Where the trailing run of passages in another language starts.
+  let otherFrom = rows.length;
+  while (
+    queryLanguage &&
+    otherFrom > 0 &&
+    rows[otherFrom - 1].language &&
+    rows[otherFrom - 1].language !== queryLanguage
+  )
+    otherFrom -= 1;
+  const otherLabel = `In ${
+    [...new Set(rows.slice(otherFrom).map((row) => LANGUAGE_NAMES[row.language]))]
+      .filter(Boolean)
+      .join(" and ") || "other languages"
+  }`;
+  const startsSource = (i) =>
+    i === 0 ||
+    i === otherFrom ||
+    String(rows[i - 1].video_id) !== String(rows[i].video_id);
+  function passage(row, index, parent = null) {
     const id = key(row);
     const url = safeExternalUrl(row.url);
     return (
       <article
         className="workspace-passage"
-        key={`${neighbor ? "neighbor-" : ""}${id}`}
-        id={`passage-${id.replace(/[^\w-]/g, "-")}`}
+        key={`${parent ? "neighbor-" : ""}${id}`}
+        id={parent ? contextDomId(parent, id) : passageDomId(id)}
+        tabIndex={-1}
       >
         <div className="workspace-passage-head">
-          <strong>{neighbor ? "Context" : index + 1}</strong>
+          <strong>{parent ? "Context" : index + 1}</strong>
           <span>
             {url ? (
               <a href={url} target="_blank" rel="noreferrer">
-                {formatRange(
-                  row.start_seconds ?? row.start,
-                  row.end_seconds ?? row.end,
-                )}{" "}
+                {range(row)}{" "}
                 ↗
               </a>
             ) : (
-              formatRange(
-                row.start_seconds ?? row.start,
-                row.end_seconds ?? row.end,
-              )
+              range(row)
             )}
           </span>
           <label>
@@ -445,10 +599,7 @@ export function FindWorkspace() {
               href={url}
               target="_blank"
               rel="noreferrer"
-              aria-label={`Open ${title(row)} at ${formatRange(
-                row.start_seconds ?? row.start,
-                row.end_seconds ?? row.end,
-              )}`}
+              aria-label={`Open ${title(row)} at ${range(row)}`}
             >
               ▷ Open video at timestamp ↗
             </a>
@@ -458,7 +609,7 @@ export function FindWorkspace() {
           Speaker not identified · Original transcript
         </p>
         <p className="workspace-transcript">{row.text}</p>
-        {!neighbor ? (
+        {!parent ? (
           <div>
             <button
               type="button"
@@ -474,7 +625,7 @@ export function FindWorkspace() {
             {expandedContexts[id] ? (
               <div className="workspace-context">
                 {contexts[id].length ? (
-                  contexts[id].map((r, i) => passage(r, i, true))
+                  contexts[id].map((r, i) => passage(r, i, id))
                 ) : (
                   <p>No surrounding transcript available.</p>
                 )}
@@ -594,7 +745,12 @@ export function FindWorkspace() {
               onChange={(e) => setFilter(e.target.value)}
               placeholder="Search sources"
             />
-            <button type="button" onClick={() => changeScope([])}>
+            <button
+              className="btn secondary"
+              type="button"
+              disabled={!scope.length}
+              onClick={() => changeScope([])}
+            >
               Search all indexed videos
             </button>
             {videos
@@ -637,9 +793,10 @@ export function FindWorkspace() {
           <button
             className="btn secondary"
             type="button"
-            onClick={showImproved}
+            disabled={loading}
+            onClick={showMore}
           >
-            Show improved results
+            Add {plural(improvement.ready.count, "passage")}
           </button>
         ) : null}
       </div>
@@ -651,35 +808,30 @@ export function FindWorkspace() {
             </h2>
             {rows.map((r, i) => (
               <React.Fragment key={key(r)}>
-                {(i === 0 ||
-                  String(rows[i - 1].video_id) !== String(r.video_id)) && (
+                {i === otherFrom ? (
+                  <p className="workspace-language">{otherLabel}</p>
+                ) : null}
+                {startsSource(i) && (
                   <h3 className="workspace-sidebar-source" title={title(r)}>
                     {title(r)}
                   </h3>
                 )}
                 <a
                   className={active === key(r) ? "active" : ""}
-                  href={`#passage-${key(r).replace(/[^\w-]/g, "-")}`}
-                  aria-label={`Passage ${i + 1}, ${title(r)}, ${formatRange(
-                    r.start_seconds ?? r.start,
-                    r.end_seconds ?? r.end,
-                  )}: ${String(r.text || "").slice(0, 100)}`}
+                  href={`#${passageDomId(key(r))}`}
+                  aria-label={`Passage ${i + 1}, ${title(r)}, ${range(r)}: ${String(r.text || "").slice(0, 100)}`}
                   onClick={(e) => {
                     e.preventDefault();
+                    touched.current = true;
                     setActive(key(r));
                     document
-                      .getElementById(
-                        `passage-${key(r).replace(/[^\w-]/g, "-")}`,
-                      )
+                      .getElementById(passageDomId(key(r)))
                       ?.scrollIntoView({ behavior: "smooth", block: "start" });
                   }}
                 >
                   <strong>
                     {i + 1} ·{" "}
-                    {formatRange(
-                      r.start_seconds ?? r.start,
-                      r.end_seconds ?? r.end,
-                    )}
+                    {range(r)}
                   </strong>
                   <span>{String(r.text || "").slice(0, 100)}…</span>
                 </a>
@@ -695,8 +847,10 @@ export function FindWorkspace() {
               <h2>Original passages</h2>
               {rows.map((r, i) => (
                 <React.Fragment key={key(r)}>
-                  {(i === 0 ||
-                    String(rows[i - 1].video_id) !== String(r.video_id)) && (
+                  {i === otherFrom ? (
+                    <p className="workspace-language">{otherLabel}</p>
+                  ) : null}
+                  {startsSource(i) && (
                     <h3 className="workspace-reading-source">{title(r)}</h3>
                   )}
                   {passage(r, i)}
@@ -761,12 +915,16 @@ export function FindWorkspace() {
                     aria-live="polite"
                     data-testid="answer-stream"
                   >
-                    {draft}
+                    {draft ? withCitations(draft) : draft}
                   </p>
                 </section>
               ) : null}
               {answer ? (
-                <section className="workspace-answer" ref={answerRef}>
+                <section
+                  className="workspace-answer"
+                  ref={answerRef}
+                  tabIndex={-1}
+                >
                   <h2>Answer from selected passages</h2>
                   <p data-testid="answer-status" role="status">
                     {answer.status === "answered"
@@ -780,9 +938,9 @@ export function FindWorkspace() {
                       ? ` · Confidence: ${answer.confidence}`
                       : ""}
                   </p>
-                  <p>
+                  <p className="workspace-answer-text">
                     {typeof answer.answer === "string"
-                      ? answer.answer
+                      ? withCitations(answer.answer, answer.doubtful_markers)
                       : JSON.stringify(answer.answer || answer)}
                   </p>
                   {Array.isArray(answer.warnings) && answer.warnings.length ? (
@@ -802,28 +960,41 @@ export function FindWorkspace() {
                       Retry generation
                     </button>
                   ) : null}
-                  {Array.isArray(answer.citations)
-                    ? answer.citations.map((c, i) => (
-                        <p key={i}>
-                          {c.url && safeExternalUrl(c.url) ? (
-                            <a href={c.url} target="_blank" rel="noreferrer">
-                              {c.video_title ||
-                                c.video_id ||
-                                `Citation ${i + 1}`}{" "}
-                              {c.timestamp_range_label || ""}
-                            </a>
-                          ) : (
-                            c.video_title || c.video_id || `Citation ${i + 1}`
-                          )}{" "}
-                          {c.text || ""}
-                        </p>
-                      ))
-                    : null}
+                  {Array.isArray(answer.citations) && answer.citations.length ? (
+                    <ul className="workspace-sources">
+                      {answer.citations.map((c, i) => {
+                        const source = cited(c.citation_id);
+                        const name = `${c.video_title || c.video_id || `Citation ${i + 1}`} ${c.timestamp_range_label || ""}`;
+                        return (
+                          <li key={i}>
+                            {source ? `[${source.label}] ` : ""}
+                            {c.url && safeExternalUrl(c.url) ? (
+                              <a href={c.url} target="_blank" rel="noreferrer">
+                                {name}
+                              </a>
+                            ) : (
+                              name
+                            )}
+                            <p>{excerpt(c.text, sentencesCiting(c.citation_id))}</p>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  ) : null}
                 </section>
               ) : null}
             </div>
             <footer>
-              <span>{selected.length} passages selected</span>
+              <span>{plural(selected.length, "passage")} selected</span>
+              {answer ? (
+                <button
+                  className="workspace-link"
+                  type="button"
+                  onClick={backToAnswer}
+                >
+                  Back to answer
+                </button>
+              ) : null}
               <button
                 className="btn"
                 disabled={!selected.length || loading}

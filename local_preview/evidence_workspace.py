@@ -2,11 +2,15 @@
 
 import hashlib
 import json
+import logging
 import math
 from copy import deepcopy
 
 from local_preview import cli_llm
+from local_preview.citation_check import doubtful_markers
 from local_preview.llm_models import estimate_cost
+
+logger = logging.getLogger(__name__)
 
 
 def _digest(value):
@@ -18,6 +22,25 @@ def _digest(value):
         allow_nan=False,
     ).encode()
     return hashlib.sha256(encoded).hexdigest()
+
+
+# How many first results keep their place when the wider search adds to them, so
+# the passage being read does not move.
+PINNED_RESULTS = 2
+
+
+def page_order(first, improved, query_language):
+    """Merge the quick first results with the wider search's, for reading.
+
+    The first results stay on top, then passages in the question's language,
+    then the rest. Rank order is kept within each part.
+    """
+    own = [row for row in improved if row.get("language") == query_language]
+    other = [row for row in improved if row.get("language") != query_language]
+    merged = {}
+    for row in [*first[:PINNED_RESULTS], *own, *first[PINNED_RESULTS:], *other]:
+        merged.setdefault(row["id"], row)
+    return list(merged.values())
 
 
 class EvidenceWorkspace:
@@ -55,6 +78,24 @@ class EvidenceWorkspace:
         )
         return row
 
+    def _rows(self, refs, fingerprints):
+        rows, seen = [], set()
+        for ref in refs:
+            if (
+                not isinstance(ref, dict)
+                or not isinstance(ref.get("video_id"), str)
+                or ref.get("video_id") not in fingerprints
+            ):
+                raise ValueError("Passage is outside the selected source scope.")
+            row = self._row(ref["video_id"], ref.get("chunk_index"))
+            if "text" in ref and ref["text"] != row["text"]:
+                raise ValueError("Supplied passage text does not match the source.")
+            if row["id"] in seen:
+                raise ValueError("Duplicate passage.")
+            seen.add(row["id"])
+            rows.append(row)
+        return rows
+
     def create(self, body):
         query = body.get("query")
         ids = body.get("video_ids")
@@ -71,21 +112,17 @@ class EvidenceWorkspace:
         if not isinstance(refs, list) or not refs or len(refs) > 100:
             raise ValueError("passages must contain 1 to 100 canonical references.")
         fingerprints = {vid: self._fingerprint(vid) for vid in ids}
-        rows, seen = [], set()
-        for ref in refs:
-            if (
-                not isinstance(ref, dict)
-                or not isinstance(ref.get("video_id"), str)
-                or ref.get("video_id") not in fingerprints
-            ):
-                raise ValueError("Passage is outside the selected source scope.")
-            row = self._row(ref["video_id"], ref.get("chunk_index"))
-            if "text" in ref and ref["text"] != row["text"]:
-                raise ValueError("Supplied passage text does not match the source.")
-            if row["id"] in seen:
-                raise ValueError("Duplicate passage.")
-            seen.add(row["id"])
-            rows.append(row)
+        first_refs = body.get("first_passages")
+        if first_refs is not None and (
+            not isinstance(first_refs, list) or len(first_refs) > 100
+        ):
+            raise ValueError("first_passages must list up to 100 canonical references.")
+        rows = self._rows(refs, fingerprints)
+        query_language = self.service._infer_query_language(query)
+        if first_refs is not None:
+            rows = page_order(
+                self._rows(first_refs, fingerprints), rows, query_language
+            )
         config = body.get("config") or {}
         if not isinstance(config, dict):
             raise ValueError("config must be an object.")
@@ -110,6 +147,7 @@ class EvidenceWorkspace:
         }
         snapshot_id = _digest(snapshot)
         snapshot["snapshot_id"] = snapshot_id
+        snapshot["query_language"] = query_language
         if sum(len(row["text"]) for row in rows) > 2_000_000:
             raise ValueError("Selected evidence is too large.")
         if snapshot_id not in self.snapshots and len(self.snapshots) >= 50:
@@ -240,7 +278,23 @@ class EvidenceWorkspace:
             "snapshot_id": snapshot["snapshot_id"],
             "passage_ids": body["passage_ids"],
             **result,
+            "doubtful_markers": self._doubtful_markers(result, rows),
         }
+
+    def _doubtful_markers(self, result, rows):
+        if result.get("status") != "answered":
+            return []
+        try:
+            return doubtful_markers(
+                result["answer"],
+                rows,
+                library=self.service.engine.library,
+                tokenize=self.service._tokenize_for_lexical,
+            )
+        except Exception:
+            # A hint must never cost the reader a finished, paid-for answer.
+            logger.exception("Could not check the answer's citations")
+            return []
 
 
 def settings(service, model_options):

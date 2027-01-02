@@ -45,7 +45,7 @@ from local_preview.evidence_selection import EVIDENCE_OPTIONS
 from local_preview.evidence_workspace import EvidenceWorkspace
 from local_preview.label_drafts import LabelDraftError, LabelDraftService
 from local_preview.local_files import json_bytes, write_atomic
-from local_preview.services.search import MAX_ASK_K
+from local_preview.services.search import DEFAULT_VIDEO_ROUTING_TOP_K, MAX_ASK_K
 
 
 def _render(result):
@@ -132,7 +132,9 @@ def _parser():
                                  default="multi_vector")
             command.add_argument("--top-k", type=int,
                                  help="Answer chunk limit (required with --library, loopback default 8)")
-            command.add_argument("--video-top-k", type=int, default=3)
+            command.add_argument("--video-top-k", type=int,
+                                 help="Routed source limit (default 3, or the page's "
+                                      f"{DEFAULT_VIDEO_ROUTING_TOP_K} with --answer-path search)")
             command.add_argument("--agentic", action="store_true")
             command.add_argument(
                 "--answer-path", choices=("ask", "search"), default="ask",
@@ -235,20 +237,37 @@ def _llm(args, *, service=None):
     return llm
 
 
-def _search_page_answer(service, question, retrieve, *, provider, model):
+def _search_page_additions(first, retrieval):
+    """The routed passages the Search page adds to its first results (``improve`` in find.jsx)."""
+    expansion = (retrieval["details"].get("video_routing") or {}).get("query_expansion") or {}
+    rows = retrieval["results"]
+    if expansion.get("error"):
+        rows = [row for row in rows if row.get("language") == expansion.get("query_language")]
+    shown = {(row["video_id"], row["chunk_index"]) for row in first}
+    # With nothing new to add, the page leaves its list alone.
+    if all((row["video_id"], row["chunk_index"]) in shown for row in rows):
+        return []
+    return rows
+
+
+def _search_page_answer(service, question, retrieve, *, provider, model, **first_search):
     """Answer as the Search page does when every result stays selected."""
     with AskTelemetry() as trace:
+        # The page shows a quick search first and adds the routed passages to it.
+        first = service.retrieve(question, k=5, feedback_tuning=False, **first_search)["results"]
         retrieval = retrieve()
         retrieved_at = time.perf_counter()
-        rows = retrieval["results"]
-        if rows:
+        added = _search_page_additions(first, retrieval)
+        if first or added:
             workspace = EvidenceWorkspace(service)
+            refs = lambda rows: [
+                {"video_id": row["video_id"], "chunk_index": row["chunk_index"]} for row in rows
+            ]
             snapshot = workspace.create({
                 "query": question,
-                "video_ids": list(dict.fromkeys(row["video_id"] for row in rows)),
-                "passages": [
-                    {"video_id": row["video_id"], "chunk_index": row["chunk_index"]} for row in rows
-                ],
+                "video_ids": list(dict.fromkeys(row["video_id"] for row in [*first, *added])),
+                **({"passages": refs(added), "first_passages": refs(first)}
+                   if added else {"passages": refs(first)}),
             })
             request = {
                 "snapshot_id": snapshot["snapshot_id"],
@@ -274,6 +293,10 @@ def _in_process_ask(
     """Run the production retrieval and grounding methods without HTTP."""
     from local_preview.services.ask import answer_retrieval
 
+    if answer_path == "search":
+        # The page sends no language, so the server works it out from the question.
+        language = service._infer_query_language(question)
+
     def retrieve():
         if video_routing == "multi_vector":
             if video_top_k is not None:
@@ -292,6 +315,8 @@ def _in_process_ask(
     if answer_path == "search":
         retrieval, answer = _search_page_answer(
             service, question, retrieve, provider=provider, model=model,
+            **{key: retrieval_settings[key] for key in ("retrieval_mode", "retrieval_profile")
+               if key in retrieval_settings},
         )
     else:
         retrieval, answer = answer_retrieval(
@@ -370,13 +395,16 @@ def _run(args, all_gold, gold, digest, split):
     ):
         raise ContractError("In-process Ask requires explicit --ask-provider, --ask-model and --top-k")
     top_k = 8 if args.top_k is None else args.top_k
-    if not 1 <= args.port <= 65535 or not 1 <= top_k <= MAX_ASK_K or not 1 <= args.video_top_k <= 10:
+    video_top_k = args.video_top_k
+    if video_top_k is None:
+        video_top_k = DEFAULT_VIDEO_ROUTING_TOP_K if args.answer_path == "search" else 3
+    if not 1 <= args.port <= 65535 or not 1 <= top_k <= MAX_ASK_K or not 1 <= video_top_k <= 10:
         raise ContractError("Invalid port, top-k or video-top-k")
     ask_settings = {
         "provider": args.ask_provider or "codex_cli",
         "model": args.ask_model.strip() if args.library else args.ask_model,
         "retrieval_mode": args.retrieval_mode, "retrieval_profile": args.retrieval_profile,
-        "video_routing": args.video_routing, "top_k": top_k, "video_top_k": args.video_top_k,
+        "video_routing": args.video_routing, "top_k": top_k, "video_top_k": video_top_k,
         "agentic": args.agentic, "reranker": "none",
     }
     config = {

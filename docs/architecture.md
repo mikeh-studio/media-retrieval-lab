@@ -36,6 +36,11 @@ Find retrieves ranked passages through `POST /v1/search`. Search defaults to Fin
 It shows single-pass hybrid results first, then sends the query again with
 `"video_routing": "multi_vector"`, which translates it for each library language,
 picks sources and returns up to 20 passages. `video_ids` limits every stage.
+The snapshot request sends the first results as `first_passages`, and the server
+adds the routed passages to them: the first two stay on top, then passages in the
+question's language, then the rest under a language heading. If translation
+fails, only passages in the question's language are added. If the reader has
+already started choosing passages, they are added only when asked for.
 The reader expands original canonical passages and neighboring context. Reading
 a neighbor does not select it; collapsing it does not discard an explicit
 selection. Library handoff retains source scope.
@@ -46,6 +51,14 @@ passages; answers use that selection without a fresh retrieval or fallback video
 Deleted/reindexed sources and changed provider/model/language/budget invalidate
 the selection or estimate. Issued citations are resolved to canonical text and
 timestamp URLs. These are integrity checks, not semantic quality certification.
+The answer also returns `doubtful_markers`, the positions of `[n]` markers whose
+sentence is closer to another selected passage in the cited one's language and
+shares almost no words with the cited one. A sentence is left unmarked if any
+passage it cites fits. The check compares stored passage vectors with each cited
+sentence, which the local embedding model encodes (about 50 ms each on a laptop).
+It calls no LLM and adds no API cost.
+The page asks the reader to check those sources. It misses most wrong citations,
+so an unmarked citation is not a verified one.
 
 Snapshots and estimates are bounded, process-local records. Restarting the
 server requires a fresh selection/estimate. Token estimates use an explicit

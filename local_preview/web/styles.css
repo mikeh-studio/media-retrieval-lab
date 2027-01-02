@@ -61,6 +61,16 @@ body {
   border: 0;
 }
 
+/* Keep what a link or button scrolls to clear of the sticky header. */
+html {
+  scroll-padding-top: 80px;
+}
+
+/* Plain links only: :where keeps every styled link's own colour. */
+:where(a[href]:not([class])) {
+  color: #55baff;
+}
+
 .site-intro {
   position: fixed;
   inset: 0;
@@ -1935,6 +1945,7 @@ th {
 
 .route-scene {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   align-content: start;
   gap: 1rem;
   animation: route-fade-up 0.34s var(--ease-out) both;

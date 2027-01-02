@@ -700,7 +700,12 @@ def _inside_quote(text: str) -> bool:
     )
 
 
-def _cite_line(line: str) -> str:
+def split_sentences(line: str) -> List[tuple]:
+    """Split one line into ``(end, text)`` pairs.
+
+    ``end`` is where the sentence stops, before its markers; ``text`` includes
+    the markers that follow it.
+    """
     sentences = []
     start = 0
     for match in SENTENCE_END_RE.finditer(line):
@@ -714,6 +719,11 @@ def _cite_line(line: str) -> str:
         start = stop
     if line[start:].strip():
         sentences.append((len(line), line[start:]))
+    return sentences
+
+
+def _cite_line(line: str) -> str:
+    sentences = split_sentences(line)
     cited = []
     for end, text in reversed(sentences):
         if markers := INLINE_CITATION_RE.findall(text):
