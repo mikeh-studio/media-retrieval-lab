@@ -1005,6 +1005,24 @@ class VideoLibrary:
 
         return results
 
+    def chunk_vectors(self, keys):
+        """Return stored vectors for ``(video_id, chunk_index)`` keys, in order.
+
+        Returns ``None`` when the index is missing or lacks any of the chunks.
+        """
+        index, chunk_map = self.index, self.chunk_map
+        if index is None or not keys or index.ntotal != len(chunk_map):
+            return None
+        wanted = set(keys)
+        positions = {
+            tuple(key): position
+            for position, key in enumerate(chunk_map)
+            if tuple(key) in wanted
+        }
+        if len(positions) != len(wanted):
+            return None
+        return np.stack([index.reconstruct(positions[key]) for key in keys])
+
     def video_chunk_scores(self, query, *, language=None, video_ids=None, per_video=2):
         """Return each video's best chunk similarities, highest first.
 

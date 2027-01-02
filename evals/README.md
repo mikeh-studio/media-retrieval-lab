@@ -187,8 +187,9 @@ library. This mode requires explicit `--ask-provider`, `--ask-model` and
 effective Ask configuration, and `compare` lists the settings that differ.
 
 Add `--answer-path search` to an in-process run to answer the way the Search page
-does when every routed result stays selected: the selected-passage prompt, its
-output limit and no retrieval-score gate. The default, `ask`, is the Ask endpoint.
+does when every result stays selected: the quick first results merged with the
+routed ones in page order, the selected-passage prompt, its output limit and no
+retrieval-score gate. The default, `ask`, is the Ask endpoint.
 
 The draft command and live Ask runs use the specified providers. For offline
 scoring, pass `--predictions RUN1.jsonl RUN2.jsonl RUN3.jsonl` and omit

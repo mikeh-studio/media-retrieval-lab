@@ -7997,6 +7997,7 @@
           ]
         },
         "query": "string",
+        "query_language": "string",
         "snapshot_id": "string",
         "source_fingerprints": {
           "pod_0123456789abcdef": "string"

@@ -333,6 +333,8 @@ def test_search_answer_path_uses_every_routed_passage(monkeypatch):
     monkeypatch.setattr(answer_runner, "retrieve_case", lambda *_a, **_k: {
         "results": rows, "retrieval_mode": "hybrid", "details": {"duration_ms": 0.1},
     })
+    first = []
+    monkeypatch.setattr(service, "retrieve", lambda *_a, **_k: {"results": first})
 
     def ask():
         return answer_runner._in_process_ask(
@@ -345,6 +347,11 @@ def test_search_answer_path_uses_every_routed_passage(monkeypatch):
     assert question == "Who?" and [row["text"] for row in sources] == ["Second", "First"]
     assert options["strict_evidence"] is True and options["max_output_tokens"] == 800
     assert answer["timings"]["retrieve_ms"] == 0.1 and answer["result_count"] == 2
+
+    # The page's quick first results stay on top, as the reader sees them.
+    first.append({"video_id": "vid", "chunk_index": 0})
+    ask()
+    assert [row["text"] for row in service.calls[-1][1]] == ["First", "Second"]
 
     rows.clear()
     ask()

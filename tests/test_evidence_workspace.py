@@ -3,7 +3,7 @@ from types import SimpleNamespace
 import pytest
 
 from local_preview import cli_llm
-from local_preview.evidence_workspace import EvidenceWorkspace, settings
+from local_preview.evidence_workspace import EvidenceWorkspace, page_order, settings
 from local_preview.llm_models import CLAUDE_DEFAULT_MODEL, estimate_cost
 
 
@@ -37,6 +37,9 @@ class FakeService:
             for i, c in enumerate(self.engine.library.videos[video_id]["chunks"])
         ]
 
+    def _infer_query_language(self, query):
+        return "en"
+
     def _resolve_llm_model(self, provider, model):
         if provider not in ("openai", "chatgpt", "claude", "sakana", "codex_cli"):
             raise ValueError("invalid provider")
@@ -44,7 +47,7 @@ class FakeService:
 
     def ask_with_sources(self, query, sources, **kwargs):
         self.calls.append((query, sources, kwargs))
-        return {"status": "answered", "citations": []}
+        return {"status": "answered", "answer": "Answer. [1]", "citations": []}
 
     def retrieve(self, *args, **kwargs):
         raise AssertionError("Must not retrieve again")
@@ -334,3 +337,47 @@ def test_settings_list_installed_cli_providers(monkeypatch):
     assert providers[-1] == {
         "id": "codex_cli", "configured": True, "default_model": "model", "models": [],
     }
+
+
+def test_wider_results_join_the_first_ones_without_moving_the_top_two():
+    def row(name, language="en"):
+        return {"id": name, "language": language}
+
+    first = [row("a"), row("b"), row("c"), row("d", "ja")]
+    improved = [row("x", "ja"), row("y"), row("b"), row("z"), row("d", "ja")]
+    merged = page_order(first, improved, "en")
+    assert [item["id"] for item in merged] == ["a", "b", "y", "z", "c", "d", "x"]
+    alone = page_order([], improved, "en")
+    assert [item["id"] for item in alone] == ["y", "b", "z", "x", "d"]
+
+
+def test_snapshot_merges_first_passages_and_reports_the_question_language():
+    workspace = EvidenceWorkspace(FakeService())
+    passage = {"video_id": "vid", "chunk_index": 1}
+    first = {"video_id": "vid", "chunk_index": 0}
+    body = {"query": "Who?", "video_ids": ["vid"], "passages": [passage]}
+    snap = workspace.create({**body, "first_passages": [first]})
+    assert [row["text"] for row in snap["passages"]] == ["First", "Second"]
+    assert snap["query_language"] == "en"
+    empty = workspace.create({**body, "first_passages": []})
+    assert [row["text"] for row in empty["passages"]] == ["Second"]
+    with pytest.raises(ValueError, match="first_passages"):
+        workspace.create({**body, "first_passages": "vid"})
+    with pytest.raises(ValueError, match="scope"):
+        workspace.create({**body, "first_passages": [{"video_id": "other", "chunk_index": 0}]})
+
+
+def test_a_failed_citation_check_still_returns_the_answer():
+    workspace = EvidenceWorkspace(FakeService())
+    snap = selection(workspace)
+    body = {
+        "snapshot_id": snap["snapshot_id"],
+        "passage_ids": [snap["passages"][0]["id"]],
+        "provider": "openai",
+    }
+    estimate = workspace.estimate(body)
+    answer = workspace.answer(
+        {**body, "estimate_id": estimate["estimate_id"], "cost_acknowledged": True}
+    )
+    assert answer["answer"] == "Answer. [1]"
+    assert answer["doubtful_markers"] == []

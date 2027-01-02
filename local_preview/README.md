@@ -131,7 +131,7 @@ Direct API clients can request this routing with the fields above. The response
 includes selected video IDs, fallbacks, and latency under `retrieval_details.video_routing`.
 In the browser, Find runs `/v1/search` and answers from selected passages
 through `/v1/evidence/answer`. The Search page shows fast results first, then
-the routed cross-language results.
+adds the routed cross-language results below them.
 
 ## Agentic Search
 

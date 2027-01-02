@@ -243,11 +243,16 @@ def _search_page_answer(service, question, retrieve, *, provider, model):
         rows = retrieval["results"]
         if rows:
             workspace = EvidenceWorkspace(service)
+            # The page shows a quick search first and adds the routed passages to it.
+            first = service.retrieve(question, k=5, feedback_tuning=False)["results"]
             snapshot = workspace.create({
                 "query": question,
-                "video_ids": list(dict.fromkeys(row["video_id"] for row in rows)),
+                "video_ids": list(dict.fromkeys(row["video_id"] for row in [*first, *rows])),
                 "passages": [
                     {"video_id": row["video_id"], "chunk_index": row["chunk_index"]} for row in rows
+                ],
+                "first_passages": [
+                    {"video_id": row["video_id"], "chunk_index": row["chunk_index"]} for row in first
                 ],
             })
             request = {
