@@ -388,6 +388,45 @@ def test_search_additions_drop_other_languages_when_translation_failed():
     assert additions("no key", first=rows[1:]) == []
 
 
+def test_search_answer_path_detects_the_question_language(monkeypatch):
+    from tests.test_evidence_workspace import FakeService
+
+    routed = []
+
+    def retrieve_case(_service, case, *_a, **_k):
+        routed.append(case["language"])
+        return {"results": [], "retrieval_mode": "hybrid", "details": {"duration_ms": 0.1}}
+
+    service = FakeService()
+    monkeypatch.setattr(answer_runner, "retrieve_case", retrieve_case)
+    monkeypatch.setattr(service, "retrieve", lambda *_a, **_k: {"results": []})
+    monkeypatch.setattr(service, "_infer_query_language", lambda _question: "ja")
+    answer_runner._in_process_ask(
+        service, None, {}, "Who?", "en", provider="codex_cli", model="gpt-6-luna",
+        answer_path="search",
+    )
+    assert routed == ["ja"]
+
+
+@pytest.mark.parametrize("path, expected", [("ask", 3), ("search", 5)])
+def test_video_limit_follows_the_answer_path(monkeypatch, tmp_path, path, expected):
+    seen = {}
+
+    def stop(*_args):
+        raise ContractError("stop before loading the library")
+
+    monkeypatch.setattr(answer_runner, "partial", lambda _run, **kwargs: seen.update(kwargs["config"]["ask"]))
+    monkeypatch.setattr(answer_runner, "check_output", stop)
+    args = answer_runner._parser().parse_args([
+        "run", "--manifest", str(tmp_path / "m.json"), "--out", str(tmp_path / "out"),
+        "--library", str(tmp_path), "--top-k", "20", "--ask-provider", "codex_cli",
+        "--ask-model", "gpt-6-luna", "--answer-path", path,
+    ])
+    with pytest.raises(ContractError, match="stop before"):
+        answer_runner._run(args, {}, {}, "", "dev")
+    assert seen["video_top_k"] == expected
+
+
 def test_search_answer_path_requires_the_in_process_library(tmp_path):
     from argparse import Namespace
 

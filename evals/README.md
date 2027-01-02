@@ -189,7 +189,11 @@ effective Ask configuration, and `compare` lists the settings that differ.
 Add `--answer-path search` to an in-process run to answer the way the Search page
 does when every result stays selected: the quick first results merged with the
 routed ones in page order, the selected-passage prompt, its output limit and no
-retrieval-score gate. The default, `ask`, is the Ask endpoint.
+retrieval-score gate. The question's language is detected, as on the page, and
+`--video-top-k` defaults to the page's 5 instead of 3. Pass `--top-k 20` to match
+the page. One difference remains: runs keep saved relevance feedback off so that
+they repeat, while the page's routed search can use it. The default, `ask`, is the
+Ask endpoint.
 
 The draft command and live Ask runs use the specified providers. For offline
 scoring, pass `--predictions RUN1.jsonl RUN2.jsonl RUN3.jsonl` and omit

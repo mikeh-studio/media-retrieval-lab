@@ -132,7 +132,9 @@ def _parser():
                                  default="multi_vector")
             command.add_argument("--top-k", type=int,
                                  help="Answer chunk limit (required with --library, loopback default 8)")
-            command.add_argument("--video-top-k", type=int, default=DEFAULT_VIDEO_ROUTING_TOP_K)
+            command.add_argument("--video-top-k", type=int,
+                                 help="Routed source limit (default 3, or the page's "
+                                      f"{DEFAULT_VIDEO_ROUTING_TOP_K} with --answer-path search)")
             command.add_argument("--agentic", action="store_true")
             command.add_argument(
                 "--answer-path", choices=("ask", "search"), default="ask",
@@ -291,6 +293,10 @@ def _in_process_ask(
     """Run the production retrieval and grounding methods without HTTP."""
     from local_preview.services.ask import answer_retrieval
 
+    if answer_path == "search":
+        # The page sends no language, so the server works it out from the question.
+        language = service._infer_query_language(question)
+
     def retrieve():
         if video_routing == "multi_vector":
             if video_top_k is not None:
@@ -389,13 +395,16 @@ def _run(args, all_gold, gold, digest, split):
     ):
         raise ContractError("In-process Ask requires explicit --ask-provider, --ask-model and --top-k")
     top_k = 8 if args.top_k is None else args.top_k
-    if not 1 <= args.port <= 65535 or not 1 <= top_k <= MAX_ASK_K or not 1 <= args.video_top_k <= 10:
+    video_top_k = args.video_top_k
+    if video_top_k is None:
+        video_top_k = DEFAULT_VIDEO_ROUTING_TOP_K if args.answer_path == "search" else 3
+    if not 1 <= args.port <= 65535 or not 1 <= top_k <= MAX_ASK_K or not 1 <= video_top_k <= 10:
         raise ContractError("Invalid port, top-k or video-top-k")
     ask_settings = {
         "provider": args.ask_provider or "codex_cli",
         "model": args.ask_model.strip() if args.library else args.ask_model,
         "retrieval_mode": args.retrieval_mode, "retrieval_profile": args.retrieval_profile,
-        "video_routing": args.video_routing, "top_k": top_k, "video_top_k": args.video_top_k,
+        "video_routing": args.video_routing, "top_k": top_k, "video_top_k": video_top_k,
         "agentic": args.agentic, "reranker": "none",
     }
     config = {

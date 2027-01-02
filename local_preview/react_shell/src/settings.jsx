@@ -2,10 +2,11 @@ import React, { useEffect, useState } from "react";
 import { apiRequest } from "./lab.jsx";
 
 export const PREFERENCES_KEY = "youtube-rag-workspace-preferences-v1";
+const RESPONSE_TOKENS = { concise: 800, detailed: 1000 };
 export const DEFAULT_PREFERENCES = {
   provider: "chatgpt",
   model: "",
-  max_output_tokens: 800,
+  max_output_tokens: RESPONSE_TOKENS.concise,
   language: "match",
   response_length: "concise",
 };
@@ -178,10 +179,7 @@ export function SettingsPage() {
                 value={draft.response_length}
                 onChange={(e) => {
                   update("response_length", e.target.value);
-                  update(
-                    "max_output_tokens",
-                    e.target.value === "detailed" ? 1000 : 500,
-                  );
+                  update("max_output_tokens", RESPONSE_TOKENS[e.target.value]);
                 }}
               >
                 <option value="concise">Concise</option>

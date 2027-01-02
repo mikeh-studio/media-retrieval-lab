@@ -120,6 +120,7 @@ export function FindWorkspace() {
   const estimateRef = useRef(null);
   const answerRef = useRef(null);
   const citationRef = useRef(null);
+  const removed = useRef(new Set());
   useEffect(() => {
     (answer
       ? answerRef.current
@@ -154,6 +155,7 @@ export function FindWorkspace() {
     setError("");
     setLoading(false);
     if (clearRows) {
+      removed.current.clear();
       setRows([]);
       setSelected([]);
       setContexts({});
@@ -205,11 +207,11 @@ export function FindWorkspace() {
     setSelected(passages.map(key));
     setActive(passages.length ? key(passages[0]) : "");
   }
-  // Adds passages below the ones already shown. New ones start selected;
-  // earlier choices stay as they are.
+  // Adds passages below the ones already shown. New ones start selected, unless
+  // the reader removed them from surrounding transcript; earlier choices stay.
   function addPassages(snap, shown) {
     const before = new Set(shown.map(key));
-    const added = snap.passages.map(key).filter((id) => !before.has(id));
+    const added = snap.passages.map(key).filter((id) => !before.has(id) && !removed.current.has(id));
     setSnapshot(snap);
     setRows(snap.passages);
     setSelected((prev) => [...new Set([...prev, ...added])]);
@@ -327,6 +329,8 @@ export function FindWorkspace() {
     setEstimate(null);
     setAnswer(null);
     setAck(false);
+    if (selected.includes(key(row))) removed.current.add(key(row));
+    else removed.current.delete(key(row));
     setSelected((prev) =>
       prev.includes(key(row))
         ? prev.filter((x) => x !== key(row))
@@ -487,10 +491,9 @@ export function FindWorkspace() {
     });
   }
   function backToAnswer() {
-    answerRef.current?.scrollIntoView({ block: "start" });
-    const target = citationRef.current?.isConnected
-      ? citationRef.current
-      : answerRef.current;
+    const citation = citationRef.current?.isConnected ? citationRef.current : null;
+    const target = citation || answerRef.current;
+    target?.scrollIntoView({ block: citation ? "center" : "start" });
     target?.focus({ preventScroll: true });
   }
   // The answer numbers passages by their place in the selection; show the

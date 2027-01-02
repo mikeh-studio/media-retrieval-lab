@@ -391,6 +391,69 @@ test("opens the numbered passage, not its copy in surrounding transcript, by key
   await expect(citation).toBeFocused();
 });
 
+test("leaves out an added passage that the reader had already removed", async ({ page }) => {
+  const mock = await mockSearch(page);
+  await page.route("**/v1/evidence/context", (route) =>
+    route.fulfill({ json: { passages: [FIRST, IMPROVED] } }),
+  );
+  await page.goto("/index.html#/qa");
+  await find(page);
+  await page.getByRole("button", { name: /Read surrounding transcript/ }).click();
+  const neighbor = page.locator(".workspace-context").getByLabel("Include in answer");
+  await neighbor.check();
+  await neighbor.uncheck();
+  mock.release();
+  await page.getByRole("button", { name: "Add 1 passage" }).click();
+  await expect(page.locator("aside a")).toHaveCount(2);
+  await expect(page.getByText("1 passage selected")).toBeVisible();
+});
+
+test("returns to a citation far down a long answer", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const mock = await mockSearch(page, {
+    estimate: { estimate_id: "e1", estimated_cost: 0 },
+  });
+  await page.route("**/v1/evidence/answer", (route) =>
+    route.fulfill({
+      json: {
+        status: "answered",
+        answer: `${"A long answer. ".repeat(200)}It improved. [2]`,
+        citations: [],
+      },
+    }),
+  );
+  mock.release();
+  await page.goto("/index.html#/qa");
+  await find(page);
+  await expect(transcripts(page)).toHaveText(BOTH);
+  await page.getByRole("button", { name: "Review cost and answer" }).click();
+  await page.getByRole("button", { name: "Generate answer" }).click();
+  const citation = page.getByRole("button", { name: /^Read passage 2/ });
+  await citation.click();
+  await expect(page.locator("#passage-video1-1")).toBeFocused();
+  await expect(citation).not.toBeInViewport();
+  await page.getByRole("button", { name: "Back to answer" }).click();
+  await expect(citation).toBeFocused();
+  await expect(citation).toBeInViewport();
+});
+
+test("keeps one length for concise answers", async ({ page }) => {
+  await page.goto("/index.html#/settings");
+  const saved = () =>
+    page.evaluate(
+      () =>
+        JSON.parse(localStorage.getItem("youtube-rag-workspace-preferences-v1") || "{}")
+          .max_output_tokens,
+    );
+  const length = page.getByLabel("Response length");
+  await length.selectOption("detailed");
+  await page.getByRole("button", { name: /save/i }).click();
+  expect(await saved()).toBe(1000);
+  await length.selectOption("concise");
+  await page.getByRole("button", { name: /save/i }).click();
+  expect(await saved()).toBe(800);
+});
+
 test("keeps the first results quietly when the second step fails", async ({
   page,
 }) => {
