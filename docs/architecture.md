@@ -53,7 +53,10 @@ the selection or estimate. Issued citations are resolved to canonical text and
 timestamp URLs. These are integrity checks, not semantic quality certification.
 The answer also returns `doubtful_markers`, the positions of `[n]` markers whose
 sentence is closer to another selected passage in the cited one's language and
-shares almost no words with the cited one. The check uses stored passage vectors and makes no model call.
+shares almost no words with the cited one. A sentence is left unmarked if any
+passage it cites fits. The check compares stored passage vectors with each cited
+sentence, which the local embedding model encodes (about 50 ms each on a laptop).
+It calls no LLM and adds no API cost.
 The page asks the reader to check those sources. It misses most wrong citations,
 so an unmarked citation is not a verified one.
 

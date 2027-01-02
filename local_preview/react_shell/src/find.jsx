@@ -47,6 +47,10 @@ const LANGUAGE_NAMES = { en: "English", ja: "Japanese" };
 function passageDomId(id) {
   return `passage-${id.replace(/[^\w-]/g, "-")}`;
 }
+// A passage can also appear in another passage's surrounding transcript.
+function contextDomId(parent, id) {
+  return `${passageDomId(parent)}-context-${passageDomId(id)}`;
+}
 function plural(count, noun) {
   return `${count} ${noun}${count === 1 ? "" : "s"}`;
 }
@@ -115,6 +119,7 @@ export function FindWorkspace() {
   const touched = useRef(false);
   const estimateRef = useRef(null);
   const answerRef = useRef(null);
+  const citationRef = useRef(null);
   useEffect(() => {
     (answer
       ? answerRef.current
@@ -474,10 +479,19 @@ export function FindWorkspace() {
     if (parent) setExpandedContexts((prev) => ({ ...prev, [parent]: true }));
     else setActive(id);
     requestAnimationFrame(() => {
-      const target = document.getElementById(passageDomId(id));
+      const target = document.getElementById(
+        parent ? contextDomId(parent, id) : passageDomId(id),
+      );
       target?.scrollIntoView({ block: "start" });
       target?.focus({ preventScroll: true });
     });
+  }
+  function backToAnswer() {
+    answerRef.current?.scrollIntoView({ block: "start" });
+    const target = citationRef.current?.isConnected
+      ? citationRef.current
+      : answerRef.current;
+    target?.focus({ preventScroll: true });
   }
   // The answer numbers passages by their place in the selection; show the
   // numbers used in the list instead.
@@ -501,7 +515,10 @@ export function FindWorkspace() {
                 type="button"
                 className="workspace-citation"
                 aria-label={`Read passage ${source.label}, ${title(source.row)}, ${range(source.row)}`}
-                onClick={() => readPassage(source.id)}
+                onClick={(e) => {
+                  citationRef.current = e.currentTarget;
+                  readPassage(source.id);
+                }}
               >
                 [{source.label}]
               </button>
@@ -543,18 +560,18 @@ export function FindWorkspace() {
     i === 0 ||
     i === otherFrom ||
     String(rows[i - 1].video_id) !== String(rows[i].video_id);
-  function passage(row, index, neighbor = false) {
+  function passage(row, index, parent = null) {
     const id = key(row);
     const url = safeExternalUrl(row.url);
     return (
       <article
         className="workspace-passage"
-        key={`${neighbor ? "neighbor-" : ""}${id}`}
-        id={passageDomId(id)}
+        key={`${parent ? "neighbor-" : ""}${id}`}
+        id={parent ? contextDomId(parent, id) : passageDomId(id)}
         tabIndex={-1}
       >
         <div className="workspace-passage-head">
-          <strong>{neighbor ? "Context" : index + 1}</strong>
+          <strong>{parent ? "Context" : index + 1}</strong>
           <span>
             {url ? (
               <a href={url} target="_blank" rel="noreferrer">
@@ -589,7 +606,7 @@ export function FindWorkspace() {
           Speaker not identified · Original transcript
         </p>
         <p className="workspace-transcript">{row.text}</p>
-        {!neighbor ? (
+        {!parent ? (
           <div>
             <button
               type="button"
@@ -605,7 +622,7 @@ export function FindWorkspace() {
             {expandedContexts[id] ? (
               <div className="workspace-context">
                 {contexts[id].length ? (
-                  contexts[id].map((r, i) => passage(r, i, true))
+                  contexts[id].map((r, i) => passage(r, i, id))
                 ) : (
                   <p>No surrounding transcript available.</p>
                 )}
@@ -773,6 +790,7 @@ export function FindWorkspace() {
           <button
             className="btn secondary"
             type="button"
+            disabled={loading}
             onClick={showMore}
           >
             Add {plural(improvement.ready.count, "passage")}
@@ -801,6 +819,7 @@ export function FindWorkspace() {
                   aria-label={`Passage ${i + 1}, ${title(r)}, ${range(r)}: ${String(r.text || "").slice(0, 100)}`}
                   onClick={(e) => {
                     e.preventDefault();
+                    touched.current = true;
                     setActive(key(r));
                     document
                       .getElementById(passageDomId(key(r)))
@@ -898,7 +917,11 @@ export function FindWorkspace() {
                 </section>
               ) : null}
               {answer ? (
-                <section className="workspace-answer" ref={answerRef}>
+                <section
+                  className="workspace-answer"
+                  ref={answerRef}
+                  tabIndex={-1}
+                >
                   <h2>Answer from selected passages</h2>
                   <p data-testid="answer-status" role="status">
                     {answer.status === "answered"
@@ -964,7 +987,7 @@ export function FindWorkspace() {
                 <button
                   className="workspace-link"
                   type="button"
-                  onClick={() => answerRef.current?.scrollIntoView({ block: "start" })}
+                  onClick={backToAnswer}
                 >
                   Back to answer
                 </button>

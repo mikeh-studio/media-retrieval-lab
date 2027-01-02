@@ -33,12 +33,32 @@ def _words(tokenize, text, language):
     } - STOP_WORDS
 
 
+def _by_language(cited, rows):
+    groups = {}
+    for i in cited:
+        groups.setdefault(rows[i].get("language"), []).append(i)
+    return groups
+
+
+def _fits(cited, rows, scores, words, tokenize):
+    """Whether any of these same-language passages is a fair match."""
+    language = rows[cited[0]].get("language")
+    rivals = [i for i, row in enumerate(rows) if row.get("language") == language]
+    if scores[rivals].max() - scores[cited].max() <= SIMILARITY_GAP:
+        return True
+    return any(
+        len(words & _words(tokenize, rows[i]["text"], language)) > MAX_SHARED_WORDS
+        for i in cited
+    )
+
+
 def doubtful_markers(answer, rows, *, library, tokenize):
     """Return the positions of ``[n]`` markers worth a second look.
 
     Positions count every marker in ``answer`` from 0; ``[n]`` cites
-    ``rows[n - 1]``. Uses stored passage vectors, so it makes no model call.
-    Without them nothing is pointed out.
+    ``rows[n - 1]``. Passage vectors are stored; each cited sentence is embedded
+    with the local embedding model. No LLM is called. Without stored vectors
+    nothing is pointed out.
     """
     vectors = library.chunk_vectors([(row["video_id"], row["chunk_index"]) for row in rows])
     if vectors is None:
@@ -55,18 +75,10 @@ def doubtful_markers(answer, rows, *, library, tokenize):
                 continue
             language = "ja" if JAPANESE_RE.search(sentence) else "en"
             scores = vectors @ library.processor.encode_query(sentence, language=language)[0]
-            best = max(cited, key=lambda i: scores[i])
-            rivals = [
-                i for i, row in enumerate(rows)
-                if row.get("language") == rows[best].get("language")
-            ]
-            if scores[rivals].max() - scores[best] <= SIMILARITY_GAP:
-                continue
             words = _words(tokenize, sentence, language)
-            shared = max(
-                len(words & _words(tokenize, rows[i]["text"], rows[i].get("language")))
-                for i in cited
-            )
-            if shared <= MAX_SHARED_WORDS:
+            if not any(
+                _fits(group, rows, scores, words, tokenize)
+                for group in _by_language(cited, rows).values()
+            ):
                 doubtful.extend(range(first, position))
     return doubtful

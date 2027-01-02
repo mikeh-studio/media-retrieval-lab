@@ -45,7 +45,7 @@ from local_preview.evidence_selection import EVIDENCE_OPTIONS
 from local_preview.evidence_workspace import EvidenceWorkspace
 from local_preview.label_drafts import LabelDraftError, LabelDraftService
 from local_preview.local_files import json_bytes, write_atomic
-from local_preview.services.search import MAX_ASK_K
+from local_preview.services.search import DEFAULT_VIDEO_ROUTING_TOP_K, MAX_ASK_K
 
 
 def _render(result):
@@ -132,7 +132,7 @@ def _parser():
                                  default="multi_vector")
             command.add_argument("--top-k", type=int,
                                  help="Answer chunk limit (required with --library, loopback default 8)")
-            command.add_argument("--video-top-k", type=int, default=3)
+            command.add_argument("--video-top-k", type=int, default=DEFAULT_VIDEO_ROUTING_TOP_K)
             command.add_argument("--agentic", action="store_true")
             command.add_argument(
                 "--answer-path", choices=("ask", "search"), default="ask",
@@ -235,25 +235,37 @@ def _llm(args, *, service=None):
     return llm
 
 
-def _search_page_answer(service, question, retrieve, *, provider, model):
+def _search_page_additions(first, retrieval):
+    """The routed passages the Search page adds to its first results (``improve`` in find.jsx)."""
+    expansion = (retrieval["details"].get("video_routing") or {}).get("query_expansion") or {}
+    rows = retrieval["results"]
+    if expansion.get("error"):
+        rows = [row for row in rows if row.get("language") == expansion.get("query_language")]
+    shown = {(row["video_id"], row["chunk_index"]) for row in first}
+    # With nothing new to add, the page leaves its list alone.
+    if all((row["video_id"], row["chunk_index"]) in shown for row in rows):
+        return []
+    return rows
+
+
+def _search_page_answer(service, question, retrieve, *, provider, model, **first_search):
     """Answer as the Search page does when every result stays selected."""
     with AskTelemetry() as trace:
+        # The page shows a quick search first and adds the routed passages to it.
+        first = service.retrieve(question, k=5, feedback_tuning=False, **first_search)["results"]
         retrieval = retrieve()
         retrieved_at = time.perf_counter()
-        rows = retrieval["results"]
-        if rows:
+        added = _search_page_additions(first, retrieval)
+        if first or added:
             workspace = EvidenceWorkspace(service)
-            # The page shows a quick search first and adds the routed passages to it.
-            first = service.retrieve(question, k=5, feedback_tuning=False)["results"]
+            refs = lambda rows: [
+                {"video_id": row["video_id"], "chunk_index": row["chunk_index"]} for row in rows
+            ]
             snapshot = workspace.create({
                 "query": question,
-                "video_ids": list(dict.fromkeys(row["video_id"] for row in [*first, *rows])),
-                "passages": [
-                    {"video_id": row["video_id"], "chunk_index": row["chunk_index"]} for row in rows
-                ],
-                "first_passages": [
-                    {"video_id": row["video_id"], "chunk_index": row["chunk_index"]} for row in first
-                ],
+                "video_ids": list(dict.fromkeys(row["video_id"] for row in [*first, *added])),
+                **({"passages": refs(added), "first_passages": refs(first)}
+                   if added else {"passages": refs(first)}),
             })
             request = {
                 "snapshot_id": snapshot["snapshot_id"],
@@ -297,6 +309,8 @@ def _in_process_ask(
     if answer_path == "search":
         retrieval, answer = _search_page_answer(
             service, question, retrieve, provider=provider, model=model,
+            **{key: retrieval_settings[key] for key in ("retrieval_mode", "retrieval_profile")
+               if key in retrieval_settings},
         )
     else:
         retrieval, answer = answer_retrieval(

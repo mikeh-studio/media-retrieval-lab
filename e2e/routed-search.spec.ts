@@ -319,6 +319,78 @@ test("opens cited passages by their number in the list", async ({ page }) => {
   await expect(answer).toBeInViewport();
 });
 
+test("holds new passages once a passage is opened from the list", async ({ page }) => {
+  const mock = await mockSearch(page);
+  await page.goto("/index.html#/qa");
+  await find(page);
+  await page.locator("aside a").first().click();
+  mock.release();
+  await expect(page.getByRole("button", { name: "Add 1 passage" })).toBeVisible();
+  await expect(transcripts(page)).toHaveText(["First pass passage."]);
+});
+
+test("cannot add passages, and so lose the answer, while it is being written", async ({
+  page,
+}) => {
+  const mock = await mockSearch(page, {
+    estimate: { estimate_id: "e1", estimated_cost: 0 },
+  });
+  let finish = () => {};
+  const written = new Promise<void>((resolve) => (finish = resolve));
+  await page.route("**/v1/evidence/answer", async (route) => {
+    await written;
+    await route.fulfill({
+      json: { status: "answered", answer: "Kept answer. [1]", citations: [] },
+    });
+  });
+  await page.goto("/index.html#/qa");
+  await find(page);
+  await page.getByRole("button", { name: "Review cost and answer" }).click();
+  const generate = page.getByRole("button", { name: "Generate answer" });
+  await expect(generate).toBeVisible();
+  mock.release();
+  const add = page.getByRole("button", { name: "Add 1 passage" });
+  await expect(add).toBeEnabled();
+  await generate.click();
+  await expect(add).toBeDisabled();
+  finish();
+  await expect(page.locator(".workspace-answer-text")).toHaveText("Kept answer. [1]");
+  await expect(add).toBeEnabled();
+});
+
+test("opens the numbered passage, not its copy in surrounding transcript, by keyboard", async ({
+  page,
+}) => {
+  const mock = await mockSearch(page, {
+    estimate: { estimate_id: "e1", estimated_cost: 0 },
+  });
+  await page.route("**/v1/evidence/context", (route) =>
+    route.fulfill({ json: { passages: [FIRST, IMPROVED] } }),
+  );
+  await page.route("**/v1/evidence/answer", (route) =>
+    route.fulfill({
+      json: { status: "answered", answer: "It improved. [2]", citations: [] },
+    }),
+  );
+  mock.release();
+  await page.goto("/index.html#/qa");
+  await find(page);
+  await expect(transcripts(page)).toHaveText(BOTH);
+  await page.getByRole("button", { name: /Read surrounding transcript/ }).first().click();
+  await expect(page.locator(".workspace-context .workspace-passage")).toHaveCount(1);
+  await page.getByRole("button", { name: "Review cost and answer" }).click();
+  await page.getByRole("button", { name: "Generate answer" }).click();
+  const citation = page.getByRole("button", { name: /^Read passage 2/ });
+  await citation.press("Enter");
+  const opened = page.locator("#passage-video1-1");
+  await expect(opened).toHaveCount(1);
+  await expect(opened).toBeFocused();
+  await expect(opened.locator(".workspace-passage-head strong")).toHaveText("2");
+  await expect(opened).toHaveCSS("outline-style", "solid");
+  await page.getByRole("button", { name: "Back to answer" }).press("Enter");
+  await expect(citation).toBeFocused();
+});
+
 test("keeps the first results quietly when the second step fails", async ({
   page,
 }) => {

@@ -202,8 +202,14 @@
 .workspace-reading .workspace-language {
   padding: 24px 0 8px;
 }
-.workspace-passage:focus {
+.workspace-passage:focus,
+.workspace-answer:focus {
   outline: none;
+}
+.workspace-passage:focus-visible,
+.workspace-answer:focus-visible {
+  outline: 2px solid #8ed4ff;
+  outline-offset: -2px;
 }
 .workspace-answer-text {
   line-height: 1.6;

@@ -61,6 +61,14 @@ def test_a_closer_passage_in_another_language_is_no_reason_for_doubt():
     assert check("He tried to be earlier. [1]", rows) == []
 
 
+def test_one_fitting_citation_clears_a_sentence_in_any_language():
+    japanese = {**ROWS[1], "video_id": "ja", "language": "ja"}
+    library = Library(np.array([[1, 0], [0, 1], [0, 0.9]], dtype="float32"))
+    # [1] has a closer English rival in [2]; [3] is the only Japanese passage.
+    assert check("He swung sooner. [1]", [*ROWS, japanese], library) == [0]
+    assert check("He swung sooner. [1][3]", [*ROWS, japanese], library) == []
+
+
 def test_without_stored_vectors_nothing_is_pointed_out():
     library = Library(vectors=None)
     assert check("He tried to be earlier. [1]", library=library) == []

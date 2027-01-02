@@ -5,7 +5,7 @@ export const PREFERENCES_KEY = "youtube-rag-workspace-preferences-v1";
 export const DEFAULT_PREFERENCES = {
   provider: "chatgpt",
   model: "",
-  max_output_tokens: 500,
+  max_output_tokens: 800,
   language: "match",
   response_length: "concise",
 };
